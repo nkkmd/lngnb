@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -63,6 +63,11 @@ CREATE INDEX quarantine_inspection_key ON quarantine_records(CAST(id || x'01' AS
 CREATE VIEW stored_record_sizes AS
  SELECT id AS scan_key,length(bytes) AS size FROM records
  UNION ALL SELECT CAST(id || x'01' AS BLOB),length(bytes) FROM quarantine_records;
+CREATE TABLE submission_rate_events (
+ mode INTEGER NOT NULL CHECK(mode IN (0,1)),
+ source BLOB NOT NULL CHECK((mode=0 AND length(source) IN (4,16)) OR (mode=1 AND length(source)=32)),
+ tick INTEGER NOT NULL CHECK(tick>=0)
+) STRICT;
 CREATE TABLE submission_tokens (
  verifier BLOB PRIMARY KEY CHECK(length(verifier)=32),
  expires_at BLOB CHECK(expires_at IS NULL OR length(expires_at)=8),
@@ -1018,6 +1023,7 @@ pub struct RecordWriter {
     began_clean: bool,
     publication_block: Option<Id>,
     listings: Vec<listing::Snapshot>,
+    rate_clock: submission_rate::RateClock,
     records: u64,
     bytes: u64,
     reserved: u64,
@@ -1037,6 +1043,7 @@ impl RecordWriter {
             began_clean: false,
             publication_block: None,
             listings: Vec::new(),
+            rate_clock: submission_rate::RateClock::default(),
             records: 0,
             bytes: 0,
             reserved: 0,
@@ -1213,5 +1220,7 @@ mod pin;
 
 mod managed_payload;
 mod receipt;
+mod submission_rate;
 mod token_ledger;
 pub use receipt::{QuarantinePayload, RecordReceipt};
+pub use submission_rate::{SubmissionRateLimits, SubmissionSource};
