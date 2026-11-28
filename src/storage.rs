@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -63,6 +63,17 @@ CREATE INDEX quarantine_inspection_key ON quarantine_records(CAST(id || x'01' AS
 CREATE VIEW stored_record_sizes AS
  SELECT id AS scan_key,length(bytes) AS size FROM records
  UNION ALL SELECT CAST(id || x'01' AS BLOB),length(bytes) FROM quarantine_records;
+CREATE TABLE submission_tokens (
+ verifier BLOB PRIMARY KEY CHECK(length(verifier)=32),
+ expires_at BLOB CHECK(expires_at IS NULL OR length(expires_at)=8),
+ scoped INTEGER NOT NULL CHECK(scoped IN (0,1)),
+ revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))
+) STRICT;
+CREATE TABLE submission_token_scope (
+ verifier BLOB NOT NULL REFERENCES submission_tokens(verifier),
+ knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+ PRIMARY KEY(verifier,knowledge)
+) STRICT;
 CREATE TABLE record_receipts (
  id BLOB PRIMARY KEY NOT NULL CHECK(length(id)=32),
  verifier BLOB NOT NULL CHECK(length(verifier)=32),
@@ -1202,4 +1213,5 @@ mod pin;
 
 mod managed_payload;
 mod receipt;
+mod token_ledger;
 pub use receipt::{QuarantinePayload, RecordReceipt};
