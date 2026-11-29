@@ -665,3 +665,67 @@ fn blob_receipt_save_failure_rolls_back_charge_and_promise() {
     }
     assert!(w.finish().is_err());
 }
+
+#[test]
+fn interrupted_open_upload_cleans_staging_and_allows_retry() {
+    struct BrokenBody;
+    impl Read for BrokenBody {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    let temp = Temp::new();
+    let mut w = temp.store().begin().unwrap();
+    let data = b"complete body";
+    let id = id::blob_id(data);
+    let budget = OpenBlobBudget::new([127, 0, 0, 1].into());
+    let interrupted = (&data[..3]).chain(BrokenBody);
+    let result = w.receive_open_blob(
+        id,
+        interrupted,
+        30,
+        TemporaryLimits::default(),
+        budget,
+        DEFAULT_MAX_RECEIPTS,
+    );
+    assert!(
+        matches!(result, Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionReset)
+    );
+    let observation: String = w
+        .store
+        .conn
+        .query_row(
+            "SELECT reason FROM blob_failures WHERE id=?1",
+            [id.bytes],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(observation, "transfer_failed");
+    assert_eq!(w.bytes, 3);
+    assert_eq!(w.reserved, 0);
+    assert_eq!(
+        std::fs::read_dir(temp.data().join("staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+    for table in [
+        "blobs",
+        "temporary_blob_holds",
+        "submission_receipts",
+        "open_blob_charges",
+    ] {
+        assert_eq!(count(&w.store, table), 0);
+    }
+    w.receive_open_blob(
+        id,
+        &data[..],
+        30,
+        TemporaryLimits::default(),
+        budget,
+        DEFAULT_MAX_RECEIPTS,
+    )
+    .unwrap();
+    w.finish().unwrap();
+}
