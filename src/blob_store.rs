@@ -53,15 +53,39 @@ pub struct TemporaryBlob {
     pub created_at: i64,
     pub expires_at: i64,
 }
+/// Open投稿元に適用する24時間の受付容量。
+#[derive(Clone, Copy)]
+pub struct OpenBlobBudget {
+    pub source: std::net::IpAddr,
+    pub bytes: u64,
+}
+
+impl OpenBlobBudget {
+    pub fn new(source: std::net::IpAddr) -> Self {
+        Self {
+            source,
+            bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Hold {
     Manual,
     Temporary {
+        open: Option<OpenBlobBudget>,
         ttl: u64,
         limits: TemporaryLimits,
         id: [u8; 32],
     },
 }
+fn elapsed_tick(base: i64, start: std::time::Instant) -> Result<i64> {
+    i64::try_from(start.elapsed().as_nanos())
+        .ok()
+        .and_then(|n| base.checked_add(n))
+        .ok_or(StorageError::BudgetExceeded)
+}
+
 fn temporary_budget(
     conn: &Connection,
     id: Id,
@@ -400,6 +424,28 @@ impl RecordWriter {
         ttl_seconds: u64,
         limits: TemporaryLimits,
     ) -> Result<TemporaryBlob> {
+        self.stage_with_budget(id, input, ttl_seconds, limits, None)
+    }
+
+    pub fn stage_open_blob(
+        &mut self,
+        id: Id,
+        input: impl Read,
+        ttl_seconds: u64,
+        limits: TemporaryLimits,
+        budget: OpenBlobBudget,
+    ) -> Result<TemporaryBlob> {
+        self.stage_with_budget(id, input, ttl_seconds, limits, Some(budget))
+    }
+
+    fn stage_with_budget(
+        &mut self,
+        id: Id,
+        input: impl Read,
+        ttl_seconds: u64,
+        limits: TemporaryLimits,
+        open: Option<OpenBlobBudget>,
+    ) -> Result<TemporaryBlob> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
         }
@@ -429,12 +475,28 @@ impl RecordWriter {
             id,
             input,
             Hold::Temporary {
+                open,
                 ttl: ttl_seconds,
                 limits,
                 id: hold_id,
             },
         )?;
         temporary.ok_or(StorageError::Corrupt)
+    }
+    fn open_tick(&mut self) -> Result<i64> {
+        let base = match self.open_clock.0 {
+            Some(base) => base,
+            None => {
+                let base = self.store.conn.query_row(
+                    "SELECT coalesce(max(tick),0) FROM open_blob_charges",
+                    [],
+                    |row| row.get(0),
+                )?;
+                self.open_clock.0 = Some(base);
+                base
+            }
+        };
+        elapsed_tick(base, self.open_clock.1)
     }
     fn put_with_hold(
         &mut self,
@@ -550,6 +612,39 @@ impl RecordWriter {
             *clean_abort = true;
             return Err(StorageError::BlobHashMismatch);
         }
+        // 単一writerの下で、配置前に検査し、拒否時はstagingを整理する。
+        let charge = if let Hold::Temporary {
+            open: Some(budget), ..
+        } = hold
+        {
+            let source = budget.source.to_canonical().to_string();
+            let cutoff = self.open_tick()? - 86_400_000_000_000;
+            let used =
+                sql_inspection::run(&self.store.conn, self.store.limits.sql_inspection, || {
+                    let sql = "SELECT coalesce(sum(bytes),0) FROM open_blob_charges
+                           WHERE source=?1 AND tick>?2";
+                    Ok(self
+                        .store
+                        .conn
+                        .query_row(sql, params![source, cutoff], |r| r.get::<_, u64>(0))?)
+                });
+            match used {
+                Ok(n) if n.checked_add(length).is_some_and(|n| n <= budget.bytes) => (),
+                other => {
+                    drop(file);
+                    remove_staging(&staging, &name)?;
+                    *clean_abort = matches!(other, Ok(_) | Err(StorageError::BudgetExceeded));
+                    return Err(other.err().unwrap_or(StorageError::BudgetExceeded));
+                }
+            }
+            Some((
+                source,
+                self.open_clock.0.ok_or(StorageError::Corrupt)?,
+                self.open_clock.1,
+            ))
+        } else {
+            None
+        };
         #[cfg(test)]
         self.blob_fault_point(BlobFault::BeforeFileSync)?;
         file.sync_all()?;
@@ -620,6 +715,7 @@ impl RecordWriter {
         let temporary = match hold {
             Hold::Manual => None,
             Hold::Temporary {
+                open: _,
                 ttl,
                 limits,
                 id: hold_id,
@@ -663,6 +759,13 @@ impl RecordWriter {
         advance(&tx)?;
         if let Some(t) = temporary {
             tx.execute("INSERT INTO temporary_blob_holds(hold_id,blob_id,created_at,expires_at,generation) SELECT ?1,?2,?3,?4,generation FROM storage_state WHERE singleton=1",params![&t.hold_id,&id.bytes,t.created_at,t.expires_at])?;
+            if let Some((source, base, start)) = charge {
+                let tick = elapsed_tick(base, start)?;
+                tx.execute(
+                    "INSERT INTO open_blob_charges(hold_id,source,tick,bytes) VALUES(?1,?2,?3,?4)",
+                    params![&t.hold_id, source, tick, length],
+                )?;
+            }
         } else {
             tx.execute(
                 "INSERT INTO manual_blob_holds(blob_id) VALUES(?1)",

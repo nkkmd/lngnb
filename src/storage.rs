@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -145,6 +145,14 @@ CREATE TABLE temporary_blob_holds (
  expires_at INTEGER NOT NULL CHECK(expires_at>created_at AND expires_at<=253402300799),
  generation INTEGER NOT NULL CHECK(generation>=0)
 ) STRICT;
+CREATE TABLE open_blob_charges (
+ hold_id BLOB PRIMARY KEY NOT NULL REFERENCES temporary_blob_holds(hold_id),
+ source TEXT NOT NULL,
+ tick INTEGER NOT NULL CHECK(tick>=0),
+ bytes INTEGER NOT NULL CHECK(bytes>=0)
+) STRICT;
+CREATE INDEX open_charges_by_tick ON open_blob_charges(tick);
+CREATE INDEX open_charges_by_source ON open_blob_charges(source,tick);
 CREATE INDEX temporary_by_blob ON temporary_blob_holds(blob_id);
 CREATE TRIGGER temporary_no_update BEFORE UPDATE ON temporary_blob_holds BEGIN SELECT RAISE(ABORT,'immutable_temporary_promise'); END;
 -- 仮保存と隔離参照が重なっても、実在する同一Blobの実長は一度だけ課金する。
@@ -1023,6 +1031,7 @@ pub struct RecordWriter {
     began_clean: bool,
     publication_block: Option<Id>,
     listings: Vec<listing::Snapshot>,
+    open_clock: (Option<i64>, std::time::Instant),
     rate_clock: submission_rate::RateClock,
     records: u64,
     bytes: u64,
@@ -1043,6 +1052,7 @@ impl RecordWriter {
             began_clean: false,
             publication_block: None,
             listings: Vec::new(),
+            open_clock: (None, std::time::Instant::now()),
             rate_clock: submission_rate::RateClock::default(),
             records: 0,
             bytes: 0,
@@ -1169,7 +1179,7 @@ mod tests;
 
 #[path = "blob_store.rs"]
 mod blobs;
-pub use blobs::{BlobRecovery, BlobStored, TemporaryBlob, TemporaryLimits};
+pub use blobs::{BlobRecovery, BlobStored, OpenBlobBudget, TemporaryBlob, TemporaryLimits};
 
 #[path = "evaluation.rs"]
 mod evaluation;
