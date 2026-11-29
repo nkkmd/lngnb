@@ -73,6 +73,7 @@ impl OpenBlobBudget {
 enum Hold {
     Manual,
     Temporary {
+        receipt: Option<receipt::ReceiptKey>,
         open: Option<OpenBlobBudget>,
         ttl: u64,
         limits: TemporaryLimits,
@@ -424,7 +425,7 @@ impl RecordWriter {
         ttl_seconds: u64,
         limits: TemporaryLimits,
     ) -> Result<TemporaryBlob> {
-        self.stage_with_budget(id, input, ttl_seconds, limits, None)
+        self.stage_with_budget(id, input, ttl_seconds, limits, None, None)
     }
 
     pub fn stage_open_blob(
@@ -435,7 +436,35 @@ impl RecordWriter {
         limits: TemporaryLimits,
         budget: OpenBlobBudget,
     ) -> Result<TemporaryBlob> {
-        self.stage_with_budget(id, input, ttl_seconds, limits, Some(budget))
+        self.stage_with_budget(id, input, ttl_seconds, limits, Some(budget), None)
+    }
+
+    /// 受付票、Open容量と期限付き仮保存を同じトランザクションで確定する。
+    pub fn receive_open_blob(
+        &mut self,
+        id: Id,
+        input: impl Read,
+        ttl_seconds: u64,
+        limits: TemporaryLimits,
+        budget: OpenBlobBudget,
+        max_receipts: u64,
+    ) -> Result<(TemporaryBlob, SubmissionReceipt)> {
+        if self.failed {
+            return Err(StorageError::UnresolvedFailure);
+        }
+        // 単一writerの下で、本文を読む前にRecord/Blob共通の受付票枠を確認する。
+        let full: bool = self.store.conn.query_row(
+            "SELECT count(*)>=?1 FROM submission_receipts",
+            [max_receipts],
+            |row| row.get(0),
+        )?;
+        if full {
+            return Err(StorageError::Capacity);
+        }
+        let (key, receipt) = receipt::ReceiptKey::issue()?;
+        let held =
+            self.stage_with_budget(id, input, ttl_seconds, limits, Some(budget), Some(key))?;
+        Ok((held, receipt))
     }
 
     fn stage_with_budget(
@@ -445,6 +474,7 @@ impl RecordWriter {
         ttl_seconds: u64,
         limits: TemporaryLimits,
         open: Option<OpenBlobBudget>,
+        receipt: Option<receipt::ReceiptKey>,
     ) -> Result<TemporaryBlob> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
@@ -476,6 +506,7 @@ impl RecordWriter {
             input,
             Hold::Temporary {
                 open,
+                receipt,
                 ttl: ttl_seconds,
                 limits,
                 id: hold_id,
@@ -716,6 +747,7 @@ impl RecordWriter {
             Hold::Manual => None,
             Hold::Temporary {
                 open: _,
+                receipt: _,
                 ttl,
                 limits,
                 id: hold_id,
@@ -759,6 +791,15 @@ impl RecordWriter {
         advance(&tx)?;
         if let Some(t) = temporary {
             tx.execute("INSERT INTO temporary_blob_holds(hold_id,blob_id,created_at,expires_at,generation) SELECT ?1,?2,?3,?4,generation FROM storage_state WHERE singleton=1",params![&t.hold_id,&id.bytes,t.created_at,t.expires_at])?;
+            if let Hold::Temporary {
+                receipt: Some(key), ..
+            } = hold
+            {
+                tx.execute(
+                    "INSERT INTO submission_receipts(id,verifier,hold_id,received_at) VALUES(?1,?2,?3,?4)",
+                    params![key.id, key.verifier, t.hold_id, t.created_at],
+                )?;
+            }
             if let Some((source, base, start)) = charge {
                 let tick = elapsed_tick(base, start)?;
                 tx.execute(

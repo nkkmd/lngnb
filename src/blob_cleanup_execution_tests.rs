@@ -71,7 +71,7 @@ fn outstanding_plan_cannot_remove_a_preexisting_quarantine_reference() {
     )
     .unwrap();
     tx.execute(
-        "INSERT INTO record_receipts VALUES(randomblob(32),randomblob(32),?1,unixepoch())",
+        "INSERT INTO submission_receipts(id,verifier,record_id,received_at) VALUES(randomblob(32),randomblob(32),?1,unixepoch())",
         [record.id().bytes],
     )
     .unwrap();

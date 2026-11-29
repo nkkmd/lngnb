@@ -395,7 +395,7 @@ fn record_and_both_retention_changes_roll_back_if_plan_cancellation_cannot_persi
             assert!(result.is_err());
             assert_eq!(w.store.generation().unwrap(), g);
             assert!(w.store.record(r.id()).unwrap().is_none());
-            assert_eq!(count(&w.store, "record_receipts"), 0);
+            assert_eq!(count(&w.store, "submission_receipts"), 0);
             assert_eq!(count(&w.store, "quarantine_records"), 0);
             assert_eq!(count(&w.store, "manual_blob_holds"), 0);
             assert_eq!(count(&w.store, "temporary_blob_holds"), 1);
