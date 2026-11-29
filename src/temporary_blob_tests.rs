@@ -500,6 +500,7 @@ fn capacity_sql_interruption_after_file_placement_keeps_orphan_and_manual_hold()
             target,
             Cursor::new(b"placed but not committed"),
             Hold::Temporary {
+                receipt: None,
                 open: None,
                 ttl: 1,
                 limits: TemporaryLimits::default(),
@@ -579,5 +580,88 @@ fn open_budget_expires_independently_of_the_hold_and_rolls_back_with_it() {
     assert!(put(&mut w).is_err());
     assert_eq!(count(&w.store, "temporary_blob_holds"), 2);
     assert_eq!(count(&w.store, "open_blob_charges"), 2);
+    assert!(w.finish().is_err());
+}
+
+#[test]
+fn blob_receipts_bind_individual_promises_and_survive_reopen() {
+    use data_encoding::BASE32_NOPAD;
+    use sha2::{Digest, Sha256};
+    let temp = Temp::new();
+    let mut w = temp.store().begin().unwrap();
+    let budget = OpenBlobBudget::new([127, 0, 0, 1].into());
+    let mut accepted = Vec::new();
+    for ttl in [30, 60] {
+        accepted.push(
+            w.receive_open_blob(
+                id::blob_id(b"abc"),
+                &b"abc"[..],
+                ttl,
+                TemporaryLimits::default(),
+                budget,
+                DEFAULT_MAX_RECEIPTS,
+            )
+            .unwrap(),
+        );
+    }
+    assert_ne!(accepted[0].1.id, accepted[1].1.id);
+    assert_ne!(accepted[0].1.secret.as_str(), accepted[1].1.secret.as_str());
+    w.receive_record(&fixture()).unwrap();
+    assert!(matches!(
+        w.receive_open_blob(
+            id::blob_id(b"abc"),
+            &b"abc"[..],
+            30,
+            TemporaryLimits::default(),
+            budget,
+            3
+        ),
+        Err(StorageError::Capacity)
+    ));
+    w.finish().unwrap();
+    let store = RecordStore::open(&temp.data(), Limits::default()).unwrap();
+    assert_eq!(count(&store, "blobs"), 1);
+    assert_eq!(count(&store, "open_blob_charges"), 2);
+    for (held, receipt) in accepted {
+        let decode = |s: &str| {
+            BASE32_NOPAD
+                .decode(s.to_ascii_uppercase().as_bytes())
+                .unwrap()
+        };
+        let id = decode(receipt.id.strip_prefix("ri1_").unwrap());
+        let secret = decode(receipt.secret.strip_prefix("rs1_").unwrap());
+        let digest = Sha256::new()
+            .chain_update(b"lngnb:receipt-secret:1\0")
+            .chain_update(secret)
+            .finalize();
+        let verified: bool = store.conn.query_row("SELECT hold_id=?2 AND verifier=?3 AND received_at=?4 AND record_id IS NULL FROM submission_receipts WHERE id=?1", params![id,held.hold_id,&digest[..],held.created_at], |r| r.get(0)).unwrap();
+        assert!(verified);
+    }
+}
+
+#[test]
+fn blob_receipt_save_failure_rolls_back_charge_and_promise() {
+    let temp = Temp::new();
+    let mut w = temp.store().begin().unwrap();
+    w.store.conn.execute_batch("CREATE TEMP TRIGGER refuse BEFORE INSERT ON submission_receipts BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    assert!(
+        w.receive_open_blob(
+            id::blob_id(b"abc"),
+            &b"abc"[..],
+            30,
+            TemporaryLimits::default(),
+            OpenBlobBudget::new([127, 0, 0, 1].into()),
+            DEFAULT_MAX_RECEIPTS,
+        )
+        .is_err()
+    );
+    for table in [
+        "blobs",
+        "temporary_blob_holds",
+        "submission_receipts",
+        "open_blob_charges",
+    ] {
+        assert_eq!(count(&w.store, table), 0);
+    }
     assert!(w.finish().is_err());
 }

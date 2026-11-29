@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -79,11 +79,13 @@ CREATE TABLE submission_token_scope (
  knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
  PRIMARY KEY(verifier,knowledge)
 ) STRICT;
-CREATE TABLE record_receipts (
+CREATE TABLE submission_receipts (
  id BLOB PRIMARY KEY NOT NULL CHECK(length(id)=32),
  verifier BLOB NOT NULL CHECK(length(verifier)=32),
- record_id BLOB NOT NULL REFERENCES quarantine_records(id),
- received_at INTEGER NOT NULL
+ record_id BLOB REFERENCES quarantine_records(id),
+ hold_id BLOB UNIQUE REFERENCES temporary_blob_holds(hold_id),
+ received_at INTEGER NOT NULL,
+ CHECK ((record_id IS NULL) != (hold_id IS NULL))
 ) STRICT;
 CREATE TABLE record_inspection (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -1232,5 +1234,5 @@ mod managed_payload;
 mod receipt;
 mod submission_rate;
 mod token_ledger;
-pub use receipt::{QuarantinePayload, RecordReceipt};
+pub use receipt::{DEFAULT_MAX_RECEIPTS, QuarantinePayload, RecordReceipt, SubmissionReceipt};
 pub use submission_rate::{SubmissionRateLimits, SubmissionSource};

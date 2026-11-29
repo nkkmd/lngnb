@@ -5,10 +5,13 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// commitが成功した受付。秘密をDebugや通常ログに含めない。
-pub struct RecordReceipt {
+pub struct SubmissionReceipt {
     pub id: String,
     pub secret: Zeroizing<String>,
 }
+
+pub type RecordReceipt = SubmissionReceipt;
+pub const DEFAULT_MAX_RECEIPTS: u64 = 100_000;
 
 /// 管理用の本文照合結果。各隔離Revisionの宣言に対して判定する。
 #[derive(Debug, PartialEq, Eq)]
@@ -141,12 +144,33 @@ impl RecordWriter {
     }
 }
 
-struct Credentials {
-    id: [u8; 32],
-    secret: Zeroizing<[u8; 32]>,
+#[derive(Clone, Copy)]
+pub(super) struct ReceiptKey {
+    pub(super) id: [u8; 32],
+    pub(super) verifier: [u8; 32],
 }
 
-impl Credentials {
+impl ReceiptKey {
+    pub(super) fn issue() -> Result<(Self, RecordReceipt)> {
+        let mut id = [0; 32];
+        let mut raw = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut id).map_err(|_| StorageError::RandomUnavailable)?;
+        getrandom::getrandom(raw.as_mut()).map_err(|_| StorageError::RandomUnavailable)?;
+        let verifier = Sha256::new()
+            .chain_update(b"lngnb:receipt-secret:1\0")
+            .chain_update(raw.as_slice())
+            .finalize()
+            .into();
+        let mut secret = Zeroizing::new(String::from("rs1_"));
+        BASE32_NOPAD.encode_append(raw.as_slice(), &mut secret);
+        secret.make_ascii_lowercase();
+        let receipt = RecordReceipt {
+            id: format!("ri1_{}", BASE32_NOPAD.encode(&id).to_ascii_lowercase()),
+            secret,
+        };
+        Ok((Self { id, verifier }, receipt))
+    }
+
     fn persist(
         &self,
         tx: &Transaction<'_>,
@@ -170,7 +194,7 @@ impl Credentials {
             return Err(StorageError::Corrupt);
         }
         let full: bool = tx.query_row(
-            "SELECT (SELECT count(*) FROM record_receipts)>=?1
+            "SELECT (SELECT count(*) FROM submission_receipts)>=?1
              OR (SELECT sum(length(bytes)) FROM quarantine_records)>?2",
             params![max_receipts, max_bytes],
             |row| row.get(0),
@@ -178,13 +202,9 @@ impl Credentials {
         if full {
             return Err(StorageError::Capacity);
         }
-        let verifier = Sha256::new()
-            .chain_update(b"lngnb:receipt-secret:1\0")
-            .chain_update(self.secret.as_slice())
-            .finalize();
         tx.execute(
-            "INSERT INTO record_receipts VALUES(?1,?2,?3,unixepoch())",
-            params![self.id, &verifier[..], record.id().bytes],
+            "INSERT INTO submission_receipts(id,verifier,record_id,received_at) VALUES(?1,?2,?3,unixepoch())",
+            params![self.id, self.verifier, record.id().bytes],
         )?;
         Ok(())
     }
@@ -193,7 +213,7 @@ impl Credentials {
 impl RecordWriter {
     /// 局所検査済みRecordの内部受付。HTTP投稿の認証や頻度予算を代行しない。
     pub fn receive_record(&mut self, record: &LocalRecord) -> Result<RecordReceipt> {
-        self.receive_record_with_limits(record, 64 * 1024 * 1024, 100_000)
+        self.receive_record_with_limits(record, 64 * 1024 * 1024, DEFAULT_MAX_RECEIPTS)
     }
 
     fn receive_record_with_limits(
@@ -205,13 +225,7 @@ impl RecordWriter {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
         }
-        let mut credentials = Credentials {
-            id: [0; 32],
-            secret: Zeroizing::new([0; 32]),
-        };
-        getrandom::getrandom(&mut credentials.id).map_err(|_| StorageError::RandomUnavailable)?;
-        getrandom::getrandom(credentials.secret.as_mut())
-            .map_err(|_| StorageError::RandomUnavailable)?;
+        let (credentials, receipt) = ReceiptKey::issue()?;
         let result = (|| {
             let capacity = self.store.capacity()?;
             let reserve = record.bytes().len() as u64 * 4 + 65536;
@@ -237,16 +251,7 @@ impl RecordWriter {
             }
             return Err(error);
         }
-        let mut secret = Zeroizing::new(String::from("rs1_"));
-        BASE32_NOPAD.encode_append(credentials.secret.as_slice(), &mut secret);
-        secret.make_ascii_lowercase();
-        Ok(RecordReceipt {
-            id: format!(
-                "ri1_{}",
-                BASE32_NOPAD.encode(&credentials.id).to_ascii_lowercase()
-            ),
-            secret,
-        })
+        Ok(receipt)
     }
 }
 
@@ -388,7 +393,7 @@ mod tests {
             assert_eq!(table, name);
             match table.as_str() {
                 "quarantine_records" => assert_eq!(new.len(), 1),
-                "record_receipts" => assert_eq!(new.len(), 2),
+                "submission_receipts" => assert_eq!(new.len(), 2),
                 "record_inspection" => assert_ne!(old, new),
                 _ => assert_eq!(old, new, "{table}"),
             }
@@ -406,7 +411,7 @@ mod tests {
             let id = decode(receipt.id.strip_prefix("ri1_").unwrap());
             let secret = decode(receipt.secret.strip_prefix("rs1_").unwrap());
             let (bytes, verifier): (Vec<u8>, Vec<u8>) = store.conn.query_row(
-                "SELECT q.bytes,r.verifier FROM record_receipts r JOIN quarantine_records q ON q.id=r.record_id WHERE r.id=?1",
+                "SELECT q.bytes,r.verifier FROM submission_receipts r JOIN quarantine_records q ON q.id=r.record_id WHERE r.id=?1",
                 [id], |row| Ok((row.get(0)?, row.get(1)?)),
             ).unwrap();
             assert_eq!(bytes, record.bytes());
@@ -479,7 +484,7 @@ mod tests {
             .store
             .conn
             .execute_batch(
-                "CREATE TEMP TRIGGER refuse BEFORE INSERT ON record_receipts
+                "CREATE TEMP TRIGGER refuse BEFORE INSERT ON submission_receipts
              BEGIN SELECT RAISE(ABORT,'test refusal'); END;",
             )
             .unwrap();
