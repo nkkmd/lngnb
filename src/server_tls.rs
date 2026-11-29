@@ -262,6 +262,61 @@ mod tests {
     }
 
     #[test]
+    fn open_blob_put_commits_only_complete_tls_requests() {
+        use crate::fixed_record_http::FixedRecordHttpsListener;
+        use crate::storage::{DistributionGate, Limits, RecordStore};
+        use std::io::Write;
+        use std::net::TcpStream;
+        use std::time::{Duration, Instant};
+        let temp = TempDir::new();
+        let (cert, key) = temp.certificate("put");
+        let mut listener = FixedRecordHttpsListener::bind(
+            ([127, 0, 0, 1], 0).into(),
+            load_server_config(&cert, &key).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut writer = RecordStore::initialize(&temp.0.join("data"), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let id = crate::id::blob_id(b"abc");
+        let mut request = |listener: &mut FixedRecordHttpsListener, length: usize| {
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut client = rustls::StreamOwned::new(verified_client(&cert), socket);
+            let response = std::thread::spawn(move || {
+                write!(client,"PUT /v1/blobs/{id} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\n\r\nabc").unwrap();
+                client.conn.send_close_notify();
+                client.flush().unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                response
+            });
+            listener
+                .serve_ready(
+                    &mut writer,
+                    DistributionGate::Open,
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .unwrap();
+            response.join().unwrap()
+        };
+        assert!(request(&mut listener, 0).starts_with("HTTP/1.1 405 "));
+        listener.enable_open_blob_put();
+        assert!(request(&mut listener, 4).starts_with("HTTP/1.1 400 "));
+        let response = request(&mut listener, 3);
+        assert!(response.starts_with("HTTP/1.1 202 "));
+        let json: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(json["object_id"], id.to_string());
+        assert_eq!(json["persisted"], true);
+        writer.finish().unwrap();
+    }
+
+    #[test]
     fn rejects_mismatched_multiple_symlinked_and_public_keys() {
         let temp = TempDir::new();
         let (cert, key) = temp.certificate("server");

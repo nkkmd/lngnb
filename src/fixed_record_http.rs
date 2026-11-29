@@ -171,6 +171,7 @@ impl TrustedProxySources {
 
 /// 明示的なTLS設定で固定Recordだけを提供するHTTPS待受け。
 pub struct FixedRecordHttpsListener {
+    open_blob_put: bool,
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
     host: Option<HttpsHost>,
@@ -192,9 +193,14 @@ impl FixedRecordHttpsListener {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
+            open_blob_put: false,
             config: Arc::new(config),
             host,
         })
+    }
+
+    pub fn enable_open_blob_put(&mut self) {
+        self.open_blob_put = true;
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -212,8 +218,8 @@ impl FixedRecordHttpsListener {
         gate: DistributionGate,
         deadline: Instant,
     ) -> Result<(), StorageError> {
-        let socket = match self.listener.accept() {
-            Ok((socket, _)) => socket,
+        let (socket, peer) = match self.listener.accept() {
+            Ok(pair) => pair,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(error) => return Err(error.into()),
         };
@@ -234,6 +240,7 @@ impl FixedRecordHttpsListener {
             deadline,
             deadline,
             self.host.as_ref(),
+            self.open_blob_put.then_some(peer.ip()),
         )?;
         stream.conn.send_close_notify();
         // 応答送信後の切断は保存セッションの失敗にしない。
@@ -330,6 +337,7 @@ pub fn serve_fixed_record_connection(
         read_deadline,
         write_deadline,
         None,
+        None,
     )
 }
 
@@ -340,11 +348,23 @@ fn serve_request(
     read_deadline: Instant,
     write_deadline: Instant,
     expected_host: Option<&HttpsHost>,
+    open_source: Option<std::net::IpAddr>,
 ) -> Result<bool, StorageError> {
     let mut reader = BufReader::new(stream);
     let head = read_request_head_from(&mut reader, read_deadline, |stream| {
         stream.read_until_deadline(read_deadline)
     })?;
+    if let Some(source) = open_source.filter(|_| head.starts_with(b"PUT /v1/blobs/")) {
+        return blob_put::serve(
+            writer,
+            gate,
+            &mut reader,
+            &head,
+            expected_host,
+            source,
+            write_deadline,
+        );
+    }
     let (method, target, host) =
         parse_bodyless_request(&head).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     if expected_host.is_some_and(|expected| HttpsHost::parse(host).as_ref() != Some(expected)) {
@@ -381,7 +401,19 @@ fn serve_request(
             } else {
                 (400, INVALID)
             };
-            write_response(stream, write_deadline, method, status, JSON, body)?;
+            if status == 405 && open_source.is_some() {
+                write_response_with_headers(
+                    stream,
+                    write_deadline,
+                    method,
+                    status,
+                    JSON,
+                    body,
+                    "Allow: GET, PUT\r\n",
+                )?;
+            } else {
+                write_response(stream, write_deadline, method, status, JSON, body)?;
+            }
             return Ok(true);
         }
     }
@@ -671,6 +703,11 @@ fn write_response_with_headers(
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        403 => "Forbidden",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -678,7 +715,11 @@ fn write_response_with_headers(
         503 => "Service Unavailable",
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    let allow = if status == 405 { "Allow: GET\r\n" } else { "" };
+    let allow = if status == 405 && headers.is_empty() {
+        "Allow: GET\r\n"
+    } else {
+        ""
+    };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n\
          Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{allow}{headers}\r\n",
@@ -1017,3 +1058,5 @@ mod tests {
         assert!(response.ends_with("\r\n\r\nerror"));
     }
 }
+
+mod blob_put;

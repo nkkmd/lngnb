@@ -439,6 +439,18 @@ impl RecordWriter {
         self.stage_with_budget(id, input, ttl_seconds, limits, Some(budget), None)
     }
 
+    pub(crate) fn blob_input_limit(&self) -> u64 {
+        self.store.limits.max_blob_bytes
+    }
+
+    pub(crate) fn receipt_expiration_utc(&self, expires: i64) -> Result<String> {
+        Ok(self.store.conn.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?1,'unixepoch')",
+            [expires],
+            |row| row.get(0),
+        )?)
+    }
+
     /// 受付票、Open容量と期限付き仮保存を同じトランザクションで確定する。
     pub fn receive_open_blob(
         &mut self,
