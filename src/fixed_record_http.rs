@@ -172,6 +172,7 @@ impl TrustedProxySources {
 /// 明示的なTLS設定で固定Recordだけを提供するHTTPS待受け。
 pub struct FixedRecordHttpsListener {
     open_blob_put: bool,
+    refresh_after_put: Option<Instant>,
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
     host: Option<HttpsHost>,
@@ -194,6 +195,7 @@ impl FixedRecordHttpsListener {
         Ok(Self {
             listener,
             open_blob_put: false,
+            refresh_after_put: None,
             config: Arc::new(config),
             host,
         })
@@ -212,12 +214,44 @@ impl FixedRecordHttpsListener {
         self.config = Arc::new(config);
     }
 
+    fn refresh_due(
+        &mut self,
+        writer: &mut RecordWriter,
+        records: u64,
+        deadline: Instant,
+    ) -> Result<(), StorageError> {
+        if self
+            .refresh_after_put
+            .is_none_or(|when| when > Instant::now())
+        {
+            return Ok(());
+        }
+        let elapsed = deadline.saturating_duration_since(Instant::now());
+        if elapsed.is_zero() {
+            return Ok(());
+        }
+        match writer.refresh_after_blob_put(crate::storage::EvaluationLimits {
+            records,
+            elapsed,
+            ..Default::default()
+        }) {
+            Ok(()) => self.refresh_after_put = None,
+            Err(StorageError::BudgetExceeded | StorageError::Capacity) => {
+                self.refresh_after_put = Some(Instant::now() + std::time::Duration::from_secs(5));
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
     pub(crate) fn serve_ready(
         &mut self,
         writer: &mut RecordWriter,
         gate: DistributionGate,
         deadline: Instant,
+        records: u64,
     ) -> Result<(), StorageError> {
+        self.refresh_due(writer, records, deadline)?;
         let (socket, peer) = match self.listener.accept() {
             Ok(pair) => pair,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
@@ -233,19 +267,21 @@ impl FixedRecordHttpsListener {
         }
 
         let mut stream = rustls::StreamOwned::new(connection, socket);
-        serve_request(
+        let response = serve_request(
             writer,
             gate,
             &mut stream,
             deadline,
             deadline,
             self.host.as_ref(),
-            self.open_blob_put.then_some(peer.ip()),
-        )?;
+            self.open_blob_put
+                .then_some((peer.ip(), &mut self.refresh_after_put)),
+        );
         stream.conn.send_close_notify();
         // 応答送信後の切断は保存セッションの失敗にしない。
         let _ = stream.flush();
-        Ok(())
+        self.refresh_due(writer, records, deadline)?;
+        response.map(|_| ())
     }
 }
 
@@ -348,22 +384,24 @@ fn serve_request(
     read_deadline: Instant,
     write_deadline: Instant,
     expected_host: Option<&HttpsHost>,
-    open_source: Option<std::net::IpAddr>,
+    mut open_source: Option<(std::net::IpAddr, &mut Option<Instant>)>,
 ) -> Result<bool, StorageError> {
     let mut reader = BufReader::new(stream);
     let head = read_request_head_from(&mut reader, read_deadline, |stream| {
         stream.read_until_deadline(read_deadline)
     })?;
-    if let Some(source) = open_source.filter(|_| head.starts_with(b"PUT /v1/blobs/")) {
-        return blob_put::serve(
-            writer,
-            gate,
-            &mut reader,
-            &head,
-            expected_host,
-            source,
-            write_deadline,
-        );
+    if head.starts_with(b"PUT /v1/blobs/") {
+        if let Some((source, refresh)) = open_source.take() {
+            return blob_put::serve(
+                writer,
+                gate,
+                &mut reader,
+                &head,
+                expected_host,
+                (source, refresh),
+                write_deadline,
+            );
+        }
     }
     let (method, target, host) =
         parse_bodyless_request(&head).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;

@@ -230,6 +230,7 @@ mod tests {
                 &mut writer,
                 DistributionGate::Open,
                 Instant::now() + Duration::from_millis(50),
+                10_000,
             )
             .unwrap();
         assert_eq!(stalled.read(&mut [0]).unwrap(), 0);
@@ -255,6 +256,7 @@ mod tests {
                 &mut writer,
                 DistributionGate::Open,
                 Instant::now() + Duration::from_secs(2),
+                10_000,
             )
             .unwrap();
         reader.join().unwrap();
@@ -300,6 +302,7 @@ mod tests {
                     &mut writer,
                     DistributionGate::Open,
                     Instant::now() + Duration::from_secs(2),
+                    10_000,
                 )
                 .unwrap();
             response.join().unwrap()

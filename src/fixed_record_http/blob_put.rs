@@ -102,11 +102,11 @@ pub(super) fn serve<S: RequestStream>(
     reader: &mut BufReader<&mut S>,
     head: &[u8],
     host: Option<&HttpsHost>,
-    source: IpAddr,
+    (source, refresh): (IpAddr, &mut Option<Instant>),
     deadline: Instant,
 ) -> Result<bool, StorageError> {
     let result = (|| -> Result<_, Failure> {
-        if gate != DistributionGate::Open {
+        if gate != DistributionGate::Open || refresh.is_some() {
             return Err((503, "storage_unavailable"));
         }
         if !writer
@@ -122,6 +122,7 @@ pub(super) fn serve<S: RequestStream>(
         if length > writer.blob_input_limit() {
             return Err((413, "policy_limit"));
         }
+        *refresh = Some(Instant::now());
         let (held, receipt) = writer
             .receive_open_blob(
                 id,
