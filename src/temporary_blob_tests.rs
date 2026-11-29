@@ -729,3 +729,47 @@ fn interrupted_open_upload_cleans_staging_and_allows_retry() {
     .unwrap();
     w.finish().unwrap();
 }
+
+#[test]
+fn open_put_refresh_keeps_dirty_state_until_the_full_evaluation_fits() {
+    let tmp = Temp::new();
+    let mut writer = tmp.store().begin().unwrap();
+    writer.insert(&fixture()).unwrap();
+    writer.revalidate(EvaluationLimits::default()).unwrap();
+    let dirty = |w: &RecordWriter| {
+        w.store
+            .conn
+            .query_row(
+                "SELECT dirty FROM evaluation_state WHERE singleton=1",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+    assert!(!dirty(&writer));
+    let data = b"new private blob";
+    writer
+        .receive_open_blob(
+            id::blob_id(data),
+            data.as_slice(),
+            30,
+            TemporaryLimits::default(),
+            OpenBlobBudget::new([127, 0, 0, 1].into()),
+            DEFAULT_MAX_RECEIPTS,
+        )
+        .unwrap();
+    assert!(dirty(&writer));
+    assert!(matches!(
+        writer.refresh_after_blob_put(EvaluationLimits {
+            records: 0,
+            ..Default::default()
+        }),
+        Err(StorageError::BudgetExceeded)
+    ));
+    assert!(dirty(&writer));
+    writer
+        .refresh_after_blob_put(EvaluationLimits::default())
+        .unwrap();
+    assert!(!dirty(&writer));
+    writer.finish().unwrap();
+}

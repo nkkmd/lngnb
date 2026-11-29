@@ -54,6 +54,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let mut https_cert = None;
     let mut https_key = None;
     let mut https_host = None;
+    let mut open_blob_put = false;
     let mut public_base_url = None;
     let mut trusted_proxies = lngnb::fixed_record_http::TrustedProxySources::default();
     let mut timeout = None;
@@ -131,6 +132,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
                         .and_then(lngnb::citation::PublicBaseUrl::parse)
                         .ok_or_else(usage)?,
                 );
+            }
+            Some("--https-blob-put") if action == "serve" && !open_blob_put && value == "open" => {
+                open_blob_put = true;
             }
             Some("--https-host") if action == "serve" && https_host.is_none() => {
                 https_host = Some(
@@ -289,12 +293,13 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         https_host = Some(host);
     }
     let https = match (https_listen, https_cert, https_key, https_host) {
-        (None, None, None, None) => None,
+        (None, None, None, None) if !open_blob_put => None,
         (Some(address), Some(cert), Some(key), host)
             if address.ip().is_loopback() || host.is_some() =>
         {
             Some(HttpsOptions {
                 address,
+                open_blob_put,
                 cert,
                 key,
                 host,
@@ -616,7 +621,16 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
+        assert!(
+            parse_args(&["--https-blob-put", "open"])
+                .unwrap()
+                .https
+                .unwrap()
+                .open_blob_put
+        );
+        assert!(parse_args(&["--https-blob-put", "unknown"]).is_err());
         let options = parse_args(&[]).unwrap().https.unwrap();
+        assert!(!options.open_blob_put);
         assert_eq!(
             options.host,
             lngnb::fixed_record_http::HttpsHost::parse("relay.example:443")

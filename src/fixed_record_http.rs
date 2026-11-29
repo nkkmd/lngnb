@@ -171,6 +171,8 @@ impl TrustedProxySources {
 
 /// 明示的なTLS設定で固定Recordだけを提供するHTTPS待受け。
 pub struct FixedRecordHttpsListener {
+    open_blob_put: bool,
+    refresh_after_put: Option<Instant>,
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
     host: Option<HttpsHost>,
@@ -192,9 +194,15 @@ impl FixedRecordHttpsListener {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
+            open_blob_put: false,
+            refresh_after_put: None,
             config: Arc::new(config),
             host,
         })
+    }
+
+    pub fn enable_open_blob_put(&mut self) {
+        self.open_blob_put = true;
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -206,14 +214,46 @@ impl FixedRecordHttpsListener {
         self.config = Arc::new(config);
     }
 
+    fn refresh_due(
+        &mut self,
+        writer: &mut RecordWriter,
+        records: u64,
+        deadline: Instant,
+    ) -> Result<(), StorageError> {
+        if self
+            .refresh_after_put
+            .is_none_or(|when| when > Instant::now())
+        {
+            return Ok(());
+        }
+        let elapsed = deadline.saturating_duration_since(Instant::now());
+        if elapsed.is_zero() {
+            return Ok(());
+        }
+        match writer.refresh_after_blob_put(crate::storage::EvaluationLimits {
+            records,
+            elapsed,
+            ..Default::default()
+        }) {
+            Ok(()) => self.refresh_after_put = None,
+            Err(StorageError::BudgetExceeded | StorageError::Capacity) => {
+                self.refresh_after_put = Some(Instant::now() + std::time::Duration::from_secs(5));
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
     pub(crate) fn serve_ready(
         &mut self,
         writer: &mut RecordWriter,
         gate: DistributionGate,
         deadline: Instant,
+        records: u64,
     ) -> Result<(), StorageError> {
-        let socket = match self.listener.accept() {
-            Ok((socket, _)) => socket,
+        self.refresh_due(writer, records, deadline)?;
+        let (socket, peer) = match self.listener.accept() {
+            Ok(pair) => pair,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(error) => return Err(error.into()),
         };
@@ -227,18 +267,21 @@ impl FixedRecordHttpsListener {
         }
 
         let mut stream = rustls::StreamOwned::new(connection, socket);
-        serve_request(
+        let response = serve_request(
             writer,
             gate,
             &mut stream,
             deadline,
             deadline,
             self.host.as_ref(),
-        )?;
+            self.open_blob_put
+                .then_some((peer.ip(), &mut self.refresh_after_put)),
+        );
         stream.conn.send_close_notify();
         // 応答送信後の切断は保存セッションの失敗にしない。
         let _ = stream.flush();
-        Ok(())
+        self.refresh_due(writer, records, deadline)?;
+        response.map(|_| ())
     }
 }
 
@@ -330,6 +373,7 @@ pub fn serve_fixed_record_connection(
         read_deadline,
         write_deadline,
         None,
+        None,
     )
 }
 
@@ -340,11 +384,25 @@ fn serve_request(
     read_deadline: Instant,
     write_deadline: Instant,
     expected_host: Option<&HttpsHost>,
+    mut open_source: Option<(std::net::IpAddr, &mut Option<Instant>)>,
 ) -> Result<bool, StorageError> {
     let mut reader = BufReader::new(stream);
     let head = read_request_head_from(&mut reader, read_deadline, |stream| {
         stream.read_until_deadline(read_deadline)
     })?;
+    if head.starts_with(b"PUT /v1/blobs/") {
+        if let Some((source, refresh)) = open_source.take() {
+            return blob_put::serve(
+                writer,
+                gate,
+                &mut reader,
+                &head,
+                expected_host,
+                (source, refresh),
+                write_deadline,
+            );
+        }
+    }
     let (method, target, host) =
         parse_bodyless_request(&head).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     if expected_host.is_some_and(|expected| HttpsHost::parse(host).as_ref() != Some(expected)) {
@@ -381,7 +439,19 @@ fn serve_request(
             } else {
                 (400, INVALID)
             };
-            write_response(stream, write_deadline, method, status, JSON, body)?;
+            if status == 405 && open_source.is_some() {
+                write_response_with_headers(
+                    stream,
+                    write_deadline,
+                    method,
+                    status,
+                    JSON,
+                    body,
+                    "Allow: GET, PUT\r\n",
+                )?;
+            } else {
+                write_response(stream, write_deadline, method, status, JSON, body)?;
+            }
             return Ok(true);
         }
     }
@@ -671,6 +741,11 @@ fn write_response_with_headers(
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        403 => "Forbidden",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -678,7 +753,11 @@ fn write_response_with_headers(
         503 => "Service Unavailable",
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    let allow = if status == 405 { "Allow: GET\r\n" } else { "" };
+    let allow = if status == 405 && headers.is_empty() {
+        "Allow: GET\r\n"
+    } else {
+        ""
+    };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n\
          Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{allow}{headers}\r\n",
@@ -1017,3 +1096,5 @@ mod tests {
         assert!(response.ends_with("\r\n\r\nerror"));
     }
 }
+
+mod blob_put;

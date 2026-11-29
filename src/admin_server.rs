@@ -334,6 +334,7 @@ impl Drop for Signals {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct HttpsOptions {
+    pub open_blob_put: bool,
     pub address: SocketAddr,
     pub cert: PathBuf,
     pub key: PathBuf,
@@ -369,11 +370,15 @@ fn serve(
     let mut https = https_options
         .map(|options| {
             let config = lngnb::server_tls::load_server_config(&options.cert, &options.key)?;
-            lngnb::fixed_record_http::FixedRecordHttpsListener::bind(
+            let mut listener = lngnb::fixed_record_http::FixedRecordHttpsListener::bind(
                 options.address,
                 config,
                 options.host.clone(),
-            )
+            )?;
+            if options.open_blob_put {
+                listener.enable_open_blob_put();
+            }
+            Ok::<_, std::io::Error>(listener)
         })
         .transpose()
         .map_err(|_| Error::Unconfirmed)?;

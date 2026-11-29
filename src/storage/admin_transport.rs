@@ -225,8 +225,9 @@ impl Listener {
         https: &mut crate::fixed_record_http::FixedRecordHttpsListener,
         deadline: Instant,
     ) -> Result<()> {
+        let records = self.evaluation_records;
         self.serve_fixed_record(|writer| {
-            https.serve_ready(writer, super::DistributionGate::Open, deadline)
+            https.serve_ready(writer, super::DistributionGate::Open, deadline, records)
         })
     }
 

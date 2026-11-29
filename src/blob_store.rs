@@ -439,6 +439,34 @@ impl RecordWriter {
         self.stage_with_budget(id, input, ttl_seconds, limits, Some(budget), None)
     }
 
+    /// Blob到着・転送失敗で無効化された判定は、既存の公開規則で再計算する。
+    pub(crate) fn refresh_after_blob_put(&mut self, limits: EvaluationLimits) -> Result<()> {
+        if self.failed {
+            return Err(StorageError::UnresolvedFailure);
+        }
+        let dirty: bool = self.store.conn.query_row(
+            "SELECT dirty FROM evaluation_state WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        if dirty {
+            self.revalidate(limits)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn blob_input_limit(&self) -> u64 {
+        self.store.limits.max_blob_bytes
+    }
+
+    pub(crate) fn receipt_expiration_utc(&self, expires: i64) -> Result<String> {
+        Ok(self.store.conn.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?1,'unixepoch')",
+            [expires],
+            |row| row.get(0),
+        )?)
+    }
+
     /// 受付票、Open容量と期限付き仮保存を同じトランザクションで確定する。
     pub fn receive_open_blob(
         &mut self,

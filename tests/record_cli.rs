@@ -501,6 +501,8 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         &[
             "--dev-http-listen",
             "127.0.0.1:0",
+            "--https-blob-put",
+            "open",
             "--https-listen",
             "127.0.0.1:0",
             "--public-base-url",
@@ -532,6 +534,36 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         "GET /v1/records/{id}?scope=untrusted&genesis_id={id} HTTP/1.1\r\nHost: localhost\r\n\r\n"
     );
 
+    let put_body = b"stage me";
+    let put_id = lngnb::id::blob_id(put_body);
+    let put = |extra: &str, data: &[u8]| {
+        let mut client = verified_https_client(&cert, address);
+        write!(client,"PUT /v1/blobs/{put_id} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{extra}\r\n",data.len()).unwrap();
+        client.write_all(data).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert!(put("Origin: null\r\n", put_body).starts_with("HTTP/1.1 403 "));
+    assert!(put("", b"wrong").starts_with("HTTP/1.1 400 "));
+    let accepted = put("", put_body);
+    assert!(accepted.starts_with("HTTP/1.1 202 "));
+    let (_, body) = accepted.split_once("\r\n\r\n").unwrap();
+    let receipt: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(receipt["persisted"], true);
+    assert_eq!(receipt["stage"], "staged");
+    assert_eq!(receipt["object_id"], put_id.to_string());
+    assert!(
+        receipt["receipt_secret"]
+            .as_str()
+            .unwrap()
+            .starts_with("rs1_")
+    );
+    assert!(receipt["expires_at"].as_str().unwrap().ends_with(".000Z"));
+    assert_eq!(
+        receipt["status_url"],
+        format!("../receipts/{}", receipt["receipt_id"].as_str().unwrap())
+    );
     let mut plain = connect_https_socket(address);
     plain.write_all(request.as_bytes()).unwrap();
     plain.shutdown(Shutdown::Write).unwrap();
