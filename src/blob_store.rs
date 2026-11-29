@@ -612,7 +612,25 @@ impl RecordWriter {
                     .min(buffer.len() as u64),
             )
             .map_err(|_| StorageError::BudgetExceeded)?;
-            let n = input.read(&mut buffer[..request])?;
+            let n = match input.read(&mut buffer[..request]) {
+                Ok(n) => n,
+                Err(error)
+                    if matches!(
+                        hold,
+                        Hold::Temporary {
+                            receipt: Some(_),
+                            ..
+                        }
+                    ) =>
+                {
+                    // 投稿本文の受信中断。配置前の一時ファイルの整理まで成功した場合だけ再試行できる。
+                    drop(file);
+                    remove_staging(&staging, &name)?;
+                    *clean_abort = true;
+                    return Err(StorageError::Io(error));
+                }
+                Err(error) => return Err(StorageError::Io(error)),
+            };
             if n > request {
                 return Err(StorageError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
