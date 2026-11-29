@@ -500,6 +500,7 @@ fn capacity_sql_interruption_after_file_placement_keeps_orphan_and_manual_hold()
             target,
             Cursor::new(b"placed but not committed"),
             Hold::Temporary {
+                open: None,
                 ttl: 1,
                 limits: TemporaryLimits::default(),
                 id: [77; 32]
@@ -519,4 +520,64 @@ fn capacity_sql_interruption_after_file_placement_keeps_orphan_and_manual_hold()
     assert!(s.blob_recovery().orphaned.contains(&target));
     assert!(s.blob(target).unwrap().is_none());
     assert!(file.exists());
+}
+
+#[test]
+fn open_budget_counts_each_committed_promise_across_restarts() {
+    let t = Temp::new();
+    let mut w = t.store().begin().unwrap();
+    let put = |w: &mut RecordWriter, source: &str, data: &[u8]| {
+        let mut budget = OpenBlobBudget::new(source.parse().unwrap());
+        budget.bytes = 6;
+        w.stage_open_blob(
+            id::blob_id(data),
+            data,
+            1,
+            TemporaryLimits::default(),
+            budget,
+        )
+    };
+    put(&mut w, "127.0.0.1", b"abc").unwrap();
+    put(&mut w, "::ffff:127.0.0.1", b"abc").unwrap();
+    w.finish().unwrap();
+    let mut w = RecordStore::open(&t.data(), Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    assert!(matches!(
+        put(&mut w, "127.0.0.1", b"x"),
+        Err(StorageError::BudgetExceeded)
+    ));
+    put(&mut w, "127.0.0.2", b"abc").unwrap();
+    assert_eq!(count(&w.store, "blobs"), 1);
+    assert_eq!(count(&w.store, "temporary_blob_holds"), 3);
+    assert_eq!(count(&w.store, "open_blob_charges"), 3);
+    w.finish().unwrap();
+}
+
+#[test]
+fn open_budget_expires_independently_of_the_hold_and_rolls_back_with_it() {
+    let t = Temp::new();
+    let mut w = t.store().begin().unwrap();
+    let mut budget = OpenBlobBudget::new([127, 0, 0, 1].into());
+    budget.bytes = 3;
+    let put = |w: &mut RecordWriter| {
+        w.stage_open_blob(
+            id::blob_id(b"abc"),
+            &b"abc"[..],
+            172800,
+            TemporaryLimits::default(),
+            budget,
+        )
+    };
+    put(&mut w).unwrap();
+    w.open_clock.1 -= std::time::Duration::from_secs(86400);
+    put(&mut w).unwrap();
+    assert_eq!(count(&w.store, "temporary_blob_holds"), 2);
+    w.open_clock.1 -= std::time::Duration::from_secs(86400);
+    w.store.conn.execute_batch("CREATE TEMP TRIGGER refuse_charge BEFORE INSERT ON open_blob_charges BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    assert!(put(&mut w).is_err());
+    assert_eq!(count(&w.store, "temporary_blob_holds"), 2);
+    assert_eq!(count(&w.store, "open_blob_charges"), 2);
+    assert!(w.finish().is_err());
 }
