@@ -59,6 +59,60 @@ fn recover(s: &mut RecordStore, r: &CleanupExecution, p: &BlobCleanupPlan) -> Cl
     .unwrap()
 }
 #[test]
+fn blob_receipt_remains_missing_after_its_cleaned_bytes_are_posted_again() {
+    let t = Temp::new();
+    let mut w = t.store().begin().unwrap();
+    let payload = bytes();
+    let blob = id::blob_id(&payload);
+    let source = || OpenBlobBudget::new("127.0.0.1".parse().unwrap());
+    let (hold, original) = w
+        .receive_open_blob(
+            blob,
+            payload.as_slice(),
+            1,
+            TemporaryLimits::default(),
+            source(),
+            DEFAULT_MAX_RECEIPTS,
+        )
+        .unwrap();
+    let CleanupDecision::Planned(plan) = w
+        .plan_at(blob, CleanupBudget::default(), hold.expires_at, |_, _| {
+            Ok(())
+        })
+        .unwrap()
+    else {
+        panic!("expired Blob should be eligible for cleanup");
+    };
+    assert_eq!(
+        execute(&mut w, &plan).outcome,
+        Some(CleanupOutcome::Removed)
+    );
+
+    let (_, repost) = w
+        .receive_open_blob(
+            blob,
+            payload.as_slice(),
+            60,
+            TemporaryLimits::default(),
+            source(),
+            DEFAULT_MAX_RECEIPTS,
+        )
+        .unwrap();
+    let expired = w
+        .blob_receipt_status(&original.id, &original.secret)
+        .unwrap()
+        .unwrap();
+    assert!(expired.expired);
+    assert!(!expired.persisted);
+    let active = w
+        .blob_receipt_status(&repost.id, &repost.secret)
+        .unwrap()
+        .unwrap();
+    assert!(!active.expired);
+    assert!(active.persisted);
+}
+
+#[test]
 fn outstanding_plan_cannot_remove_a_preexisting_quarantine_reference() {
     let t = Temp::new();
     let (mut w, plan) = setup(&t);

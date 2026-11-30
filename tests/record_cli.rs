@@ -496,25 +496,25 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         .unwrap();
     writer.finish().unwrap();
 
-    let mut server = Server::configured(
-        &temp,
-        &[
-            "--dev-http-listen",
-            "127.0.0.1:0",
-            "--https-blob-put",
-            "open",
-            "--https-listen",
-            "127.0.0.1:0",
-            "--public-base-url",
-            "https://localhost/library",
-            "--trusted-proxy-ip",
-            "127.0.0.1",
-            "--https-cert",
-            cert.to_str().unwrap(),
-            "--https-key",
-            key.to_str().unwrap(),
-        ],
-    );
+    let https_args = [
+        "--https-listen",
+        "127.0.0.1:0",
+        "--public-base-url",
+        "https://localhost/library",
+        "--trusted-proxy-ip",
+        "127.0.0.1",
+        "--https-cert",
+        cert.to_str().unwrap(),
+        "--https-key",
+        key.to_str().unwrap(),
+    ];
+    let initial_args = [
+        "--dev-http-listen",
+        "127.0.0.1:0",
+        "--https-blob-put",
+        "open",
+    ];
+    let mut server = Server::configured(&temp, &[&initial_args[..], &https_args].concat());
     let deadline = Instant::now() + Duration::from_secs(5);
     let (address, http): (SocketAddr, SocketAddr) = loop {
         let log = fs::read_to_string(&server.log).unwrap();
@@ -564,6 +564,74 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         receipt["status_url"],
         format!("../receipts/{}", receipt["receipt_id"].as_str().unwrap())
     );
+    let second = put("", put_body);
+    assert!(second.starts_with("HTTP/1.1 202 "));
+    let second: serde_json::Value =
+        serde_json::from_str(second.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_ne!(receipt["receipt_id"], second["receipt_id"]);
+    assert!(receipt["receipt_secret"] != second["receipt_secret"]);
+
+    let receipt_target = |ticket: &serde_json::Value| {
+        let relative = ticket["status_url"].as_str().unwrap();
+        // PUTの /v1/blobs/{id} に対して ../ を解決する。
+        format!("/v1/{}", relative.strip_prefix("../").unwrap())
+    };
+    let get_receipt = |address, target: &str, secret: Option<&str>| {
+        let mut client = verified_https_client(&cert, address);
+        write!(client, "GET {target} HTTP/1.1\r\nHost: localhost\r\n").unwrap();
+        if let Some(secret) = secret {
+            write!(client, "Authorization: Bearer {secret}\r\n").unwrap();
+        }
+        client.write_all(b"\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    };
+    let target = receipt_target(&receipt);
+    let target2 = receipt_target(&second);
+    let secret = receipt["receipt_secret"].as_str().unwrap();
+    let secret2 = second["receipt_secret"].as_str().unwrap();
+    let unavailable = get_receipt(address, &target, None);
+    assert!(unavailable.starts_with("HTTP/1.1 404 "));
+    assert_eq!(unavailable, get_receipt(address, &target, Some(secret2)));
+    assert_eq!(unavailable, get_receipt(address, &target2, Some(secret)));
+    assert_eq!(
+        unavailable,
+        get_receipt(
+            address,
+            &format!("/v1/receipts/ri1_{}", "a".repeat(52)),
+            Some(secret)
+        )
+    );
+    let accepted_status = get_receipt(address, &target, Some(secret));
+    for (ticket, reply) in [
+        (&receipt, accepted_status.clone()),
+        (&second, get_receipt(address, &target2, Some(secret2))),
+    ] {
+        assert!(reply.starts_with("HTTP/1.1 200 "));
+        assert!(reply.contains("Cache-Control: no-store\r\n"));
+        assert!(!reply.contains(secret) && !reply.contains(secret2));
+        let value: serde_json::Value =
+            serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mut expected = ticket.clone();
+        let fields = expected.as_object_mut().unwrap();
+        fields.remove("receipt_secret");
+        fields.insert("retention".into(), "temporary".into());
+        fields.insert("record_validation".into(), serde_json::Value::Null);
+        fields.insert("publication".into(), serde_json::Value::Null);
+        fields.insert("reasons".into(), serde_json::json!([]));
+        assert_eq!(value, expected);
+    }
+    let mut plain_receipt = connect_https_socket(http);
+    write!(
+        plain_receipt,
+        "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    )
+    .unwrap();
+    let mut denied_receipt = String::new();
+    plain_receipt.read_to_string(&mut denied_receipt).unwrap();
+    assert_eq!(unavailable, denied_receipt);
+
     let mut plain = connect_https_socket(address);
     plain.write_all(request.as_bytes()).unwrap();
     plain.shutdown(Shutdown::Write).unwrap();
@@ -833,6 +901,37 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
 
     server.signal("-TERM");
     assert!(server.wait().success());
+    for path in [&server.log, &server.errors] {
+        let log = fs::read_to_string(path).unwrap();
+        assert!(!log.contains(secret) && !log.contains(secret2));
+    }
+    generate_https_certificate(&cert, &key);
+    let mut restarted = Server::configured(&temp, &https_args);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let restarted_address = loop {
+        let log = fs::read_to_string(&restarted.log).unwrap();
+        if let Some(address) = log
+            .lines()
+            .find_map(|line| line.strip_prefix("HTTPS待受け https://"))
+        {
+            break address.parse().unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "HTTPS did not become ready after restart"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        accepted_status,
+        get_receipt(restarted_address, &target, Some(secret))
+    );
+    restarted.signal("-TERM");
+    assert!(restarted.wait().success());
+    for path in [&restarted.log, &restarted.errors] {
+        let log = fs::read_to_string(path).unwrap();
+        assert!(!log.contains(secret) && !log.contains(secret2));
+    }
     let history = |reference: &str| {
         Command::new(env!("CARGO_BIN_EXE_lngnb"))
             .args(["admin", "evaluation-history", "--data-dir"])
