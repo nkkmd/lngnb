@@ -3,7 +3,10 @@ use super::{
     AppError,
     admin_server::{Config, HttpsOptions, Overrides},
 };
-use lngnb::storage::admin_transport::client;
+use lngnb::storage::{
+    admin_transport::client,
+    management::{SubmissionTokenChange, SubmissionTokenOutcome},
+};
 use std::{ffi::OsString, fmt, io::Write, path::PathBuf, time::Duration};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +23,7 @@ enum Action {
     EvaluationHistory(lngnb::storage::EvaluationReference, lngnb::id::Id),
     ShowConfig,
     SocketInventory,
+    SubmissionToken(SubmissionTokenChange),
     Serve(Overrides),
     SaveConfig(Config),
     ChangeConfig(Config),
@@ -33,6 +37,12 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let [action, rest @ ..] = args else {
         return Err(usage());
     };
+    if matches!(
+        action.to_str(),
+        Some("token-issue" | "token-reissue" | "token-revoke")
+    ) {
+        return parse_submission_token(action, rest);
+    }
     if action != "probe"
         && action != "status"
         && action != "evaluate"
@@ -315,6 +325,86 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         action,
     })
 }
+fn parse_submission_token(action: &OsString, rest: &[OsString]) -> Result<Command, AppError> {
+    let usage = || {
+        AppError::Usage(
+            "admin token-issue/token-reissue/token-revoke の領域・期限・対象を確認してください",
+        )
+    };
+    let mut data = None;
+    let mut expiry = None;
+    let mut verifier = None;
+    let mut knowledge = std::collections::BTreeSet::new();
+    let mut all = false;
+    for pair in rest.chunks(2) {
+        let [option, value] = pair else {
+            return Err(usage());
+        };
+        match option.to_str() {
+            Some("--data-dir") if data.is_none() && !value.is_empty() => {
+                data = Some(PathBuf::from(value));
+            }
+            Some("--expires-at") if action != "token-revoke" && expiry.is_none() => {
+                expiry = Some(if value == "never" {
+                    None
+                } else {
+                    Some(
+                        number(value)
+                            .filter(|seconds| *seconds > 0)
+                            .ok_or_else(usage)?,
+                    )
+                });
+            }
+            Some("--token-id") if action != "token-issue" && verifier.is_none() => {
+                let raw = value
+                    .to_str()
+                    .filter(|value| value.len() == 64)
+                    .ok_or_else(usage)?;
+                verifier = Some(
+                    data_encoding::HEXLOWER
+                        .decode(raw.as_bytes())
+                        .ok()
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .ok_or_else(usage)?,
+                );
+            }
+            Some("--scope")
+                if action == "token-issue" && !all && value == "all" && knowledge.is_empty() =>
+            {
+                all = true;
+            }
+            Some("--knowledge-id") if action == "token-issue" && !all => {
+                let id = lngnb::id::Id::parse(
+                    lngnb::id::Kind::Knowledge,
+                    value.to_str().ok_or_else(usage)?,
+                )
+                .map_err(|_| usage())?;
+                if !knowledge.insert(id.bytes) {
+                    return Err(usage());
+                }
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let change = match action.to_str() {
+        Some("token-issue") if all || !knowledge.is_empty() => SubmissionTokenChange::Issue {
+            expires_at: expiry.ok_or_else(usage)?,
+            knowledge: (!all).then(|| knowledge.into_iter().collect()),
+        },
+        Some("token-reissue") => SubmissionTokenChange::Reissue {
+            previous: verifier.ok_or_else(usage)?,
+            expires_at: expiry.ok_or_else(usage)?,
+        },
+        Some("token-revoke") => SubmissionTokenChange::Revoke(verifier.ok_or_else(usage)?),
+        _ => return Err(usage()),
+    };
+    Ok(Command {
+        data: data.ok_or_else(usage)?,
+        action: Action::SubmissionToken(change),
+        https: None,
+    })
+}
+
 fn number(value: &OsString) -> Option<u64> {
     let s = value.to_str()?;
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
@@ -343,12 +433,15 @@ pub enum Error {
     ChangeConnection,
     ChangeUnknown,
     ChangeOutput,
+    TokenUnconfirmed,
+    TokenOutput,
+    TokenUnknown,
 }
 impl Error {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Server(e) => e.exit_code(),
-            Self::ConfigUnconfirmed | Self::ChangeUnknown => 3,
+            Self::ConfigUnconfirmed | Self::ChangeUnknown | Self::TokenUnconfirmed => 3,
             _ => 1,
         }
     }
@@ -363,6 +456,9 @@ impl fmt::Display for Error {
             Self::SocketInventoryOutput => "固定管理socket名の観測後、結果出力に失敗しました。不使用・削除可否は判定せず、手動確認待ちは解除していません。",
             Self::ChangeConnection => "設定変更の送信前に接続・認証を確認できません。自動再送・直接DB保存・旧endpointへの接続は行いません。領域とsocketを保全して確認してください。",
             Self::ChangeUnknown => "設定変更の送信開始後、保存・適用を確認できません（確定不明）。保存済みの可能性があります。領域とsocketを保全し、再送・直接DB保存・socket削除・手動待ち解除をせず確認してください。",
+            Self::TokenUnconfirmed => "投稿トークン操作の正常終了を確認できません。保存済みの可能性があります。領域を保全し、再実行の前に状態を確認してください。",
+            Self::TokenOutput => "投稿トークンの変更は保存済みですが、結果出力に失敗しました。出力の取扱いと保存済みの変更を確認してください。",
+            Self::TokenUnknown => "指定の投稿トークンは未知または失効済みです。",
             Self::ChangeOutput => "設定の保存・次操作への適用を確認後、結果出力に失敗しました。起動分割件数は次回起動用です。再送せず確認してください。正常停止・復旧完了の判定ではありません。",
             Self::ConfigRead => "保存設定を取得・照合できません。領域を保全して確認してください。設定の補完・修復・起動・IPC接続・手動待ち解除は行いません。",
             Self::ConfigReadOutput => "保存設定の照合後、結果出力に失敗しました。設定や手動確認待ちは変更していません。起動時適用・公開・復旧完了の判定ではありません。",
@@ -382,6 +478,9 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 pub fn run(command: Command, output: &mut impl Write) -> Result<(), Error> {
+    if let Action::SubmissionToken(change) = command.action {
+        return submission_token_report(&command.data, change, output);
+    }
     if let Action::EvaluationHistory(reference, record) = &command.action {
         let store = lngnb::storage::RecordStore::open(&command.data, Default::default())
             .map_err(|_| Error::HistoryRead)?;
@@ -432,6 +531,28 @@ pub fn run(command: Command, output: &mut impl Write) -> Result<(), Error> {
     client::probe(&command.data, Duration::from_secs(30)).map_err(|_| Error::Connection)?;
     report(output)
 }
+fn submission_token_report(
+    path: &std::path::Path,
+    change: SubmissionTokenChange,
+    output: &mut impl Write,
+) -> Result<(), Error> {
+    match change
+        .apply_stopped(path)
+        .map_err(|_| Error::TokenUnconfirmed)?
+    {
+        SubmissionTokenOutcome::Issued { bearer, verifier } => writeln!(
+            output,
+            "token_id: {}",
+            data_encoding::HEXLOWER.encode(&verifier)
+        )
+        .and_then(|()| writeln!(output, "submission_token: {}", bearer.as_str())),
+        SubmissionTokenOutcome::Revoked => writeln!(output, "revoked: true"),
+        SubmissionTokenOutcome::UnknownOrRevoked => return Err(Error::TokenUnknown),
+    }
+    .and_then(|()| output.flush())
+    .map_err(|_| Error::TokenOutput)
+}
+
 fn changed_config_report(
     config: lngnb::storage::AdminConfig,
     output: &mut impl Write,

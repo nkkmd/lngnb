@@ -1950,6 +1950,179 @@ fn invalid_later_startup_record_never_opens_socket_or_clears_manual_review() {
     assert!(!temp.data().join("admin.sock").exists());
 }
 
+fn submission_token_command(data: &Path, action: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lngnb"));
+    command.args(["admin", action, "--data-dir"]).arg(data);
+    command
+}
+
+fn issued_submission_token(output: Output) -> (String, zeroize::Zeroizing<String>) {
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let text = zeroize::Zeroizing::new(String::from_utf8(output.stdout).unwrap());
+    let mut lines = text.lines();
+    let id = lines.next().unwrap().strip_prefix("token_id: ").unwrap();
+    let token = lines
+        .next()
+        .unwrap()
+        .strip_prefix("submission_token: ")
+        .unwrap();
+    assert_eq!(id.len(), 64);
+    assert!(token.starts_with("pt1_"));
+    assert!(lines.next().is_none());
+    (id.to_owned(), zeroize::Zeroizing::new(token.to_owned()))
+}
+
+#[test]
+fn submission_token_cli_manages_scoped_credentials_across_sessions() {
+    use lngnb::{id::Id, submission_token::Denial};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    drop(RecordStore::initialize(&data, Limits::default()).unwrap());
+    let knowledge = Id::random_knowledge().unwrap();
+    let other = Id::random_knowledge().unwrap();
+    let (old_id, old_token) = issued_submission_token(
+        submission_token_command(&data, "token-issue")
+            .args([
+                "--expires-at",
+                "never",
+                "--knowledge-id",
+                &knowledge.to_string(),
+            ])
+            .output()
+            .unwrap(),
+    );
+    let (new_id, new_token) = issued_submission_token(
+        submission_token_command(&data, "token-reissue")
+            .args(["--expires-at", &u64::MAX.to_string(), "--token-id", &old_id])
+            .output()
+            .unwrap(),
+    );
+    assert_ne!(old_id, new_id);
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    for (token, time, target, expected) in [
+        (&old_token, 1, knowledge, Err(Denial::Unauthorized)),
+        (&new_token, 1, knowledge, Ok(())),
+        (&new_token, 1, other, Err(Denial::Forbidden)),
+        (&new_token, u64::MAX, knowledge, Err(Denial::Unauthorized)),
+    ] {
+        assert_eq!(
+            store
+                .authorize_submission_token(token, time, Some(target.bytes))
+                .unwrap(),
+            expected
+        );
+    }
+    drop(store);
+
+    for (id, expected) in [(&old_id, 1), (&new_id, 0), (&new_id, 1)] {
+        let result = submission_token_command(&data, "token-revoke")
+            .args(["--token-id", id])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(expected));
+        if expected == 0 {
+            assert_eq!(result.stdout, b"revoked: true\n");
+        } else {
+            assert!(result.stdout.is_empty());
+        }
+    }
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(
+        store
+            .authorize_submission_token(&new_token, 1, Some(knowledge.bytes))
+            .unwrap(),
+        Err(Denial::Unauthorized)
+    );
+}
+
+#[test]
+fn submission_token_cli_rejects_unsafe_arguments_active_lock_and_review() {
+    let temp = Temp::new();
+    let data = temp.data();
+    let knowledge = lngnb::id::Id::random_knowledge().unwrap().to_string();
+    for arguments in [
+        vec!["--expires-at", "never"],
+        vec![
+            "--expires-at",
+            "never",
+            "--scope",
+            "all",
+            "--knowledge-id",
+            &knowledge,
+        ],
+        vec!["--expires-at", "01", "--scope", "all"],
+        vec![
+            "--expires-at",
+            "never",
+            "--knowledge-id",
+            &knowledge,
+            "--knowledge-id",
+            &knowledge,
+        ],
+    ] {
+        let result = submission_token_command(&data, "token-issue")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(!data.exists());
+    }
+    let store = RecordStore::initialize(&data, Limits::default()).unwrap();
+    let writer = store.begin().unwrap();
+    for active in [Some(writer), None] {
+        let result = submission_token_command(&data, "token-issue")
+            .args(["--expires-at", "never", "--scope", "all"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(3));
+        assert!(result.stdout.is_empty());
+        drop(active);
+    }
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(
+        store.startup_state().unwrap(),
+        lngnb::storage::StartupState::NeedsReview
+    );
+    assert!(!data.join("admin.sock").exists());
+}
+
+#[test]
+fn submission_token_cli_withholds_secret_when_finish_is_unconfirmed() {
+    let temp = Temp::new();
+    let data = temp.data();
+    drop(RecordStore::initialize(&data, Limits::default()).unwrap());
+    let db = data.join("database.sqlite");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER deny_token_finish BEFORE UPDATE ON storage_state
+             WHEN OLD.state='running' AND NEW.state='clean'
+             BEGIN SELECT RAISE(ABORT,'test'); END;",
+        )
+        .unwrap();
+
+    let result = submission_token_command(&data, "token-issue")
+        .args(["--expires-at", "never", "--scope", "all"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    assert!(result.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("pt1_"));
+    let count: u64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM submission_tokens", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(
+        store.startup_state().unwrap(),
+        lngnb::storage::StartupState::NeedsReview
+    );
+}
+
 fn config_save_command(data: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lngnb"));
     command

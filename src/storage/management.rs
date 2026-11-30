@@ -546,18 +546,7 @@ impl ConfigRequest {
     /// 同じ排他を終始保持し、稼働中IPCへ切り替えない。設定値は今回の検査に適用しない。
     /// 途中失敗では保存済みの可能性があり、正常終了や手動待ち解除を推測しない。
     pub fn save_stopped(self, path: &std::path::Path) -> Result<super::AdminConfig> {
-        let mut startup = super::LocalStartup::open(path, super::Limits::default())?;
-        if startup.needs_review() {
-            return Err(super::StorageError::NeedsReview);
-        }
-        while !startup
-            .step(
-                EvaluationLimits::default(),
-                super::LocalStartupBudget::default(),
-            )?
-            .checks_complete()
-        {}
-        let mut writer = startup.into_writer()?;
+        let mut writer = stopped_management_writer(path)?;
         let saved = self.save(&mut writer)?;
         writer.finish()?;
         Ok(saved)
@@ -566,6 +555,79 @@ impl ConfigRequest {
     pub fn save(self, writer: &mut RecordWriter) -> Result<super::AdminConfig> {
         writer.save_admin_config(self.0)?;
         Ok(self.0)
+    }
+}
+
+/// 停止中の正常領域を検査し、同じ排他で管理書込みを開始する。
+fn stopped_management_writer(path: &std::path::Path) -> Result<RecordWriter> {
+    let mut startup = super::LocalStartup::open(path, super::Limits::default())?;
+    if startup.needs_review() {
+        return Err(super::StorageError::NeedsReview);
+    }
+    while !startup
+        .step(
+            EvaluationLimits::default(),
+            super::LocalStartupBudget::default(),
+        )?
+        .checks_complete()
+    {}
+    startup.into_writer()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SubmissionTokenChange {
+    Issue {
+        expires_at: Option<u64>,
+        knowledge: Option<Vec<[u8; 32]>>,
+    },
+    Reissue {
+        previous: [u8; 32],
+        expires_at: Option<u64>,
+    },
+    Revoke([u8; 32]),
+}
+
+pub enum SubmissionTokenOutcome {
+    Issued {
+        bearer: zeroize::Zeroizing<String>,
+        verifier: [u8; 32],
+    },
+    Revoked,
+    UnknownOrRevoked,
+}
+
+impl SubmissionTokenChange {
+    /// 受付資格を停止中の保存領域で変更し、正常終了を確認してから結果を返す。
+    pub fn apply_stopped(self, path: &std::path::Path) -> Result<SubmissionTokenOutcome> {
+        use SubmissionTokenOutcome::{Issued, Revoked, UnknownOrRevoked};
+
+        let mut writer = stopped_management_writer(path)?;
+        let outcome = match self {
+            Self::Issue {
+                expires_at,
+                knowledge,
+            } => {
+                let (bearer, verifier) =
+                    writer.issue_submission_token(expires_at, knowledge.as_deref())?;
+                Issued { bearer, verifier }
+            }
+            Self::Reissue {
+                previous,
+                expires_at,
+            } => match writer.reissue_submission_token(previous, expires_at)? {
+                Some((bearer, verifier)) => Issued { bearer, verifier },
+                None => UnknownOrRevoked,
+            },
+            Self::Revoke(verifier) => {
+                if writer.revoke_submission_token(verifier)? {
+                    Revoked
+                } else {
+                    UnknownOrRevoked
+                }
+            }
+        };
+        writer.finish()?;
+        Ok(outcome)
     }
 }
 
