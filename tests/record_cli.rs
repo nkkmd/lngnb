@@ -905,6 +905,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         let log = fs::read_to_string(path).unwrap();
         assert!(!log.contains(secret) && !log.contains(secret2));
     }
+    generate_https_certificate(&cert, &key);
     let mut restarted = Server::configured(&temp, &https_args);
     let deadline = Instant::now() + Duration::from_secs(5);
     let restarted_address = loop {
