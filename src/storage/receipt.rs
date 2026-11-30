@@ -1,7 +1,8 @@
-//! A8.2。受付資格の検査はHTTP接続時に行う。内部受付だけで公開許可を作らない。
+//! A8.2。受付ごとの資格照合と保存段階の読取り。
 use super::*;
 use data_encoding::BASE32_NOPAD;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 /// commitが成功した受付。秘密をDebugや通常ログに含めない。
@@ -150,17 +151,106 @@ pub(super) struct ReceiptKey {
     pub(super) verifier: [u8; 32],
 }
 
+const RECEIPT_RETENTION_SECONDS: i64 = 7 * 86_400;
+
+fn receipt_verifier(raw: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"lngnb:receipt-secret:1\0")
+        .chain_update(raw)
+        .finalize()
+        .into()
+}
+
+fn decode_credential(value: &str, prefix: &str, raw: &mut [u8; 32]) -> Option<()> {
+    let encoded = value.strip_prefix(prefix)?;
+    if encoded.len() != 52
+        || !encoded
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    {
+        return None;
+    }
+    let uppercase = Zeroizing::new(encoded.to_ascii_uppercase());
+    BASE32_NOPAD.decode_mut(uppercase.as_bytes(), raw).ok()?;
+    Some(())
+}
+
+pub(crate) struct BlobReceiptStatus {
+    pub(crate) object_id: Id,
+    pub(crate) expires_at: String,
+    pub(crate) expired: bool,
+    pub(crate) persisted: bool,
+}
+
+impl RecordWriter {
+    pub(crate) fn blob_receipt_status(
+        &self,
+        receipt_id: &str,
+        secret: &str,
+    ) -> Result<Option<BlobReceiptStatus>> {
+        self.blob_receipt_status_at(receipt_id, secret, blobs::unix_now()?)
+    }
+
+    fn blob_receipt_status_at(
+        &self,
+        receipt_id: &str,
+        secret: &str,
+        now: i64,
+    ) -> Result<Option<BlobReceiptStatus>> {
+        let mut id = [0; 32];
+        let mut raw = Zeroizing::new([0; 32]);
+        if decode_credential(receipt_id, "ri1_", &mut id).is_none()
+            || decode_credential(secret, "rs1_", &mut raw).is_none()
+        {
+            return Ok(None);
+        }
+        let verifier = receipt_verifier(&raw);
+        let receipt = self
+            .store
+            .conn
+            .query_row(
+                "SELECT r.verifier, h.blob_id, h.expires_at,
+                    EXISTS(SELECT 1 FROM blob_cleanup_plans p
+                           WHERE p.blob_id=h.blob_id AND p.completed_generation>h.generation)
+             FROM submission_receipts r JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
+             WHERE r.id=?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, [u8; 32]>(0)?,
+                        row.get::<_, [u8; 32]>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((saved, blob, expires, removed)) = receipt else {
+            return Ok(None);
+        };
+        if !bool::from(verifier.ct_eq(&saved)) || now >= expires + RECEIPT_RETENTION_SECONDS {
+            return Ok(None);
+        }
+        Ok(Some(BlobReceiptStatus {
+            object_id: Id {
+                kind: Kind::Blob,
+                bytes: blob,
+            },
+            expires_at: self.receipt_expiration_utc(expires)?,
+            expired: now >= expires || removed,
+            // 整理の確定を参照し、再投稿後も元の受付の保存状態を復活させない。
+            persisted: !removed,
+        }))
+    }
+}
+
 impl ReceiptKey {
     pub(super) fn issue() -> Result<(Self, RecordReceipt)> {
         let mut id = [0; 32];
         let mut raw = Zeroizing::new([0u8; 32]);
         getrandom::getrandom(&mut id).map_err(|_| StorageError::RandomUnavailable)?;
         getrandom::getrandom(raw.as_mut()).map_err(|_| StorageError::RandomUnavailable)?;
-        let verifier = Sha256::new()
-            .chain_update(b"lngnb:receipt-secret:1\0")
-            .chain_update(raw.as_slice())
-            .finalize()
-            .into();
+        let verifier = receipt_verifier(&raw);
         let mut secret = Zeroizing::new(String::from("rs1_"));
         BASE32_NOPAD.encode_append(raw.as_slice(), &mut secret);
         secret.make_ascii_lowercase();
@@ -258,6 +348,59 @@ impl RecordWriter {
 #[cfg(test)]
 mod tests {
     use crate::storage::tests::{Temp, fixture, logical_snapshot};
+
+    #[test]
+    fn blob_receipt_authentication_and_expiry_boundaries_are_read_only() {
+        use super::{
+            DEFAULT_MAX_RECEIPTS, OpenBlobBudget, RECEIPT_RETENTION_SECONDS, TemporaryLimits,
+        };
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let payload = b"receipt fixture";
+        let blob = crate::id::blob_id(payload);
+        let mut receive = |ttl| {
+            writer
+                .receive_open_blob(
+                    blob,
+                    payload.as_slice(),
+                    ttl,
+                    TemporaryLimits::default(),
+                    OpenBlobBudget::new("127.0.0.1".parse().unwrap()),
+                    DEFAULT_MAX_RECEIPTS,
+                )
+                .unwrap()
+        };
+        let (first, receipt) = receive(60);
+        let (second, other) = receive(120);
+        let before = logical_snapshot(&writer.store.conn);
+        let lookup = |id, secret, now| writer.blob_receipt_status_at(id, secret, now).unwrap();
+        let active = lookup(&receipt.id, &receipt.secret, first.expires_at - 1).unwrap();
+        assert_eq!(active.object_id, blob);
+        assert!(active.persisted);
+        assert!(!active.expired);
+        assert!(lookup(&receipt.id, &other.secret, first.expires_at - 1).is_none());
+        assert!(lookup(&other.id, &receipt.secret, first.expires_at - 1).is_none());
+        assert!(lookup(&receipt.id, "", first.expires_at - 1).is_none());
+        let expired = lookup(&receipt.id, &receipt.secret, first.expires_at).unwrap();
+        assert!(expired.expired);
+        assert!(expired.persisted);
+        assert_eq!(expired.expires_at, active.expires_at);
+        let still_active = lookup(&other.id, &other.secret, first.expires_at).unwrap();
+        assert!(!still_active.expired);
+        assert_eq!(
+            still_active.expires_at,
+            writer.receipt_expiration_utc(second.expires_at).unwrap()
+        );
+        let end = first.expires_at + RECEIPT_RETENTION_SECONDS;
+        assert!(
+            lookup(&receipt.id, &receipt.secret, end - 1)
+                .unwrap()
+                .expired
+        );
+        assert!(lookup(&receipt.id, &receipt.secret, end).is_none());
+        assert_eq!(logical_snapshot(&writer.store.conn), before);
+    }
 
     #[test]
     fn quarantine_adoption_checks_real_bytes_and_charges_shared_payload_once() {

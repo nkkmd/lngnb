@@ -18,6 +18,8 @@ const POLICY_LIMIT: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"p
 const KNOWLEDGE_UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"not_available","message":"This Knowledge is unavailable on this relay","retry_after_seconds":null}}"#;
 const STORAGE_UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"storage_unavailable","message":"Service unavailable","retry_after_seconds":null}}"#;
 
+const RECEIPT_UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"not_available","message":"This receipt is unavailable on this relay","retry_after_seconds":null}}"#;
+
 const BLOB_UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"not_available","message":"This Blob is unavailable on this relay","retry_after_seconds":null}}"#;
 
 const REQUEST_TARGET_LIMIT: usize = 16 * 1024;
@@ -273,9 +275,12 @@ impl FixedRecordHttpsListener {
             &mut stream,
             deadline,
             deadline,
-            self.host.as_ref(),
-            self.open_blob_put
-                .then_some((peer.ip(), &mut self.refresh_after_put)),
+            Some(HttpsRequest {
+                host: self.host.as_ref(),
+                open_source: self
+                    .open_blob_put
+                    .then_some((peer.ip(), &mut self.refresh_after_put)),
+            }),
         );
         stream.conn.send_close_notify();
         // 応答送信後の切断は保存セッションの失敗にしない。
@@ -373,8 +378,12 @@ pub fn serve_fixed_record_connection(
         read_deadline,
         write_deadline,
         None,
-        None,
     )
+}
+
+struct HttpsRequest<'a> {
+    host: Option<&'a HttpsHost>,
+    open_source: Option<(std::net::IpAddr, &'a mut Option<Instant>)>,
 }
 
 fn serve_request(
@@ -383,9 +392,12 @@ fn serve_request(
     stream: &mut impl RequestStream,
     read_deadline: Instant,
     write_deadline: Instant,
-    expected_host: Option<&HttpsHost>,
-    mut open_source: Option<(std::net::IpAddr, &mut Option<Instant>)>,
+    https: Option<HttpsRequest<'_>>,
 ) -> Result<bool, StorageError> {
+    let is_https = https.is_some();
+    let (expected_host, mut open_source) = https
+        .map(|request| (request.host, request.open_source))
+        .unwrap_or_default();
     let mut reader = BufReader::new(stream);
     let head = read_request_head_from(&mut reader, read_deadline, |stream| {
         stream.read_until_deadline(read_deadline)
@@ -403,7 +415,7 @@ fn serve_request(
             );
         }
     }
-    let (method, target, host) =
+    let (method, target, host, authorization) =
         parse_bodyless_request(&head).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     if expected_host.is_some_and(|expected| HttpsHost::parse(host).as_ref() != Some(expected)) {
         write_response(
@@ -420,6 +432,56 @@ fn serve_request(
         let (path, query) = target
             .split_once('?')
             .map_or((target, None), |(path, query)| (path, Some(query)));
+        if let Some(id) = path.strip_prefix("/v1/receipts/") {
+            let (status, body) = if !is_https {
+                (404, RECEIPT_UNAVAILABLE)
+            } else if method != "GET" {
+                (405, METHOD_NOT_ALLOWED)
+            } else if query.is_some() {
+                (400, INVALID)
+            } else if let Some(secret) = bearer_secret(authorization) {
+                match writer.blob_receipt_status(id, secret) {
+                    Ok(Some(receipt)) => {
+                        let body = serde_json::json!({
+                            "api_version": "lngnb-http-1",
+                            "receipt_id": id,
+                            "object_kind": "blob",
+                            "object_id": receipt.object_id.to_string(),
+                            "stage": if receipt.expired { "expired" } else { "staged" },
+                            "persisted": receipt.persisted,
+                            "expires_at": receipt.expires_at,
+                            "status_url": format!("../receipts/{id}"),
+                            "retention": if receipt.persisted { "temporary" } else { "missing" },
+                            "record_validation": null,
+                            "publication": null,
+                            "reasons": [],
+                        });
+                        write_response(
+                            *reader.get_mut(),
+                            write_deadline,
+                            method,
+                            200,
+                            JSON,
+                            body.to_string().as_bytes(),
+                        )?;
+                        return Ok(true);
+                    }
+                    Ok(None) => (404, RECEIPT_UNAVAILABLE),
+                    Err(_) => (503, STORAGE_UNAVAILABLE),
+                }
+            } else {
+                (404, RECEIPT_UNAVAILABLE)
+            };
+            write_response(
+                *reader.get_mut(),
+                write_deadline,
+                method,
+                status,
+                JSON,
+                body,
+            )?;
+            return Ok(true);
+        }
         if let Some(raw) = path.strip_prefix("/v1/blobs/") {
             if raw.is_empty() || raw.contains('/') {
                 return Ok(false);
@@ -465,7 +527,14 @@ fn serve_request(
     )
 }
 
-fn parse_bodyless_request(head: &[u8]) -> Option<(&str, &str, &str)> {
+fn bearer_secret(authorization: Option<&str>) -> Option<&str> {
+    let (scheme, credential) = authorization?.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("Bearer")
+        .then(|| credential.trim_start_matches(' '))
+}
+
+fn parse_bodyless_request(head: &[u8]) -> Option<(&str, &str, &str, Option<&str>)> {
     let head = std::str::from_utf8(head).ok()?.strip_suffix("\r\n\r\n")?;
     let mut lines = head.split("\r\n");
     let mut request = lines.next()?.split(' ');
@@ -486,6 +555,8 @@ fn parse_bodyless_request(head: &[u8]) -> Option<(&str, &str, &str)> {
 
     let mut host = None;
     let mut length_seen = false;
+    let mut authorization = None;
+    let mut duplicate_authorization = false;
     for line in lines {
         let (name, value) = line.split_once(':')?;
         if name.is_empty()
@@ -502,6 +573,8 @@ fn parse_bodyless_request(head: &[u8]) -> Option<(&str, &str, &str)> {
                 return None;
             }
             host = Some(value);
+        } else if name.eq_ignore_ascii_case("authorization") {
+            duplicate_authorization |= authorization.replace(value).is_some();
         } else if name.eq_ignore_ascii_case("content-length") {
             if length_seen || value.is_empty() || !value.bytes().all(|byte| byte == b'0') {
                 return None;
@@ -513,7 +586,12 @@ fn parse_bodyless_request(head: &[u8]) -> Option<(&str, &str, &str)> {
             return None;
         }
     }
-    Some((method, target, host?))
+    Some((
+        method,
+        target,
+        host?,
+        authorization.filter(|_| !duplicate_authorization),
+    ))
 }
 
 /// HTTPSで受け入れる単一の公開authority。既定ポートは443。

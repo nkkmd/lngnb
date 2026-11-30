@@ -283,14 +283,16 @@ mod tests {
             .begin()
             .unwrap();
         let id = crate::id::blob_id(b"abc");
-        let mut request = |listener: &mut FixedRecordHttpsListener, length: usize| {
+        let request = |listener: &mut FixedRecordHttpsListener,
+                       writer: &mut crate::storage::RecordWriter,
+                       request: String| {
             let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let mut client = rustls::StreamOwned::new(verified_client(&cert), socket);
             let response = std::thread::spawn(move || {
-                write!(client,"PUT /v1/blobs/{id} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\n\r\nabc").unwrap();
+                client.write_all(request.as_bytes()).unwrap();
                 client.conn.send_close_notify();
                 client.flush().unwrap();
                 let mut response = String::new();
@@ -299,7 +301,7 @@ mod tests {
             });
             listener
                 .serve_ready(
-                    &mut writer,
+                    writer,
                     DistributionGate::Open,
                     Instant::now() + Duration::from_secs(2),
                     10_000,
@@ -307,15 +309,53 @@ mod tests {
                 .unwrap();
             response.join().unwrap()
         };
-        assert!(request(&mut listener, 0).starts_with("HTTP/1.1 405 "));
+        let put = |length| {
+            format!(
+                "PUT /v1/blobs/{id} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\n\r\nabc"
+            )
+        };
+        assert!(request(&mut listener, &mut writer, put(0)).starts_with("HTTP/1.1 405 "));
         listener.enable_open_blob_put();
-        assert!(request(&mut listener, 4).starts_with("HTTP/1.1 400 "));
-        let response = request(&mut listener, 3);
+        assert!(request(&mut listener, &mut writer, put(4)).starts_with("HTTP/1.1 400 "));
+        let response = request(&mut listener, &mut writer, put(3));
         assert!(response.starts_with("HTTP/1.1 202 "));
         let json: serde_json::Value =
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(json["object_id"], id.to_string());
         assert_eq!(json["persisted"], true);
+
+        let path = json["status_url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("../")
+            .unwrap();
+        let secret = json["receipt_secret"].as_str().unwrap();
+        let get = |authorization: &str| {
+            format!("GET /v1/{path} HTTP/1.1\r\nHost: localhost\r\n{authorization}\r\n")
+        };
+        let authorized = get(&format!("Authorization: Bearer {secret}\r\n"));
+        let status = request(&mut listener, &mut writer, authorized.clone());
+        assert!(status.starts_with("HTTP/1.1 200 "));
+        assert!(!status.contains(secret) && !status.contains("receipt_secret"));
+        let missing = request(&mut listener, &mut writer, get(""));
+        assert!(missing.starts_with("HTTP/1.1 404 "));
+        let duplicate = get(&format!(
+            "Authorization: Bearer {secret}\r\nAuthorization: Bearer {secret}\r\n"
+        ));
+        assert_eq!(missing, request(&mut listener, &mut writer, duplicate));
+        writer.finish().unwrap();
+
+        let mut writer = RecordStore::open(&temp.0.join("data"), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let mut restarted = FixedRecordHttpsListener::bind(
+            ([127, 0, 0, 1], 0).into(),
+            load_server_config(&cert, &key).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(status, request(&mut restarted, &mut writer, authorized));
         writer.finish().unwrap();
     }
 
