@@ -2791,6 +2791,8 @@ schema 32では、署名済みRevisionの `LNGNB-Blob-Receipt` で提示したBl
 
 schema 33では、先着Blobの受付票を明示したRevisionの受付で、整理前の本文をハッシュ・実長で再検査する。隔離参照の採用、仮保存と共通の容量検査、Record受付、本人のBlob受付の保持結果を同じトランザクションで確定する。実長一致はretained、不一致は不正判定根拠としてevidenceとし、同じBlobを送った別受付には波及しない。整理後に再投稿された本文で古い受付を復活させず、仮保存期限は維持し、照会期間は仮保存期限と当該受付の最終保持処理の遅い方から7日とする。 `blob_receipt_link_is_private_exact_and_atomic` 、既存の整理後再投稿試験、実HTTPSのRecord投稿試験で確認する。Blob後着時と受付票を伴わない投稿の保持採用は後続。schema 32以前のDBは自動移行・再初期化しない。
 
+schema 33のまま、Revisionが先着した場合の保持移行を接続する。署名付きRevisionが待機するBlob IDの新規HTTPS Blob受付で、申告されたIDと本文ハッシュを照合し、本文・仮保存・隔離参照の採用を同じトランザクションで確定する。隔離診断では同じ本文に対するRevisionごとの実長一致と不一致を区別する。従来どおりBlob受付はstagedを返し、他者の参照の有無を含めない。先着Blobを受付票なしのRevisionが参照する場合の保持採用は後続。 `late_blob_adopts_waiting_revisions_without_changing_any_receipt_results` で到着順、再起動、容量の二重計上防止、受付結果の秘匿を、容量拒否試験と実HTTPS結合試験で受理境界を検査する。
+
 ### 工程の状態
 
 | 工程 | 状態 | 判定範囲・参照 |

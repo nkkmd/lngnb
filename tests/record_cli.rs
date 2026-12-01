@@ -628,6 +628,11 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
     );
     assert_ne!(retry.0, ticket.0);
     assert_ne!(retry.1, ticket.1);
+    check_receipt(
+        address,
+        &put(address, "", revision.bytes().len(), revision.bytes()),
+        &revision,
+    );
     let vector = fixture_data();
     let blob = vector["blob_id"].as_str().unwrap();
     let bytes = data_encoding::HEXLOWER
@@ -679,6 +684,10 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
     }
     let store = RecordStore::open(&temp.data(), Limits::default()).unwrap();
     assert!(store.record(genesis.id()).unwrap().is_none());
+    assert_eq!(
+        store.quarantine_payload(revision.id()).unwrap(),
+        Some(lngnb::storage::QuarantinePayload::Retained)
+    );
     assert!(store.record(revision.id()).unwrap().is_none());
 }
 

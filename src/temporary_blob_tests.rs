@@ -51,6 +51,179 @@ fn temporary_promise_is_durable_without_becoming_manual_retention() {
     assert_eq!(b, bytes());
 }
 #[test]
+fn late_blob_adopts_waiting_revisions_without_changing_any_receipt_results() {
+    use crate::storage::QuarantinePayload;
+
+    let payload = bytes();
+    let blob = id::blob_id(&payload);
+    let exact = rev(&[], 14, "late Blob exact");
+    let mismatch = rev(&[], 15, "late Blob evidence");
+    for blob_first in [false, true] {
+        let temp = Temp::new();
+        let limits = Limits {
+            max_blob_bytes: 14,
+            ..Limits::default()
+        };
+        let mut writer = RecordStore::initialize(&temp.data(), limits)
+            .unwrap()
+            .begin()
+            .unwrap();
+        let submit_blob = |writer: &mut RecordWriter| {
+            writer
+                .receive_blob_submission(
+                    blob,
+                    payload.as_slice(),
+                    60,
+                    TemporaryLimits {
+                        bytes: 14,
+                        holds: 1,
+                    },
+                    None,
+                    DEFAULT_MAX_RECEIPTS,
+                )
+                .unwrap()
+        };
+        let early = blob_first.then(|| submit_blob(&mut writer));
+        for revision in [&exact, &mismatch] {
+            match &early {
+                Some((_, ticket)) => {
+                    writer
+                        .receive_record_submission(revision, Some((&ticket.id, &ticket.secret)))
+                        .unwrap();
+                }
+                None => {
+                    writer.receive_record(revision).unwrap();
+                    assert_eq!(
+                        writer.store.quarantine_payload(revision.id()).unwrap(),
+                        None
+                    );
+                }
+            }
+        }
+        let (hold, ticket) = early.unwrap_or_else(|| submit_blob(&mut writer));
+        let check = |writer: &RecordWriter| {
+            assert_eq!(
+                writer.store.quarantine_payload(exact.id()).unwrap(),
+                Some(QuarantinePayload::Retained)
+            );
+            assert_eq!(
+                writer.store.quarantine_payload(mismatch.id()).unwrap(),
+                Some(QuarantinePayload::LengthMismatch {
+                    declared: 15,
+                    actual: 14
+                })
+            );
+            let usage: u64 = writer
+                .store
+                .conn
+                .query_row(
+                    "SELECT sum(byte_length) FROM quarantine_blob_usage",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(usage, 14);
+            assert_eq!(count(&writer.store, "manual_blob_holds"), 0);
+            assert!(writer.store.record(exact.id()).unwrap().is_none());
+        };
+        check(&writer);
+        let receipt = writer
+            .receipt_status(&ticket.id, &ticket.secret)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.linked_retention, blob_first.then_some("retained"));
+        assert!(receipt.persisted);
+        writer.finish().unwrap();
+        let writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        check(&writer);
+        let receipt = writer
+            .receipt_status(&ticket.id, &ticket.secret)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.linked_retention, blob_first.then_some("retained"));
+        assert_eq!(
+            receipt.expires_at,
+            Some(writer.receipt_expiration_utc(hold.expires_at).unwrap())
+        );
+        writer.finish().unwrap();
+    }
+}
+
+#[test]
+fn late_blob_capacity_refusal_leaves_waiting_revisions_unchanged() {
+    let temp = Temp::new();
+    let mut writer = temp.store().begin().unwrap();
+    let revision = rev(&[], 14, "late Blob at capacity");
+    let ticket = writer.receive_record(&revision).unwrap();
+    assert!(matches!(
+        writer.receive_blob_submission(
+            id::blob_id(&bytes()),
+            bytes().as_slice(),
+            60,
+            TemporaryLimits {
+                bytes: 13,
+                holds: 1
+            },
+            None,
+            DEFAULT_MAX_RECEIPTS,
+        ),
+        Err(StorageError::BudgetExceeded)
+    ));
+    assert_eq!(
+        writer.store.quarantine_payload(revision.id()).unwrap(),
+        None
+    );
+    assert_eq!(count(&writer.store, "submission_receipts"), 1);
+    assert!(
+        writer
+            .receipt_status(&ticket.id, &ticket.secret)
+            .unwrap()
+            .unwrap()
+            .persisted
+    );
+    writer.finish().unwrap();
+}
+
+#[test]
+fn adoption_failure_rolls_back_late_blob_receipt_and_holds() {
+    let temp = Temp::new();
+    let mut writer = temp.store().begin().unwrap();
+    let revision = rev(&[], 14, "late Blob failed adoption");
+    writer.receive_record(&revision).unwrap();
+    writer
+        .store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_late_blob BEFORE UPDATE OF adopted ON quarantine_records
+         BEGIN SELECT RAISE(ABORT,'test late adoption failure'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        writer.receive_open_blob(
+            id::blob_id(&bytes()),
+            bytes().as_slice(),
+            60,
+            TemporaryLimits::default(),
+            OpenBlobBudget::new([127, 0, 0, 1].into()),
+            DEFAULT_MAX_RECEIPTS,
+        ),
+        Err(StorageError::Sql(_))
+    ));
+    assert_eq!(
+        writer.store.quarantine_payload(revision.id()).unwrap(),
+        None
+    );
+    assert_eq!(count(&writer.store, "submission_receipts"), 1);
+    for table in ["blobs", "temporary_blob_holds", "open_blob_charges"] {
+        assert_eq!(count(&writer.store, table), 0);
+    }
+    assert!(writer.finish().is_err());
+}
+
+#[test]
 fn repost_reuses_physical_bytes_and_preserves_every_promised_deadline() {
     let t = Temp::new();
     let mut w = t.store().begin().unwrap();
