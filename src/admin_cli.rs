@@ -65,6 +65,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let mut https_key = None;
     let mut https_host = None;
     let mut blob_put_mode = None;
+    let mut record_put = false;
     let mut public_base_url = None;
     let mut trusted_proxies = lngnb::fixed_record_http::TrustedProxySources::default();
     let mut timeout = None;
@@ -143,7 +144,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--https-blob-put") if action == "serve" && blob_put_mode.is_none() => {
+            Some(flag @ ("--https-blob-put" | "--https-put"))
+                if action == "serve" && blob_put_mode.is_none() =>
+            {
+                record_put = flag == "--https-put";
                 use lngnb::fixed_record_http::BlobPutMode;
                 blob_put_mode = Some(match value.to_str() {
                     Some("open") => BlobPutMode::Open,
@@ -315,6 +319,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
             Some(HttpsOptions {
                 address,
                 blob_put_mode,
+                record_put,
                 cert,
                 key,
                 host,
@@ -752,18 +757,16 @@ mod tests {
             ("open", BlobPutMode::Open),
             ("restricted", BlobPutMode::Restricted),
         ] {
-            assert_eq!(
-                parse_args(&["--https-blob-put", mode])
-                    .unwrap()
-                    .https
-                    .unwrap()
-                    .blob_put_mode,
-                Some(expected),
-            );
+            for (flag, record_put) in [("--https-blob-put", false), ("--https-put", true)] {
+                let options = parse_args(&[flag, mode]).unwrap().https.unwrap();
+                assert_eq!(options.blob_put_mode, Some(expected));
+                assert_eq!(options.record_put, record_put);
+            }
         }
         assert!(
             parse_args(&["--https-blob-put", "open", "--https-blob-put", "restricted"]).is_err()
         );
+        assert!(parse_args(&["--https-put", "open", "--https-blob-put", "restricted"]).is_err());
         assert!(parse_args(&["--https-blob-put", "unknown"]).is_err());
         let options = parse_args(&[]).unwrap().https.unwrap();
         assert_eq!(options.blob_put_mode, None);
