@@ -450,18 +450,31 @@ fn serve_request(
             } else if query.is_some() {
                 (400, INVALID)
             } else if let Some(secret) = bearer_secret(authorization) {
-                match writer.blob_receipt_status(id, secret) {
+                match writer.receipt_status(id, secret) {
                     Ok(Some(receipt)) => {
+                        let (kind, stage, retention) = if receipt.object_id.kind == Kind::Record {
+                            ("record", "received", "retained")
+                        } else {
+                            (
+                                "blob",
+                                if receipt.expired { "expired" } else { "staged" },
+                                if receipt.persisted {
+                                    "temporary"
+                                } else {
+                                    "missing"
+                                },
+                            )
+                        };
                         let body = serde_json::json!({
                             "api_version": "lngnb-http-1",
                             "receipt_id": id,
-                            "object_kind": "blob",
+                            "object_kind": kind,
                             "object_id": receipt.object_id.to_string(),
-                            "stage": if receipt.expired { "expired" } else { "staged" },
+                            "stage": stage,
                             "persisted": receipt.persisted,
                             "expires_at": receipt.expires_at,
                             "status_url": format!("../receipts/{id}"),
-                            "retention": if receipt.persisted { "temporary" } else { "missing" },
+                            "retention": retention,
                             "record_validation": null,
                             "publication": null,
                             "reasons": [],

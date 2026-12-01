@@ -475,6 +475,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
     let store = RecordStore::initialize(&temp.data(), Limits::default()).unwrap();
     let mut writer = store.begin().unwrap();
     writer.insert(&record).unwrap();
+    let record_ticket = writer.receive_record(&record).unwrap();
     let payload = vec![0x5a; 40_000];
     let blob = lngnb::id::blob_id(&payload);
     let first = parent_revision(&[], &payload);
@@ -602,6 +603,37 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
             &format!("/v1/receipts/ri1_{}", "a".repeat(52)),
             Some(secret)
         )
+    );
+    let record_target = format!("/v1/receipts/{}", record_ticket.id);
+    assert_eq!(
+        unavailable,
+        get_receipt(address, &record_target, Some(secret))
+    );
+    assert_eq!(
+        unavailable,
+        get_receipt(address, &target, Some(record_ticket.secret.as_str()))
+    );
+    let record_status = get_receipt(address, &record_target, Some(record_ticket.secret.as_str()));
+    assert!(record_status.starts_with("HTTP/1.1 200 "));
+    assert!(record_status.contains("Cache-Control: no-store\r\n"));
+    assert!(!record_status.contains(record_ticket.secret.as_str()));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(record_status.split_once("\r\n\r\n").unwrap().1)
+            .unwrap(),
+        serde_json::json!({
+            "api_version": "lngnb-http-1",
+            "receipt_id": record_ticket.id,
+            "object_kind": "record",
+            "object_id": id.to_string(),
+            "stage": "received",
+            "persisted": true,
+            "expires_at": null,
+            "status_url": format!("../receipts/{}", record_ticket.id),
+            "retention": "retained",
+            "record_validation": null,
+            "publication": null,
+            "reasons": [],
+        })
     );
     let accepted_status = get_receipt(address, &target, Some(secret));
     for (ticket, reply) in [
@@ -904,6 +936,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
     for path in [&server.log, &server.errors] {
         let log = fs::read_to_string(path).unwrap();
         assert!(!log.contains(secret) && !log.contains(secret2));
+        assert!(!log.contains(record_ticket.secret.as_str()));
     }
     generate_https_certificate(&cert, &key);
     let mut restarted = Server::configured(&temp, &https_args);
@@ -926,11 +959,20 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         accepted_status,
         get_receipt(restarted_address, &target, Some(secret))
     );
+    assert_eq!(
+        record_status,
+        get_receipt(
+            restarted_address,
+            &record_target,
+            Some(record_ticket.secret.as_str())
+        )
+    );
     restarted.signal("-TERM");
     assert!(restarted.wait().success());
     for path in [&restarted.log, &restarted.errors] {
         let log = fs::read_to_string(path).unwrap();
         assert!(!log.contains(secret) && !log.contains(secret2));
+        assert!(!log.contains(record_ticket.secret.as_str()));
     }
     let history = |reference: &str| {
         Command::new(env!("CARGO_BIN_EXE_lngnb"))

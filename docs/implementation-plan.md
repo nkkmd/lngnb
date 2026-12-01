@@ -2783,6 +2783,8 @@ schema 21では、開示が確定したRecordだけをKnowledge・公開範囲�
 
 Restricted投稿トークンは保存層で再発行できる。旧トークンの失効、新トークンの登録、Knowledge範囲の引継ぎを一つのトランザクションで確定し、新しい秘密は確定後に返す。期限は再発行時の指定に従う。`reissue_preserves_scope_and_revokes_previous_token_across_reopen` で再起動後の範囲と失効を、`failed_scope_copy_rolls_back_reissue_and_revocation` で範囲保存失敗時の巻き戻しを検査する。発行・再発行・失効を停止中の管理CLIへ接続した。既存の停止中設定操作と同じ起動検査と排他を使い、正常終了を確認してから新しい秘密を出力する。`submission_token_cli_manages_scoped_credentials_across_sessions` と `submission_token_cli_rejects_unsafe_arguments_active_lock_and_review` で状態遷移と拒否を、`submission_token_cli_withholds_secret_when_finish_is_unconfirmed` で正常終了を確認できない場合の秘密の保全を検査する。HTTPSに `--https-blob-put restricted` を明示すると、Bearer、有効期限と失効、Knowledge範囲、トークン別および全体の回数制限を本文読取り前に検査する。仮保存・受付票の共通経路で確定し、Openの接続元別容量枠は使わない。実TLSの `blob_put_enforces_tls_framing_and_restricted_credentials` で拒否、頻度制限、正常受付を検査する。Record投稿は後続。
 
+既存の隔離Record受付票を、HTTPSの `GET /v1/receipts/{receipt_id}` で照会できる。受付から7日間は当該Record本体の受信確定だけを返し、隠れた依存や公開状態は照会へ反映しない。 `record_receipt_is_private_read_only_and_expires_after_seven_days` で受付ごとの秘密、期限境界、台帳の不変を検査し、`foreground_https_serves_verified_record_after_failed_connections` でBlob受付との資格の取り違えと再起動後の照会を検査する。
+
 ### 工程の状態
 
 | 工程 | 状態 | 判定範囲・参照 |

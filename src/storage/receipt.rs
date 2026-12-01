@@ -175,28 +175,28 @@ fn decode_credential(value: &str, prefix: &str, raw: &mut [u8; 32]) -> Option<()
     Some(())
 }
 
-pub(crate) struct BlobReceiptStatus {
+pub(crate) struct ReceiptStatus {
     pub(crate) object_id: Id,
-    pub(crate) expires_at: String,
+    pub(crate) expires_at: Option<String>,
     pub(crate) expired: bool,
     pub(crate) persisted: bool,
 }
 
 impl RecordWriter {
-    pub(crate) fn blob_receipt_status(
+    pub(crate) fn receipt_status(
         &self,
         receipt_id: &str,
         secret: &str,
-    ) -> Result<Option<BlobReceiptStatus>> {
-        self.blob_receipt_status_at(receipt_id, secret, blobs::unix_now()?)
+    ) -> Result<Option<ReceiptStatus>> {
+        self.receipt_status_at(receipt_id, secret, blobs::unix_now()?)
     }
 
-    fn blob_receipt_status_at(
+    fn receipt_status_at(
         &self,
         receipt_id: &str,
         secret: &str,
         now: i64,
-    ) -> Result<Option<BlobReceiptStatus>> {
+    ) -> Result<Option<ReceiptStatus>> {
         let mut id = [0; 32];
         let mut raw = Zeroizing::new([0; 32]);
         if decode_credential(receipt_id, "ri1_", &mut id).is_none()
@@ -209,37 +209,55 @@ impl RecordWriter {
             .store
             .conn
             .query_row(
-                "SELECT r.verifier, h.blob_id, h.expires_at,
+                "SELECT r.verifier, r.record_id, r.received_at, h.blob_id, h.expires_at,
                     EXISTS(SELECT 1 FROM blob_cleanup_plans p
                            WHERE p.blob_id=h.blob_id AND p.completed_generation>h.generation)
-             FROM submission_receipts r JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
+             FROM submission_receipts r LEFT JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
              WHERE r.id=?1",
                 [id],
                 |row| {
                     Ok((
                         row.get::<_, [u8; 32]>(0)?,
-                        row.get::<_, [u8; 32]>(1)?,
+                        row.get::<_, Option<[u8; 32]>>(1)?,
                         row.get::<_, i64>(2)?,
-                        row.get::<_, bool>(3)?,
+                        row.get::<_, Option<[u8; 32]>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((saved, blob, expires, removed)) = receipt else {
+        let Some((saved, record, received_at, blob, expires, removed)) = receipt else {
             return Ok(None);
         };
-        if !bool::from(verifier.ct_eq(&saved)) || now >= expires + RECEIPT_RETENTION_SECONDS {
+        if !bool::from(verifier.ct_eq(&saved)) {
             return Ok(None);
         }
-        Ok(Some(BlobReceiptStatus {
-            object_id: Id {
-                kind: Kind::Blob,
-                bytes: blob,
-            },
-            expires_at: self.receipt_expiration_utc(expires)?,
-            expired: now >= expires || removed,
-            // 整理の確定を参照し、再投稿後も元の受付の保存状態を復活させない。
-            persisted: !removed,
+        let (kind, bytes, expires_at, expired, persisted) = match (record, blob, expires) {
+            (Some(record), None, None) => {
+                // 受付後の管理評価や公開状態によって当該受付の応答を変えない。
+                (Kind::Record, record, None, false, true)
+            }
+            (None, Some(blob), Some(expires)) => (
+                Kind::Blob,
+                blob,
+                Some(expires),
+                now >= expires || removed,
+                // 整理の確定を参照し、再投稿で元の受付の保存状態は復活させない。
+                !removed,
+            ),
+            _ => return Err(StorageError::Corrupt),
+        };
+        if now.saturating_sub(expires_at.unwrap_or(received_at)) >= RECEIPT_RETENTION_SECONDS {
+            return Ok(None);
+        }
+        Ok(Some(ReceiptStatus {
+            object_id: Id { kind, bytes },
+            expires_at: expires_at
+                .map(|expires| self.receipt_expiration_utc(expires))
+                .transpose()?,
+            expired,
+            persisted,
         }))
     }
 }
@@ -374,7 +392,7 @@ mod tests {
         let (first, receipt) = receive(60);
         let (second, other) = receive(120);
         let before = logical_snapshot(&writer.store.conn);
-        let lookup = |id, secret, now| writer.blob_receipt_status_at(id, secret, now).unwrap();
+        let lookup = |id, secret, now| writer.receipt_status_at(id, secret, now).unwrap();
         let active = lookup(&receipt.id, &receipt.secret, first.expires_at - 1).unwrap();
         assert_eq!(active.object_id, blob);
         assert!(active.persisted);
@@ -390,7 +408,7 @@ mod tests {
         assert!(!still_active.expired);
         assert_eq!(
             still_active.expires_at,
-            writer.receipt_expiration_utc(second.expires_at).unwrap()
+            Some(writer.receipt_expiration_utc(second.expires_at).unwrap())
         );
         let end = first.expires_at + RECEIPT_RETENTION_SECONDS;
         assert!(
@@ -400,6 +418,67 @@ mod tests {
         );
         assert!(lookup(&receipt.id, &receipt.secret, end).is_none());
         assert_eq!(logical_snapshot(&writer.store.conn), before);
+    }
+
+    #[test]
+    fn record_receipt_is_private_read_only_and_expires_after_seven_days() {
+        use super::{Limits, RECEIPT_RETENTION_SECONDS, RecordStore};
+        let temp = Temp::new();
+        let record = fixture();
+        let mut writer = temp.store().begin().unwrap();
+        let first = writer.receive_record(&record).unwrap();
+        let second = writer.receive_record(&record).unwrap();
+        writer.finish().unwrap();
+
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let before = logical_snapshot(&writer.store.conn);
+        let now = super::blobs::unix_now().unwrap();
+        for (ticket, other) in [(&first, &second), (&second, &first)] {
+            let receipt = writer
+                .receipt_status_at(&ticket.id, &ticket.secret, now)
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.object_id, record.id());
+            assert!(receipt.persisted);
+            assert!(!receipt.expired);
+            assert_eq!(receipt.expires_at, None);
+            assert!(
+                writer
+                    .receipt_status_at(&ticket.id, &other.secret, now)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut raw_id = [0; 32];
+        super::decode_credential(&first.id, "ri1_", &mut raw_id).unwrap();
+        let received: i64 = writer
+            .store
+            .conn
+            .query_row(
+                "SELECT received_at FROM submission_receipts WHERE id=?1",
+                [raw_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let end = received + RECEIPT_RETENTION_SECONDS;
+        assert!(
+            writer
+                .receipt_status_at(&first.id, &first.secret, end - 1)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            writer
+                .receipt_status_at(&first.id, &first.secret, end)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(logical_snapshot(&writer.store.conn), before);
+        assert!(writer.record(record.id()).unwrap().is_none());
+        writer.finish().unwrap();
     }
 
     #[test]

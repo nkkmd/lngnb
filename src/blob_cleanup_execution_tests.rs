@@ -99,13 +99,13 @@ fn blob_receipt_remains_missing_after_its_cleaned_bytes_are_posted_again() {
         )
         .unwrap();
     let expired = w
-        .blob_receipt_status(&original.id, &original.secret)
+        .receipt_status(&original.id, &original.secret)
         .unwrap()
         .unwrap();
     assert!(expired.expired);
     assert!(!expired.persisted);
     let active = w
-        .blob_receipt_status(&repost.id, &repost.secret)
+        .receipt_status(&repost.id, &repost.secret)
         .unwrap()
         .unwrap();
     assert!(!active.expired);
