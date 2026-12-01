@@ -182,6 +182,8 @@ pub struct FixedRecordHttpsListener {
     blob_put_mode: Option<BlobPutMode>,
     record_put: bool,
     refresh_after_put: Option<Instant>,
+    pending_payload_after: Option<[u8; 32]>,
+    pending_payload_due: Instant,
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
     host: Option<HttpsHost>,
@@ -206,6 +208,8 @@ impl FixedRecordHttpsListener {
             blob_put_mode: None,
             record_put: false,
             refresh_after_put: None,
+            pending_payload_after: None,
+            pending_payload_due: Instant::now(),
             config: Arc::new(config),
             host,
         })
@@ -264,6 +268,35 @@ impl FixedRecordHttpsListener {
         Ok(())
     }
 
+    fn adopt_pending_payload(
+        &mut self,
+        writer: &mut RecordWriter,
+        gate: DistributionGate,
+        deadline: Instant,
+    ) -> Result<(), StorageError> {
+        let now = Instant::now();
+        if gate != DistributionGate::Open || now < self.pending_payload_due || now >= deadline {
+            return Ok(());
+        }
+        match writer.adopt_next_pending_payload(
+            self.pending_payload_after,
+            crate::storage::TemporaryLimits::default().bytes,
+            deadline,
+        ) {
+            Ok(next) => {
+                self.pending_payload_after = next;
+                self.pending_payload_due = Instant::now()
+                    + std::time::Duration::from_millis(if next.is_some() { 100 } else { 1000 });
+                Ok(())
+            }
+            Err(StorageError::BudgetExceeded) => {
+                self.pending_payload_due = Instant::now() + std::time::Duration::from_secs(1);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn serve_ready(
         &mut self,
         writer: &mut RecordWriter,
@@ -274,7 +307,9 @@ impl FixedRecordHttpsListener {
         self.refresh_due(writer, records, deadline)?;
         let (socket, peer) = match self.listener.accept() {
             Ok(pair) => pair,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return self.adopt_pending_payload(writer, gate, deadline);
+            }
             Err(error) => return Err(error.into()),
         };
         socket.set_nonblocking(false)?;
@@ -305,6 +340,7 @@ impl FixedRecordHttpsListener {
         // 応答送信後の切断は保存セッションの失敗にしない。
         let _ = stream.flush();
         self.refresh_due(writer, records, deadline)?;
+        self.adopt_pending_payload(writer, gate, deadline)?;
         response.map(|_| ())
     }
 }

@@ -106,6 +106,57 @@ impl RecordStore {
 }
 
 impl RecordWriter {
+    /// 受付票に反映せず、保存済み本文を待つ隔離参照を少しずつ採用する。
+    /// 再開位置は走査のためだけに使い、未採用行自体はDBに残る。
+    pub(crate) fn adopt_next_pending_payload(
+        &mut self,
+        after: Option<[u8; 32]>,
+        byte_limit: u64,
+        deadline: std::time::Instant,
+    ) -> Result<Option<[u8; 32]>> {
+        if self.failed {
+            return Err(StorageError::UnresolvedFailure);
+        }
+        let now = std::time::Instant::now();
+        let budget = self
+            .store
+            .limits
+            .sql_inspection
+            .within(now, deadline.saturating_duration_since(now));
+        let after = after.as_ref().map_or(&[][..], |id| id.as_slice());
+        let (cursor, candidate) = sql_inspection::run(&self.store.conn, budget, || {
+            let mut query = self.store.conn.prepare(
+                "SELECT q.id, q.adopted=0 AND EXISTS(SELECT 1 FROM blobs b WHERE b.id=q.payload_id)
+                 FROM quarantine_records q WHERE q.id>?1 ORDER BY q.id LIMIT 32",
+            )?;
+            let mut rows = query.query([after])?;
+            let mut cursor = None;
+            while let Some(row) = rows.next()? {
+                let id = row.get::<_, [u8; 32]>(0)?;
+                cursor = Some(id);
+                if row.get::<_, bool>(1)? {
+                    return Ok((cursor, Some(id)));
+                }
+            }
+            Ok((cursor, None))
+        })?;
+        if let Some(bytes) = candidate {
+            let record = Id {
+                kind: Kind::Record,
+                bytes,
+            };
+            match self.adopt_quarantine_record(record, byte_limit) {
+                Ok(Some(
+                    QuarantinePayload::Retained | QuarantinePayload::LengthMismatch { .. },
+                ))
+                | Err(StorageError::Capacity | StorageError::BudgetExceeded) => (),
+                Ok(_) => return Err(StorageError::Corrupt),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(cursor)
+    }
+
     /// 隔離入力を本文照合・保持の対象へ採用する。投稿者への受付応答とは別の操作。
     pub fn adopt_quarantine_record(
         &mut self,
@@ -816,6 +867,85 @@ mod tests {
         );
         assert_eq!(logical_snapshot(&writer.store.conn), before);
         assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn pending_adoption_resumes_after_reopen_without_reporting_private_results() {
+        use super::{Limits, QuarantinePayload, RecordStore, TemporaryLimits};
+        use crate::storage::evaluation::tests::{bytes, rev};
+        use std::time::{Duration, Instant};
+        let temp = Temp::new();
+        let blob = crate::id::blob_id(&bytes());
+        let records = [
+            rev(&[], 14, "existing Blob"),
+            rev(&[], 15, "existing evidence"),
+        ];
+        let mut writer = temp.store().begin().unwrap();
+        let (_, blob_ticket) = writer
+            .receive_blob_submission(
+                blob,
+                bytes().as_slice(),
+                60,
+                TemporaryLimits::default(),
+                None,
+                100,
+            )
+            .unwrap();
+        let tickets = records.each_ref().map(|record| {
+            let ticket = writer.receive_record_submission(record, None).unwrap();
+            assert_eq!(writer.store.quarantine_payload(record.id()).unwrap(), None);
+            ticket
+        });
+        writer.finish().unwrap();
+
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        let first = writer
+            .adopt_next_pending_payload(None, 13, deadline())
+            .unwrap()
+            .unwrap();
+        for record in &records {
+            assert_eq!(writer.store.quarantine_payload(record.id()).unwrap(), None);
+        }
+        // 容量保留中の参照があっても、走査は次の候補へ進む。
+        let second = writer
+            .adopt_next_pending_payload(Some(first), 14, deadline())
+            .unwrap()
+            .unwrap();
+        assert!(second > first);
+        assert_eq!(
+            writer
+                .adopt_next_pending_payload(Some(second), 14, deadline())
+                .unwrap(),
+            None
+        );
+        writer
+            .adopt_next_pending_payload(None, 14, deadline())
+            .unwrap();
+
+        assert_eq!(
+            writer.store.quarantine_payload(records[0].id()).unwrap(),
+            Some(QuarantinePayload::Retained)
+        );
+        assert_eq!(
+            writer.store.quarantine_payload(records[1].id()).unwrap(),
+            Some(QuarantinePayload::LengthMismatch {
+                declared: 15,
+                actual: 14
+            })
+        );
+        for ticket in tickets.iter().chain([&blob_ticket]) {
+            let status = writer
+                .receipt_status(&ticket.id, &ticket.secret)
+                .unwrap()
+                .unwrap();
+            assert!(status.persisted);
+            assert_eq!(status.linked_retention, None);
+        }
+        writer.finish().unwrap();
     }
 
     #[test]
