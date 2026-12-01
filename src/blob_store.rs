@@ -150,6 +150,16 @@ fn validate_holds_inner(conn: &Connection) -> Result<()> {
                         AND later.new_state='pin_saved_local_only' AND later.generation>p.generation))
                 OR h.reason IS NOT 'manage_payload:'||lower(hex(q.managed_genesis))||':'||lower(hex(q.payload_id)))
         ) OR EXISTS(
+            SELECT 1 FROM submission_receipts r
+            JOIN temporary_blob_holds t ON t.hold_id=r.linked_blob_hold_id
+            JOIN quarantine_records q ON q.id=r.record_id
+            LEFT JOIN blobs b ON b.id=t.blob_id
+            WHERE r.linked_blob_retention IS NOT NULL AND (
+                q.adopted!=1 OR q.payload_id IS NOT t.blob_id OR b.id IS NULL
+                OR (r.linked_blob_retention=2)!=(b.byte_length=q.declared_length)
+                OR EXISTS(SELECT 1 FROM blob_cleanup_plans p WHERE p.blob_id=t.blob_id
+                    AND p.completed_generation>t.generation))
+        ) OR EXISTS(
             SELECT 1 FROM manual_blob_holds m LEFT JOIN blobs b ON b.id=m.blob_id
             WHERE b.id IS NULL
         ) OR EXISTS(

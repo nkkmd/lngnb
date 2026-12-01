@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 33;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -85,11 +85,13 @@ CREATE TABLE submission_receipts (
  record_id BLOB REFERENCES quarantine_records(id),
  hold_id BLOB UNIQUE REFERENCES temporary_blob_holds(hold_id),
  linked_blob_hold_id BLOB REFERENCES submission_receipts(hold_id),
+ linked_blob_retention INTEGER CHECK (linked_blob_retention IN (1,2)),
  received_at INTEGER NOT NULL,
  CHECK ((record_id IS NULL) != (hold_id IS NULL)),
- CHECK (linked_blob_hold_id IS NULL OR record_id IS NOT NULL)
+ CHECK (linked_blob_hold_id IS NULL OR record_id IS NOT NULL),
+ CHECK (linked_blob_retention IS NULL OR linked_blob_hold_id IS NOT NULL)
 ) STRICT;
-CREATE INDEX submission_receipt_blob_link ON submission_receipts(linked_blob_hold_id)
+CREATE INDEX submission_receipt_blob_link ON submission_receipts(linked_blob_hold_id,linked_blob_retention)
  WHERE linked_blob_hold_id IS NOT NULL;
 CREATE TABLE record_inspection (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),

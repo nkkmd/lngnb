@@ -467,6 +467,8 @@ fn serve_request(
                     Ok(Some(receipt)) => {
                         let (kind, stage, retention) = if receipt.object_id.kind == Kind::Record {
                             ("record", "received", "retained")
+                        } else if let Some(retention) = receipt.linked_retention {
+                            ("blob", "checked", retention)
                         } else {
                             (
                                 "blob",
