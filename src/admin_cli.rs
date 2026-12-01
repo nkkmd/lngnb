@@ -64,7 +64,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let mut https_cert = None;
     let mut https_key = None;
     let mut https_host = None;
-    let mut open_blob_put = false;
+    let mut blob_put_mode = None;
     let mut public_base_url = None;
     let mut trusted_proxies = lngnb::fixed_record_http::TrustedProxySources::default();
     let mut timeout = None;
@@ -143,8 +143,13 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--https-blob-put") if action == "serve" && !open_blob_put && value == "open" => {
-                open_blob_put = true;
+            Some("--https-blob-put") if action == "serve" && blob_put_mode.is_none() => {
+                use lngnb::fixed_record_http::BlobPutMode;
+                blob_put_mode = Some(match value.to_str() {
+                    Some("open") => BlobPutMode::Open,
+                    Some("restricted") => BlobPutMode::Restricted,
+                    _ => return Err(usage()),
+                });
             }
             Some("--https-host") if action == "serve" && https_host.is_none() => {
                 https_host = Some(
@@ -303,13 +308,13 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         https_host = Some(host);
     }
     let https = match (https_listen, https_cert, https_key, https_host) {
-        (None, None, None, None) if !open_blob_put => None,
+        (None, None, None, None) if blob_put_mode.is_none() => None,
         (Some(address), Some(cert), Some(key), host)
             if address.ip().is_loopback() || host.is_some() =>
         {
             Some(HttpsOptions {
                 address,
-                open_blob_put,
+                blob_put_mode,
                 cert,
                 key,
                 host,
@@ -742,16 +747,26 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
+        use lngnb::fixed_record_http::BlobPutMode;
+        for (mode, expected) in [
+            ("open", BlobPutMode::Open),
+            ("restricted", BlobPutMode::Restricted),
+        ] {
+            assert_eq!(
+                parse_args(&["--https-blob-put", mode])
+                    .unwrap()
+                    .https
+                    .unwrap()
+                    .blob_put_mode,
+                Some(expected),
+            );
+        }
         assert!(
-            parse_args(&["--https-blob-put", "open"])
-                .unwrap()
-                .https
-                .unwrap()
-                .open_blob_put
+            parse_args(&["--https-blob-put", "open", "--https-blob-put", "restricted"]).is_err()
         );
         assert!(parse_args(&["--https-blob-put", "unknown"]).is_err());
         let options = parse_args(&[]).unwrap().https.unwrap();
-        assert!(!options.open_blob_put);
+        assert_eq!(options.blob_put_mode, None);
         assert_eq!(
             options.host,
             lngnb::fixed_record_http::HttpsHost::parse("relay.example:443")

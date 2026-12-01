@@ -59,6 +59,15 @@ pub fn authorize<E>(
     target: Option<[u8; 32]>,
     lookup: impl FnOnce([u8; 32]) -> Result<Option<Policy>, E>,
 ) -> Result<Result<(), Denial>, E> {
+    authorize_with_key(bearer, now, target, lookup).map(|result| result.map(|_| ()))
+}
+
+pub(crate) fn authorize_with_key<E>(
+    bearer: &str,
+    now: u64,
+    target: Option<[u8; 32]>,
+    lookup: impl FnOnce([u8; 32]) -> Result<Option<Policy>, E>,
+) -> Result<Result<[u8; 32], Denial>, E> {
     let Some(key) = parse(bearer) else {
         return Ok(Err(Denial::Unauthorized));
     };
@@ -73,7 +82,7 @@ pub fn authorize<E>(
             return Ok(Err(Denial::Forbidden));
         }
     }
-    Ok(Ok(()))
+    Ok(Ok(key))
 }
 
 #[cfg(test)]

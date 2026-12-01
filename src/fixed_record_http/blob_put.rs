@@ -1,4 +1,4 @@
-//! 管理者が明示したHTTPS待受けでのOpen Blob受付。接続ごとに一要求だけ扱う。
+//! 管理者が明示したHTTPS待受けでのBlob受付。接続ごとに一要求だけ扱う。
 use super::*;
 use crate::storage::{
     DEFAULT_MAX_RECEIPTS, OpenBlobBudget, SubmissionRateLimits, SubmissionSource, TemporaryLimits,
@@ -7,7 +7,19 @@ use std::net::IpAddr;
 
 type Failure = (u16, &'static str);
 
-fn parse(head: &[u8], host: Option<&HttpsHost>) -> Result<(Id, u64), Failure> {
+#[derive(PartialEq, Eq)]
+struct PutHead<'a> {
+    id: Id,
+    length: u64,
+    authorization: Option<&'a str>,
+    knowledge: Option<Id>,
+}
+
+fn parse<'a>(
+    head: &'a [u8],
+    host: Option<&HttpsHost>,
+    mode: BlobPutMode,
+) -> Result<PutHead<'a>, Failure> {
     let invalid = (400, "invalid_request");
     let text = std::str::from_utf8(head)
         .ok()
@@ -24,6 +36,8 @@ fn parse(head: &[u8], host: Option<&HttpsHost>) -> Result<(Id, u64), Failure> {
     let mut length = None;
     let mut mime = None;
     let mut encoding = None;
+    let mut authorization = None;
+    let mut knowledge = None;
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(invalid)?;
         if name.is_empty()
@@ -59,6 +73,17 @@ fn parse(head: &[u8], host: Option<&HttpsHost>) -> Result<(Id, u64), Failure> {
                     return Err(invalid);
                 }
             }
+            "authorization" if mode == BlobPutMode::Restricted => {
+                if authorization.replace(value).is_some() {
+                    return Err(invalid);
+                }
+            }
+            "lngnb-knowledge-id" if mode == BlobPutMode::Restricted => {
+                let id = Id::parse(Kind::Knowledge, value).map_err(|_| invalid)?;
+                if knowledge.replace(id).is_some() {
+                    return Err(invalid);
+                }
+            }
             "origin" => return Err((403, "forbidden")),
             "transfer-encoding" | "expect" | "content-range" => return Err(invalid),
             _ => (),
@@ -73,7 +98,12 @@ fn parse(head: &[u8], host: Option<&HttpsHost>) -> Result<(Id, u64), Failure> {
     {
         return Err((415, "unsupported_media_type"));
     }
-    Ok((id, length.ok_or(invalid)?))
+    Ok(PutHead {
+        id,
+        length: length.ok_or(invalid)?,
+        authorization,
+        knowledge,
+    })
 }
 
 // take()だけでは途中EOFと正常な終端を区別できない。
@@ -102,29 +132,51 @@ pub(super) fn serve<S: RequestStream>(
     reader: &mut BufReader<&mut S>,
     head: &[u8],
     host: Option<&HttpsHost>,
-    (source, refresh): (IpAddr, &mut Option<Instant>),
+    (mode, source, refresh): (BlobPutMode, IpAddr, &mut Option<Instant>),
     deadline: Instant,
 ) -> Result<bool, StorageError> {
     let result = (|| -> Result<_, Failure> {
         if gate != DistributionGate::Open || refresh.is_some() {
             return Err((503, "storage_unavailable"));
         }
-        if !writer
-            .reserve_submission_attempt(
-                SubmissionSource::Open(source),
-                &SubmissionRateLimits::default(),
-            )
-            .map_err(|_| (503, "storage_unavailable"))?
+        let reserve = |writer: &mut RecordWriter, source| match writer
+            .reserve_submission_attempt(source, &SubmissionRateLimits::default())
         {
-            return Err((429, "rate_limited"));
+            Ok(true) => Ok(()),
+            Ok(false) => Err((429, "rate_limited")),
+            Err(_) => Err((503, "storage_unavailable")),
+        };
+        if mode == BlobPutMode::Open {
+            reserve(writer, SubmissionSource::Open(source))?;
         }
-        let (id, length) = parse(head, host)?;
+        let PutHead {
+            id,
+            length,
+            authorization,
+            knowledge,
+        } = parse(head, host, mode)?;
+        let open_budget = match mode {
+            BlobPutMode::Open => Some(OpenBlobBudget::new(source)),
+            BlobPutMode::Restricted => {
+                use crate::submission_token::Denial;
+                let bearer = bearer_secret(authorization).ok_or((401, "unauthorized"))?;
+                let verifier = writer
+                    .authorize_blob_submission(bearer, knowledge)
+                    .map_err(|_| (503, "storage_unavailable"))?
+                    .map_err(|denial| match denial {
+                        Denial::Unauthorized => (401, "unauthorized"),
+                        Denial::Forbidden => (403, "forbidden"),
+                    })?;
+                reserve(writer, SubmissionSource::Restricted(verifier))?;
+                None
+            }
+        };
         if length > writer.blob_input_limit() {
             return Err((413, "policy_limit"));
         }
         *refresh = Some(Instant::now());
         let (held, receipt) = writer
-            .receive_open_blob(
+            .receive_blob_submission(
                 id,
                 Body {
                     reader,
@@ -132,7 +184,7 @@ pub(super) fn serve<S: RequestStream>(
                 },
                 86_400,
                 TemporaryLimits::default(),
-                OpenBlobBudget::new(source),
+                open_budget,
                 DEFAULT_MAX_RECEIPTS,
             )
             .map_err(|e| match e {
@@ -171,13 +223,19 @@ pub(super) fn serve<S: RequestStream>(
             serde_json::json!({"api_version":"lngnb-http-1","error":{"code":code,"message":code,"retry_after_seconds":null}}),
         ),
     };
-    write_response(
+    let headers = if status == 401 {
+        "WWW-Authenticate: Bearer\r\n"
+    } else {
+        ""
+    };
+    write_response_with_headers(
         *reader.get_mut(),
         deadline,
         "PUT",
         status,
         JSON,
         json.to_string().as_bytes(),
+        headers,
     )?;
     Ok(true)
 }
@@ -213,7 +271,14 @@ mod tests {
             "PUT /v1/blobs/{id} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 1\r\n"
         );
         let host = HttpsHost::parse("localhost");
-        let check = |extra: &str| parse(format!("{head}{extra}\r\n").as_bytes(), host.as_ref());
+        let check = |extra: &str| {
+            parse(
+                format!("{head}{extra}\r\n").as_bytes(),
+                host.as_ref(),
+                BlobPutMode::Open,
+            )
+            .map(|parsed| (parsed.id, parsed.length))
+        };
         assert_eq!(check(""), Ok((id, 1)));
         assert_eq!(check("Content-Encoding: identity\r\n"), Ok((id, 1)));
         for (line, status) in [
@@ -229,9 +294,11 @@ mod tests {
         assert_eq!(
             parse(
                 format!("{head}\r\n").as_bytes(),
-                HttpsHost::parse("other").as_ref()
+                HttpsHost::parse("other").as_ref(),
+                BlobPutMode::Open
             )
-            .unwrap_err()
+            .err()
+            .unwrap()
             .0,
             400
         );

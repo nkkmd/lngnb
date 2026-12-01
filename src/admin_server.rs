@@ -334,7 +334,7 @@ impl Drop for Signals {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct HttpsOptions {
-    pub open_blob_put: bool,
+    pub blob_put_mode: Option<lngnb::fixed_record_http::BlobPutMode>,
     pub address: SocketAddr,
     pub cert: PathBuf,
     pub key: PathBuf,
@@ -375,8 +375,8 @@ fn serve(
                 config,
                 options.host.clone(),
             )?;
-            if options.open_blob_put {
-                listener.enable_open_blob_put();
+            if let Some(mode) = options.blob_put_mode {
+                listener.enable_blob_put(mode);
             }
             Ok::<_, std::io::Error>(listener)
         })
