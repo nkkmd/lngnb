@@ -14,6 +14,7 @@ struct PutHead<'a> {
     length: u64,
     authorization: Option<&'a str>,
     knowledge: Option<Id>,
+    blob_receipt: Option<(&'a str, &'a str)>,
 }
 
 fn parse<'a>(
@@ -44,6 +45,7 @@ fn parse<'a>(
     let mut encoding = None;
     let mut authorization = None;
     let mut knowledge = None;
+    let mut blob_receipt = None;
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(invalid)?;
         if name.is_empty()
@@ -90,7 +92,12 @@ fn parse<'a>(
                     return Err(invalid);
                 }
             }
-            "lngnb-blob-receipt" if blob.is_none() => return Err((403, "forbidden")),
+            "lngnb-blob-receipt" if blob.is_none() => {
+                let credentials = value.split_once('.').ok_or((403, "forbidden"))?;
+                if blob_receipt.replace(credentials).is_some() {
+                    return Err((403, "forbidden"));
+                }
+            }
             "origin" => return Err((403, "forbidden")),
             "transfer-encoding" | "expect" | "content-range" => return Err(invalid),
             _ => (),
@@ -115,6 +122,7 @@ fn parse<'a>(
         length: length.ok_or(invalid)?,
         authorization,
         knowledge,
+        blob_receipt,
     })
 }
 
@@ -166,6 +174,7 @@ pub(super) fn serve<S: RequestStream>(
             length,
             authorization,
             knowledge,
+            blob_receipt,
         } = parse(head, host, mode)?;
         let bearer = match mode {
             BlobPutMode::Open => None,
@@ -188,7 +197,7 @@ pub(super) fn serve<S: RequestStream>(
             left: length,
         };
         let Some(id) = blob else {
-            return receive_record(writer, body, bearer, deadline);
+            return receive_record(writer, body, bearer, blob_receipt, deadline);
         };
         let open_budget = (mode == BlobPutMode::Open).then(|| OpenBlobBudget::new(source));
         if length > writer.blob_input_limit() {
@@ -272,6 +281,7 @@ fn receive_record(
     writer: &mut RecordWriter,
     body: Body<'_, impl Read>,
     bearer: Option<&str>,
+    blob_receipt: Option<(&str, &str)>,
     deadline: Instant,
 ) -> Result<serde_json::Value, Failure> {
     let length = body.left;
@@ -297,8 +307,11 @@ fn receive_record(
     }
     remaining(deadline).map_err(|_| (503, "storage_unavailable"))?;
     let receipt = writer
-        .receive_record(&record)
-        .map_err(|_| (503, "storage_unavailable"))?;
+        .receive_record_submission(&record, blob_receipt)
+        .map_err(|error| match error {
+            StorageError::InvalidBlobReceipt => (403, "forbidden"),
+            _ => (503, "storage_unavailable"),
+        })?;
     Ok(serde_json::json!({
         "api_version": "lngnb-http-1",
         "receipt_id": receipt.id,
