@@ -402,7 +402,7 @@ Python検査器は試験専用のvenvへ[requirements.txt](../tests/requirements
 | 対応 | 今回の実装・試験範囲 | 残る確認・実装 |
 |---|---|---|
 | R24 | Recordの元CBORをSQLite BLOBとしてID主キーで保持し、再保存は冪等。WAL/FULL/foreign_keys/隔離/cache/mmap設定を読戻し。単一接続・単一同期writer、flockを寿命中保持、別プロセスの排他を試験 | Blob/stagingの物理保存・起動照合は§5.6、依存評価は§5.7で追加。受付/整理との統合・複数接続は後続 |
-| R25の保存版 | 保存実装ID lngnb-rust-sqlite-1。現在はschema 31（§11）。各追加単位の節に記す保存版は、その単位当時の版である。未知版をread-only照合で拒否し、欠損DBを自動作成しない。既存領域・symlink（親経路を含む）・hardlink・公開権限の広い領域を拒否 | 保存版の移行・バックアップ/復元は後続工程。試験DBも無断初期化しない |
+| R25の保存版 | 保存実装ID lngnb-rust-sqlite-1。現在はschema 32（§11）。各追加単位の節に記す保存版は、その単位当時の版である。未知版をread-only照合で拒否し、欠損DBを自動作成しない。既存領域・symlink（親経路を含む）・hardlink・公開権限の広い領域を拒否 | 保存版の移行・バックアップ/復元は後続工程。試験DBも無断初期化しない |
 | R27 | Record・内部世代・必要履歴を同じtransactionで確定。履歴追記のSQL拒否でRecordと世代がrollbackし、書込み失敗後は正常停止を禁止 | pin/公開・評価訂正等の履歴は対応操作と同時に実装。既存履歴の全量監査・退避も未実装 |
 | R28 | 起動Record検査と書込みセッションに件数/byte予算、管理用予約max(64 MiB,全容量2%)、警告max(128 MiB,10%)。単一同期書込みの見積量を一枠予約し、容量不足で新規Record保存を断る | Blobの単一同期予約は§5.6で追加。並行受付・キューの予約台帳と再開は後続。見積予約は物理空きの保証ではない |
 | R30 | 稼働中印・履歴を先に確定してから書く。正常終了はwriterを消費し最後の状態変更で記録。drop/プロセスkill後は確認待ちを維持し、読取り・再openで解除しない。起動時に保存RecordのID/局所署名と最新履歴を検査 | Blobの起動照合は§5.6で追加。手動再開、pin/公開/根拠/再開台帳の全起動検査、検査の予算付き継続は未実装 |
@@ -2785,7 +2785,9 @@ Restricted投稿トークンは保存層で再発行できる。旧トークン�
 
 既存の隔離Record受付票を、HTTPSの `GET /v1/receipts/{receipt_id}` で照会できる。受付から7日間は当該Record本体の受信確定だけを返し、隠れた依存や公開状態は照会へ反映しない。 `record_receipt_is_private_read_only_and_expires_after_seven_days` で受付ごとの秘密、期限境界、台帳の不変を検査し、`foreground_https_serves_verified_record_after_failed_connections` でBlob受付との資格の取り違えと再起動後の照会を検査する。
 
-明示したHTTPSのOpen／Restrictedで `PUT /v1/records` を受け付ける。既存の頻度枠はBlobと共有する。Restrictedは既知かつ有効な資格に限り、本文読取り前に頻度を計上する。局所形式・署名の検査後に本文のKnowledge IDを許可範囲と照合する。隔離Recordと私的受付票の保存が確定した時点で202を返す。 `foreground_https_record_put_keeps_submission_private_and_checks_signed_scope` で、署名本文に対する範囲制限、頻度制限、受付状態、再投稿、一般取得からの非開示を検査する。受付票とBlobの関連付け・保持移行は後続。
+明示したHTTPSのOpen／Restrictedで `PUT /v1/records` を受け付ける。既存の頻度枠はBlobと共有する。Restrictedは既知かつ有効な資格に限り、本文読取り前に頻度を計上する。局所形式・署名の検査後に本文のKnowledge IDを許可範囲と照合する。隔離Recordと私的受付票の保存が確定した時点で202を返す。 `foreground_https_record_put_keeps_submission_private_and_checks_signed_scope` で、署名本文に対する範囲制限、頻度制限、受付状態、再投稿、一般取得からの非開示を検査する。本文の保持移行は後続。
+
+schema 32では、署名済みRevisionの `LNGNB-Blob-Receipt` で提示したBlob受付の資格と対象を、新規Record受信と同じトランザクションで照合し、該当受付だけに関連付ける。提示された秘密は保存・応答に含めず、不一致と照会期限切れは一律403とする。受付票が省略された再投稿は従来どおり別受付となる。 `blob_receipt_link_is_private_exact_and_atomic` で資格の取り違え、照会期限境界、正常再起動後の結び付け、保存失敗時の巻戻しを、実HTTPSのRecord投稿試験で403と正常関連付けを検査する。仮保存の期限と本文保持はこの操作で変更せず、保持移行は後続。schema 31以前のDBを自動移行・再初期化しない。
 
 ### 工程の状態
 

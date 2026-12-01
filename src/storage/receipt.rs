@@ -197,14 +197,9 @@ impl RecordWriter {
         secret: &str,
         now: i64,
     ) -> Result<Option<ReceiptStatus>> {
-        let mut id = [0; 32];
-        let mut raw = Zeroizing::new([0; 32]);
-        if decode_credential(receipt_id, "ri1_", &mut id).is_none()
-            || decode_credential(secret, "rs1_", &mut raw).is_none()
-        {
+        let Some(credentials) = ReceiptKey::decode(receipt_id, secret) else {
             return Ok(None);
-        }
-        let verifier = receipt_verifier(&raw);
+        };
         let receipt = self
             .store
             .conn
@@ -214,7 +209,7 @@ impl RecordWriter {
                            WHERE p.blob_id=h.blob_id AND p.completed_generation>h.generation)
              FROM submission_receipts r LEFT JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
              WHERE r.id=?1",
-                [id],
+                [credentials.id],
                 |row| {
                     Ok((
                         row.get::<_, [u8; 32]>(0)?,
@@ -230,7 +225,7 @@ impl RecordWriter {
         let Some((saved, record, received_at, blob, expires, removed)) = receipt else {
             return Ok(None);
         };
-        if !bool::from(verifier.ct_eq(&saved)) {
+        if !bool::from(credentials.verifier.ct_eq(&saved)) {
             return Ok(None);
         }
         let (kind, bytes, expires_at, expired, persisted) = match (record, blob, expires) {
@@ -279,14 +274,56 @@ impl ReceiptKey {
         Ok((Self { id, verifier }, receipt))
     }
 
+    fn decode(receipt_id: &str, secret: &str) -> Option<Self> {
+        let mut id = [0; 32];
+        let mut raw = Zeroizing::new([0; 32]);
+        decode_credential(receipt_id, "ri1_", &mut id)?;
+        decode_credential(secret, "rs1_", &mut raw)?;
+        Some(Self {
+            id,
+            verifier: receipt_verifier(&raw),
+        })
+    }
+
+    /// 照会期限内の資格と署名本文のBlob IDを同じトランザクションで照合する。
+    fn linked_hold(&self, tx: &Transaction<'_>, blob: [u8; 32], now: i64) -> Result<[u8; 32]> {
+        let found = tx
+            .query_row(
+                "SELECT r.verifier,h.hold_id,h.blob_id,h.expires_at
+                 FROM submission_receipts r JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
+                 WHERE r.id=?1",
+                [self.id],
+                |r| {
+                    Ok((
+                        r.get::<_, [u8; 32]>(0)?,
+                        r.get::<_, [u8; 32]>(1)?,
+                        r.get::<_, [u8; 32]>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((verifier, hold, target, expires_at)) = found else {
+            return Err(StorageError::InvalidBlobReceipt);
+        };
+        if !bool::from(self.verifier.ct_eq(&verifier))
+            || blob != target
+            || now.saturating_sub(expires_at) >= RECEIPT_RETENTION_SECONDS
+        {
+            return Err(StorageError::InvalidBlobReceipt);
+        }
+        Ok(hold)
+    }
+
     fn persist(
         &self,
         tx: &Transaction<'_>,
         record: &LocalRecord,
+        payload: Option<([u8; 32], u64)>,
+        linked_hold: Option<[u8; 32]>,
         max_bytes: u64,
         max_receipts: u64,
     ) -> Result<()> {
-        let payload = record.payload().map_err(|_| StorageError::Corrupt)?;
         let blob = payload.map(|(id, _)| id);
         let length = payload.map(|(_, n)| n);
         tx.execute(
@@ -311,8 +348,9 @@ impl ReceiptKey {
             return Err(StorageError::Capacity);
         }
         tx.execute(
-            "INSERT INTO submission_receipts(id,verifier,record_id,received_at) VALUES(?1,?2,?3,unixepoch())",
-            params![self.id, self.verifier, record.id().bytes],
+            "INSERT INTO submission_receipts(id,verifier,record_id,linked_blob_hold_id,received_at)
+             VALUES(?1,?2,?3,?4,unixepoch())",
+            params![self.id, self.verifier, record.id().bytes, linked_hold],
         )?;
         Ok(())
     }
@@ -321,7 +359,20 @@ impl ReceiptKey {
 impl RecordWriter {
     /// 局所検査済みRecordの内部受付。HTTP投稿の認証や頻度予算を代行しない。
     pub fn receive_record(&mut self, record: &LocalRecord) -> Result<RecordReceipt> {
-        self.receive_record_with_limits(record, 64 * 1024 * 1024, DEFAULT_MAX_RECEIPTS)
+        self.receive_record_submission(record, None)
+    }
+
+    pub(crate) fn receive_record_submission(
+        &mut self,
+        record: &LocalRecord,
+        blob_receipt: Option<(&str, &str)>,
+    ) -> Result<RecordReceipt> {
+        let link = blob_receipt
+            .map(|(id, secret)| {
+                ReceiptKey::decode(id, secret).ok_or(StorageError::InvalidBlobReceipt)
+            })
+            .transpose()?;
+        self.receive_record_with_limits(record, 64 * 1024 * 1024, DEFAULT_MAX_RECEIPTS, link)
     }
 
     fn receive_record_with_limits(
@@ -329,6 +380,7 @@ impl RecordWriter {
         record: &LocalRecord,
         max_bytes: u64,
         max_receipts: u64,
+        link: Option<ReceiptKey>,
     ) -> Result<RecordReceipt> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
@@ -337,12 +389,19 @@ impl RecordWriter {
         let result = (|| {
             let capacity = self.store.capacity()?;
             let reserve = record.bytes().len() as u64 * 4 + 65536;
+            let payload = record.payload().map_err(|_| StorageError::Corrupt)?;
+            let tx = self.store.conn.transaction()?;
+            let linked_hold = if let Some(link) = link {
+                let (blob, _) = payload.ok_or(StorageError::InvalidBlobReceipt)?;
+                Some(link.linked_hold(&tx, blob, blobs::unix_now()?)?)
+            } else {
+                None
+            };
             if capacity.available <= capacity.reserved_floor.saturating_add(reserve) {
                 return Err(StorageError::Capacity);
             }
-            let tx = self.store.conn.transaction()?;
-            credentials.persist(&tx, record, max_bytes, max_receipts)?;
-            if let Some((blob, _)) = record.payload().map_err(|_| StorageError::Corrupt)? {
+            credentials.persist(&tx, record, payload, linked_hold, max_bytes, max_receipts)?;
+            if let Some((blob, _)) = payload {
                 cleanup::cancel(
                     &tx,
                     &blob,
@@ -354,7 +413,12 @@ impl RecordWriter {
             Ok(())
         })();
         if let Err(error) = result {
-            if !matches!(error, StorageError::BudgetExceeded | StorageError::Capacity) {
+            if !matches!(
+                error,
+                StorageError::BudgetExceeded
+                    | StorageError::Capacity
+                    | StorageError::InvalidBlobReceipt
+            ) {
                 self.failed = true;
             }
             return Err(error);
@@ -479,6 +543,131 @@ mod tests {
         assert_eq!(logical_snapshot(&writer.store.conn), before);
         assert!(writer.record(record.id()).unwrap().is_none());
         writer.finish().unwrap();
+    }
+
+    #[test]
+    fn blob_receipt_link_is_private_exact_and_atomic() {
+        use super::{
+            Limits, RECEIPT_RETENTION_SECONDS, ReceiptKey, RecordStore, StorageError,
+            TemporaryLimits,
+        };
+        use crate::storage::evaluation::tests::{bytes, rev};
+        let temp = Temp::new();
+        let data = bytes();
+        let blob = crate::id::blob_id(&data);
+        let revision = rev(&[], 14, "receipt link");
+        let genesis = fixture();
+        let mut writer = temp.store().begin().unwrap();
+        let (held, ticket) = writer
+            .receive_blob_submission(
+                blob,
+                data.as_slice(),
+                60,
+                TemporaryLimits::default(),
+                None,
+                100,
+            )
+            .unwrap();
+        let (_, other) = writer
+            .receive_blob_submission(
+                blob,
+                data.as_slice(),
+                120,
+                TemporaryLimits::default(),
+                None,
+                100,
+            )
+            .unwrap();
+        let before = logical_snapshot(&writer.store.conn);
+        for (record, id, secret) in [
+            (&revision, ticket.id.as_str(), other.secret.as_str()),
+            (&revision, "invalid", ticket.secret.as_str()),
+            (&genesis, ticket.id.as_str(), ticket.secret.as_str()),
+        ] {
+            assert!(matches!(
+                writer.receive_record_submission(record, Some((id, secret))),
+                Err(StorageError::InvalidBlobReceipt)
+            ));
+            assert_eq!(logical_snapshot(&writer.store.conn), before);
+        }
+
+        let link = ReceiptKey::decode(&ticket.id, &ticket.secret).unwrap();
+        let end = held.expires_at + RECEIPT_RETENTION_SECONDS;
+        let tx = writer.store.conn.transaction().unwrap();
+        assert!(matches!(
+            link.linked_hold(&tx, crate::id::blob_id(b"other blob").bytes, end - 1),
+            Err(StorageError::InvalidBlobReceipt)
+        ));
+        assert_eq!(
+            link.linked_hold(&tx, blob.bytes, end - 1).unwrap(),
+            held.hold_id
+        );
+        assert!(matches!(
+            link.linked_hold(&tx, blob.bytes, end),
+            Err(StorageError::InvalidBlobReceipt)
+        ));
+        tx.rollback().unwrap();
+
+        let record_ticket = writer
+            .receive_record_submission(&revision, Some((&ticket.id, &ticket.secret)))
+            .unwrap();
+        let unlinked = writer.receive_record(&revision).unwrap();
+        assert!(matches!(
+            writer.receive_record_submission(
+                &revision,
+                Some((&record_ticket.id, &record_ticket.secret))
+            ),
+            Err(StorageError::InvalidBlobReceipt)
+        ));
+        assert!(writer.record(revision.id()).unwrap().is_none());
+        writer.finish().unwrap();
+
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let associated_hold = |id, secret| {
+            let key = ReceiptKey::decode(id, secret).unwrap();
+            writer
+                .store
+                .conn
+                .query_row(
+                    "SELECT linked_blob_hold_id FROM submission_receipts WHERE id=?1",
+                    [key.id],
+                    |row| row.get::<_, Option<[u8; 32]>>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            associated_hold(&record_ticket.id, &record_ticket.secret),
+            Some(held.hold_id)
+        );
+        for receipt in [&unlinked, &ticket, &other] {
+            assert_eq!(associated_hold(&receipt.id, &receipt.secret), None);
+        }
+        assert_eq!(
+            writer.store.quarantine_payload(revision.id()).unwrap(),
+            None
+        );
+
+        writer
+            .store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_link BEFORE INSERT ON submission_receipts
+             WHEN NEW.linked_blob_hold_id IS NOT NULL
+             BEGIN SELECT RAISE(ABORT,'test refusal'); END;",
+            )
+            .unwrap();
+        let before = logical_snapshot(&writer.store.conn);
+        let new_revision = rev(&[], 14, "failed receipt link");
+        assert!(
+            writer
+                .receive_record_submission(&new_revision, Some((&ticket.id, &ticket.secret)))
+                .is_err()
+        );
+        assert_eq!(logical_snapshot(&writer.store.conn), before);
+        assert!(writer.finish().is_err());
     }
 
     #[test]
@@ -683,15 +872,19 @@ mod tests {
         let len = record.bytes().len() as u64;
         let before = logical_snapshot(&writer.store.conn);
         assert!(matches!(
-            writer.receive_record_with_limits(&record, len - 1, 2),
+            writer.receive_record_with_limits(&record, len - 1, 2, None),
             Err(super::StorageError::Capacity)
         ));
         assert_eq!(before, logical_snapshot(&writer.store.conn));
-        writer.receive_record_with_limits(&record, len, 2).unwrap();
-        writer.receive_record_with_limits(&record, len, 2).unwrap();
+        writer
+            .receive_record_with_limits(&record, len, 2, None)
+            .unwrap();
+        writer
+            .receive_record_with_limits(&record, len, 2, None)
+            .unwrap();
         let full = logical_snapshot(&writer.store.conn);
         assert!(matches!(
-            writer.receive_record_with_limits(&record, len, 2),
+            writer.receive_record_with_limits(&record, len, 2, None),
             Err(super::StorageError::Capacity)
         ));
         assert_eq!(full, logical_snapshot(&writer.store.conn));

@@ -628,13 +628,48 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
     );
     assert_ne!(retry.0, ticket.0);
     assert_ne!(retry.1, ticket.1);
-    check_receipt(
+    let vector = fixture_data();
+    let blob = vector["blob_id"].as_str().unwrap();
+    let bytes = data_encoding::HEXLOWER
+        .decode(vector["blob_hex"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let blob_put = request(
         address,
-        &put(address, "", revision.bytes().len(), revision.bytes()),
-        &revision,
+        &format!(
+            "PUT /v1/blobs/{blob} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            bytes.len()
+        ),
+        &bytes,
     );
+    assert!(blob_put.starts_with("HTTP/1.1 202 "));
+    let (_, json) = blob_put.split_once("\r\n\r\n").unwrap();
+    let blob_ticket: serde_json::Value = serde_json::from_str(json).unwrap();
+    let blob_receipt = blob_ticket["receipt_id"].as_str().unwrap();
+    let blob_secret = blob_ticket["receipt_secret"].as_str().unwrap();
+    let header = format!("LNGNB-Blob-Receipt: {blob_receipt}.{blob_secret}\r\n");
+    let wrong = format!("LNGNB-Blob-Receipt: {blob_receipt}.{}\r\n", ticket.1);
+    let get_blob_receipt = format!(
+        "GET /v1/receipts/{blob_receipt} HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+        authorization(blob_secret),
+    );
+    let before = request(address, &get_blob_receipt, &[]);
+    assert!(before.starts_with("HTTP/1.1 200 "));
+    assert!(before.contains("\"retention\":\"temporary\""));
+    let forbidden = put(address, &wrong, revision.bytes().len(), revision.bytes());
+    assert!(forbidden.starts_with("HTTP/1.1 403 "));
+    assert_eq!(
+        forbidden,
+        put(address, &header, genesis.bytes().len(), genesis.bytes())
+    );
+    let linked = put(address, &header, revision.bytes().len(), revision.bytes());
+    assert!(!linked.contains(blob_secret));
+    check_receipt(address, &linked, &revision);
+    assert_eq!(before, request(address, &get_blob_receipt, &[]));
     server.signal("-TERM");
     assert!(server.wait().success());
+    for path in [&server.log, &server.errors] {
+        assert!(!fs::read_to_string(path).unwrap().contains(blob_secret));
+    }
     let store = RecordStore::open(&temp.data(), Limits::default()).unwrap();
     assert!(store.record(genesis.id()).unwrap().is_none());
     assert!(store.record(revision.id()).unwrap().is_none());

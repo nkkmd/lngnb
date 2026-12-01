@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -84,9 +84,13 @@ CREATE TABLE submission_receipts (
  verifier BLOB NOT NULL CHECK(length(verifier)=32),
  record_id BLOB REFERENCES quarantine_records(id),
  hold_id BLOB UNIQUE REFERENCES temporary_blob_holds(hold_id),
+ linked_blob_hold_id BLOB REFERENCES submission_receipts(hold_id),
  received_at INTEGER NOT NULL,
- CHECK ((record_id IS NULL) != (hold_id IS NULL))
+ CHECK ((record_id IS NULL) != (hold_id IS NULL)),
+ CHECK (linked_blob_hold_id IS NULL OR record_id IS NOT NULL)
 ) STRICT;
+CREATE INDEX submission_receipt_blob_link ON submission_receipts(linked_blob_hold_id)
+ WHERE linked_blob_hold_id IS NOT NULL;
 CREATE TABLE record_inspection (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
  source_epoch INTEGER NOT NULL CHECK(source_epoch>=0),
@@ -401,6 +405,7 @@ pub enum StorageError {
     UnresolvedFailure,
     RandomUnavailable,
     BlobHashMismatch,
+    InvalidBlobReceipt,
     InvalidBlobId,
     InvalidPinTarget,
     InspectionPending,
@@ -424,6 +429,7 @@ impl std::fmt::Display for StorageError {
             Self::UnresolvedFailure => "unresolved_storage_failure",
             Self::RandomUnavailable => "random_unavailable",
             Self::BlobHashMismatch => "transfer_hash_mismatch",
+            Self::InvalidBlobReceipt => "forbidden",
             Self::InvalidBlobId => "invalid_blob_id",
             Self::InvalidPinTarget => "invalid_pin_target",
             Self::InspectionPending => "startup_inspection_pending",
