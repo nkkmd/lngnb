@@ -163,6 +163,21 @@ fn bounded(
     Ok(out)
 }
 
+/// 送信予定の本文を、署名済み宣言長の上限で読み取り、読取り中の変更を拒む。
+pub fn read_post_blob(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut file = open_regular(path)?;
+    let before = file.metadata().map_err(|_| InputError::Io)?;
+    let bytes = bounded(
+        &mut file,
+        before.len(),
+        limit,
+        InputError::PayloadLimit,
+        &mut |_| Ok(()),
+    )?;
+    unchanged(&file, &before)?;
+    Ok(bytes)
+}
+
 /// 完成Recordの通常fileを既存と同じNOFOLLOW/単一link/変更照合で読む。
 /// 最大2 MiB。署名・構造は呼出し側でLocalRecord.checkを行う。
 pub fn read_record_file(path: &Path) -> Result<Vec<u8>> {

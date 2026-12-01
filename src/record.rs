@@ -496,6 +496,21 @@ impl LocalRecord {
             .map(bytes)
             .collect()
     }
+    /// Revisionが署名した本文IDと宣言長。Genesisには本文参照がない。
+    pub fn revision_payload(&self) -> Result<Option<(Id, u64)>> {
+        self.payload().map(|payload| {
+            payload.map(|(bytes, length)| {
+                (
+                    Id {
+                        kind: id::Kind::Blob,
+                        bytes,
+                    },
+                    length,
+                )
+            })
+        })
+    }
+
     pub(crate) fn payload(&self) -> Result<Option<([u8; 32], u64)>> {
         if self.kind == RecordKind::Genesis {
             return Ok(None);

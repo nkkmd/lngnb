@@ -21,6 +21,8 @@ mod document_inspect_cli;
 #[cfg(target_os = "linux")]
 mod key_cli;
 #[cfg(target_os = "linux")]
+mod post_cli;
+#[cfg(target_os = "linux")]
 mod record_cli;
 #[cfg(target_os = "linux")]
 mod recovery_cli;
@@ -50,6 +52,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb http dev-serve --data-dir PATH --listen LOOPBACK:PORT
   lngnb admin serve --data-dir PATH [--dev-http-listen LOOPBACK:PORT] [--https-listen IP:PORT --https-cert PEM --https-key PEM [--https-put open|restricted | --https-blob-put open|restricted] [--https-host HOST[:PORT]] [--public-base-url URL [--trusted-proxy-ip IP]...]] [--request-timeout-ms N] [--max-new-records N] [--max-diagnostic-records N] [--startup-records-per-step N] [--startup-record-bytes-per-step N] [--startup-blob-bytes-per-step N] [--startup-blob-targets-per-step N] [--startup-record-edges-per-step N] [--startup-evaluation-records-per-step N] [--sql-inspection-callbacks N] [--sql-inspection-timeout-ms N] [--startup-inspection-timeout-ms N] [--startup-record-input-timeout-ms N] [--startup-blob-input-timeout-ms N] [--startup-evaluation-timeout-ms N]
   lngnb record submit --data-dir PATH --record PATH
+  lngnb record post --url HTTPS_URL --state-dir PATH --record PATH --blob PATH [--ca-file PEM] [--token-file PATH]
   lngnb record pin --data-dir PATH --knowledge-id ID --genesis-id ID --reason TEXT
   lngnb record unpin --data-dir PATH --knowledge-id ID --reason TEXT
   lngnb record approve-publication --data-dir PATH --record-id ID --mode public|untrusted --reason TEXT
@@ -213,6 +216,8 @@ enum Command {
     #[cfg(target_os = "linux")]
     Record(record_cli::Command),
     #[cfg(target_os = "linux")]
+    Post(post_cli::Command),
+    #[cfg(target_os = "linux")]
     Admin(admin_cli::Command),
     #[cfg(target_os = "linux")]
     HttpDevServe(PathBuf, std::net::SocketAddr),
@@ -241,6 +246,8 @@ enum AppError {
     #[cfg(target_os = "linux")]
     Record(record_cli::Error),
     #[cfg(target_os = "linux")]
+    Post(post_cli::Error),
+    #[cfg(target_os = "linux")]
     Admin(admin_cli::Error),
 }
 
@@ -267,6 +274,8 @@ impl AppError {
             Self::Data(e) => e.exit_code(),
             #[cfg(target_os = "linux")]
             Self::Record(e) => e.exit_code(),
+            #[cfg(target_os = "linux")]
+            Self::Post(_) => 1,
             #[cfg(target_os = "linux")]
             Self::Admin(e) => e.exit_code(),
         }
@@ -297,6 +306,8 @@ impl fmt::Display for AppError {
             #[cfg(target_os = "linux")]
             Self::Record(e) => e.fmt(f),
             #[cfg(target_os = "linux")]
+            Self::Post(e) => e.fmt(f),
+            #[cfg(target_os = "linux")]
             Self::Admin(e) => e.fmt(f),
         }
     }
@@ -325,6 +336,8 @@ impl std::error::Error for AppError {
             Self::Data(_) => None,
             #[cfg(target_os = "linux")]
             Self::Record(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Post(_) => None,
             #[cfg(target_os = "linux")]
             Self::Admin(_) => None,
         }
@@ -360,6 +373,10 @@ fn parse(args: &[OsString]) -> Result<Command, AppError> {
         }
         #[cfg(target_os = "linux")]
         [group, rest @ ..] if group == "data" => data_cli::parse(rest).map(Command::Data),
+        #[cfg(target_os = "linux")]
+        [group, action, rest @ ..] if group == "record" && action == "post" => {
+            post_cli::parse(rest).map(Command::Post)
+        }
         #[cfg(target_os = "linux")]
         [group, rest @ ..] if group == "record" => record_cli::parse(rest).map(Command::Record),
         #[cfg(target_os = "linux")]
@@ -434,6 +451,8 @@ fn run(args: &[OsString], output: &mut impl Write) -> Result<(), AppError> {
         Command::Data(command) => return data_cli::run(command, output).map_err(AppError::Data),
         #[cfg(target_os = "linux")]
         Command::Admin(command) => return admin_cli::run(command, output).map_err(AppError::Admin),
+        #[cfg(target_os = "linux")]
+        Command::Post(command) => return post_cli::run(command, output).map_err(AppError::Post),
         #[cfg(target_os = "linux")]
         Command::Record(command) => {
             return record_cli::run(command, output).map_err(AppError::Record);
