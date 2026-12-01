@@ -866,6 +866,19 @@ impl RecordWriter {
                     "INSERT INTO submission_receipts(id,verifier,hold_id,received_at) VALUES(?1,?2,?3,?4)",
                     params![key.id, key.verifier, t.hold_id, t.created_at],
                 )?;
+                if old.is_none() {
+                    // 新着の本文は仮保存予算で既に実長を計上済み。同じ本文の
+                    // 隔離参照を採用しても共通容量は二重に増えない。
+                    // 既存参照の結果は、この新しい受付票へ書き出さない。
+                    sql_inspection::run(&tx, self.store.limits.sql_inspection, || {
+                        tx.execute(
+                            "UPDATE quarantine_records SET adopted=1
+                             WHERE payload_id=?1 AND adopted=0",
+                            [&id.bytes],
+                        )?;
+                        Ok(())
+                    })?;
+                }
             }
             if let Some((source, base, start)) = charge {
                 let tick = elapsed_tick(base, start)?;
