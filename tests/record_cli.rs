@@ -459,6 +459,127 @@ fn verified_https_client(
 }
 
 #[test]
+fn foreground_https_post_cli_resumes_from_private_blob_receipt() {
+    use lngnb::id::{Id, Kind};
+
+    let temp = Temp::new();
+    let cert = temp.0.join("server.crt");
+    let key = temp.0.join("server.key");
+    generate_https_certificate(&cert, &key);
+    let fixture = fixture_data();
+    let record = named_fixture("revision");
+    let blob = temp.0.join("post.blob");
+    fs::write(
+        &blob,
+        data_encoding::HEXLOWER
+            .decode(fixture["blob_hex"].as_str().unwrap().as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    fs::write(temp.input(), record.bytes()).unwrap();
+    let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
+    let mut writer = RecordStore::initialize(&temp.data(), Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    let (token, _) = writer
+        .issue_submission_token(None, Some(&[knowledge.bytes]))
+        .unwrap();
+    writer.finish().unwrap();
+    let token_path = temp.0.join("submission-token");
+    fs::write(&token_path, token.as_bytes()).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut server = Server::configured(
+        &temp,
+        &[
+            "--https-listen",
+            "127.0.0.1:0",
+            "--https-cert",
+            cert.to_str().unwrap(),
+            "--https-key",
+            key.to_str().unwrap(),
+            "--https-put",
+            "restricted",
+        ],
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let origin = loop {
+        let log = fs::read_to_string(&server.log).unwrap();
+        if let Some(address) = log
+            .lines()
+            .find_map(|line| line.strip_prefix("HTTPS待受け https://"))
+        {
+            let address: std::net::SocketAddr = address.parse().unwrap();
+            break format!("https://localhost:{}", address.port());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "HTTPS did not become ready"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let state = temp.0.join("post");
+    let path = state.join("post.json");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_lngnb"))
+            .args(["record", "post", "--url", &origin, "--state-dir"])
+            .arg(&state)
+            .arg("--record")
+            .arg(temp.input())
+            .arg("--blob")
+            .arg(&blob)
+            .arg("--ca-file")
+            .arg(&cert)
+            .arg("--token-file")
+            .arg(&token_path)
+            .output()
+            .unwrap()
+    };
+    let assert_complete = |output: Output| {
+        assert!(
+            output.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("retention=retained"));
+        assert!(!stdout.contains("pt1_") && !stdout.contains("rs1_"));
+    };
+    let load = || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+    assert_complete(run());
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let complete = load();
+    // Revision送信がサーバーで確定した直後に、クライアントが応答を失った状態。
+    let mut interrupted = complete.clone();
+    interrupted["record_ticket"] = serde_json::Value::Null;
+    fs::write(&path, serde_json::to_vec(&interrupted).unwrap()).unwrap();
+    assert_complete(run());
+    let resumed = load();
+    assert_eq!(resumed["blob_ticket"], complete["blob_ticket"]);
+    assert_ne!(resumed["record_ticket"], complete["record_ticket"]);
+    assert_complete(run());
+    assert!(load() == resumed);
+    server.signal("-TERM");
+    assert!(server.wait().success());
+    let db = rusqlite::Connection::open(temp.data().join("database.sqlite")).unwrap();
+    let (record_count, blob_count): (i64, i64) = db
+        .query_row(
+            "SELECT count(record_id),count(hold_id) FROM submission_receipts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((record_count, blob_count), (2, 1));
+}
+
+#[test]
 fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope() {
     use lngnb::id::{Id, Kind};
     use lngnb::storage::{SubmissionRateLimits, SubmissionSource};

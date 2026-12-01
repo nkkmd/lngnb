@@ -2795,6 +2795,8 @@ schema 33のまま、Revisionが先着した場合の保持移行を接続する
 
 先着Blobを受付票なしのRevisionが参照した場合は、Recordの保存・202応答から独立したHTTPS待受けの内部走査で採用する。未採用の隔離参照を小分けに走査し、本文のハッシュと実長を再検査して共通容量枠内で採用する。候補検索に加え、本文読取り・容量照合にHTTPS待受けの残り時間を適用する。容量・処理予算による保留は未採用として次巡で再試行する。再起動時はDBから未採用参照を再走査する。本人のBlob受付票を提示しない処理はReceiptの保持結果を書き換えない。 `pending_adoption_resumes_after_reopen_without_reporting_private_results` と実HTTPSのRecord投稿試験で確認する。保存スキーマは33のまま。
 
+`record post` で、完成署名済みRevisionと本文のHTTPS投稿を接続する。投稿を始める前に署名・Blob ID・実長を検査し、Blob受付からRevision受付、Blob保持確認まで進める。受付票は所有者専用の状態領域へ同期して保存し、同じURL・二つのIDに束縛して再開する。応答を失った場合は未確認の段階を同じbytesで再送できる。 `foreground_https_post_cli_resumes_from_private_blob_receipt` でRestrictedの実HTTPS、応答喪失後の再開、資格の非出力、確定済み処理を繰り返さないことを確認する。
+
 ### 工程の状態
 
 | 工程 | 状態 | 判定範囲・参照 |

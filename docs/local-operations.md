@@ -303,6 +303,19 @@ lngnb key recover-cleanup-start --key-dir PATH --residue .lngnb-key-HEX \
 
 この節は保存層のローカル書込みだけを扱います。鍵領域の停止解除、一般配信、socket整理、製品全体の復旧完了とは別です。
 
+### HTTPSへ投稿して再開する
+
+完成済みの署名付きRevisionと、署名時の本文ファイルを指定します。送信前に署名、本文IDおよび実長を照合します。
+
+```sh
+lngnb record post --url https://relay.example --state-dir ./post-state \
+  --record ./revision.cbor --blob ./body
+```
+
+Restricted投稿では `--token-file PATH` に本人だけが読める投稿トークンファイルを指定します。LinuxのCA束を使い、追加のCAが必要なら `--ca-file PEM` を指定します。TLS 1.3と固定長のHTTP/1.1応答を使用します。
+
+再開時は同じ引数と状態ディレクトリを使います。CLIは所有者専用の状態ファイルへ受付票を確定し、Blob未送信、Revision未確定、保持確認のいずれからでも続行します。通信切断で受付票自体を受領できなかった場合は、同じバイト列を再送することがあります。Blobの受付票が照会可能で `expired` の場合は改めて仮保存を求め、404やその他のエラーでは状態を保持して停止します。標準出力には保持が確認できた場合だけRecord・Blob IDと `retention=retained` を表示します。状態ディレクトリには受付票の秘密が残るため、共有しないでください。
+
 ### 根拠復旧の確認記録
 
 手動確認待ちの保存領域で、根拠復旧の再検査と管理者の確認内容だけを記録する操作は次のとおりです。まず`data status`の`diagnostic_generation`と対象領域を確認し、その世代・復旧内容・まだ確認できていない事項をすべて明示します。
