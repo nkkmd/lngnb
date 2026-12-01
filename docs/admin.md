@@ -122,6 +122,8 @@ Blob投稿で返された `status_url` をPUT先のURLに対して解決し、HT
 
 仮保存期限後の7日間は `stage: expired` を返します。期限経過だけでは保存状態は変わりません。受付後に本文整理が確定すると `persisted: false`、`retention: missing` を返します。仮保存で受け付けた本文の保持状態は当該受付の記録に基づきます。資格の欠落・不一致、未知の受付、照会保持期限切れは同じ404です。
 
+保存層で確定したRecordの受付票も同じHTTPSの経路で照会できます。受付確定から7日間は `stage: received`、`persisted: true`、`expires_at: null` を返します。ここでの `retention: retained` は隔離されたRecord本体の保持を表します。 `record_validation` と `publication` は `null` です。HTTPSのRecord投稿は今後の工程です。
+
 固定本文は `GET /v1/blobs/{blob_id}` で取得します。通常公開は既定の `scope=public`、未確認公開は `scope=untrusted&genesis_id={genesis_id}` を使います。公開根拠を確認できた本文はダウンロード用のバイナリとして返します。共有本文は、指定した範囲に有効な公開参照が一つでも見つかれば取得できます。一要求で照合する候補は最大100件です。上限内で根拠を確認できなかった場合も、非公開・不存在と同じ404を返します。
 
 ループバック以外でHTTPSを待ち受ける場合は `--https-host HOST[:PORT]` で公開先のホスト名とポートを明示します。ループバックでの試験でも指定できます。省略したポートは443として照合し、DNS名の大文字・小文字と末尾ドット、およびIPv6の表記差を正規化します。不一致の要求にはHTTP 400を返します。転送ヘッダーは照合に使いません。
