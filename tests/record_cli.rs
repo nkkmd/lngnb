@@ -664,7 +664,14 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
     let linked = put(address, &header, revision.bytes().len(), revision.bytes());
     assert!(!linked.contains(blob_secret));
     check_receipt(address, &linked, &revision);
-    assert_eq!(before, request(address, &get_blob_receipt, &[]));
+    let after = request(address, &get_blob_receipt, &[]);
+    assert!(after.starts_with("HTTP/1.1 200 "));
+    let status = |reply: &str| -> serde_json::Value {
+        serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    assert_eq!(status(&after)["stage"], "checked");
+    assert_eq!(status(&after)["retention"], "retained");
+    assert_eq!(status(&after)["expires_at"], status(&before)["expires_at"]);
     server.signal("-TERM");
     assert!(server.wait().success());
     for path in [&server.log, &server.errors] {

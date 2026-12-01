@@ -54,6 +54,30 @@ fn inspect_payload(
     })
 }
 
+/// 同じトランザクションで参照を採用し、仮保存と合わせた隔離容量を確認する。
+fn adopt_payload(
+    tx: &Transaction<'_>,
+    record: Id,
+    byte_limit: u64,
+    budget: SqlInspectionBudget,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE quarantine_records SET adopted=1 WHERE id=?1 AND adopted=0",
+        [record.bytes],
+    )?;
+    let size: u64 = sql_inspection::run(tx, budget, || {
+        Ok(tx.query_row(
+            "SELECT coalesce(sum(byte_length),0) FROM quarantine_blob_usage",
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    if size > byte_limit {
+        return Err(StorageError::Capacity);
+    }
+    Ok(())
+}
+
 impl RecordStore {
     /// 採用済みの隔離入力について現在の本文を再検査する管理用内部照合。
     pub fn quarantine_payload(&self, record: Id) -> Result<Option<QuarantinePayload>> {
@@ -117,20 +141,7 @@ impl RecordWriter {
                 if capacity.available <= capacity.reserved_floor.saturating_add(65536) {
                     return Err(StorageError::Capacity);
                 }
-                tx.execute(
-                    "UPDATE quarantine_records SET adopted=1 WHERE id=?1",
-                    [record.bytes],
-                )?;
-                let size: u64 = sql_inspection::run(&tx, self.store.limits.sql_inspection, || {
-                    Ok(tx.query_row(
-                        "SELECT coalesce(sum(byte_length),0) FROM quarantine_blob_usage",
-                        [],
-                        |r| r.get(0),
-                    )?)
-                })?;
-                if size > byte_limit {
-                    return Err(StorageError::Capacity);
-                }
+                adopt_payload(&tx, record, byte_limit, self.store.limits.sql_inspection)?;
             }
             tx.commit()?;
             Ok(Some(state))
@@ -175,11 +186,23 @@ fn decode_credential(value: &str, prefix: &str, raw: &mut [u8; 32]) -> Option<()
     Some(())
 }
 
+#[derive(Clone, Copy)]
+enum LinkedRetention {
+    Evidence = 1,
+    Retained = 2,
+}
+
+struct LinkedBlobReceipt {
+    hold_id: [u8; 32],
+    removed: bool,
+}
+
 pub(crate) struct ReceiptStatus {
     pub(crate) object_id: Id,
     pub(crate) expires_at: Option<String>,
     pub(crate) expired: bool,
     pub(crate) persisted: bool,
+    pub(crate) linked_retention: Option<&'static str>,
 }
 
 impl RecordWriter {
@@ -206,7 +229,11 @@ impl RecordWriter {
             .query_row(
                 "SELECT r.verifier, r.record_id, r.received_at, h.blob_id, h.expires_at,
                     EXISTS(SELECT 1 FROM blob_cleanup_plans p
-                           WHERE p.blob_id=h.blob_id AND p.completed_generation>h.generation)
+                           WHERE p.blob_id=h.blob_id AND p.completed_generation>h.generation),
+                    (SELECT max(l.linked_blob_retention) FROM submission_receipts l
+                     WHERE l.linked_blob_hold_id=h.hold_id),
+                    (SELECT max(l.received_at) FROM submission_receipts l
+                     WHERE l.linked_blob_hold_id=h.hold_id AND l.linked_blob_retention IS NOT NULL)
              FROM submission_receipts r LEFT JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
              WHERE r.id=?1",
                 [credentials.id],
@@ -218,16 +245,26 @@ impl RecordWriter {
                         row.get::<_, Option<[u8; 32]>>(3)?,
                         row.get::<_, Option<i64>>(4)?,
                         row.get::<_, bool>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((saved, record, received_at, blob, expires, removed)) = receipt else {
+        let Some((saved, record, received_at, blob, expires, removed, retention, checked_at)) =
+            receipt
+        else {
             return Ok(None);
         };
         if !bool::from(credentials.verifier.ct_eq(&saved)) {
             return Ok(None);
         }
+        let linked_retention = match retention.filter(|_| !removed) {
+            None => None,
+            Some(1) => Some("evidence"),
+            Some(2) => Some("retained"),
+            Some(_) => return Err(StorageError::Corrupt),
+        };
         let (kind, bytes, expires_at, expired, persisted) = match (record, blob, expires) {
             (Some(record), None, None) => {
                 // 受付後の管理評価や公開状態によって当該受付の応答を変えない。
@@ -237,13 +274,16 @@ impl RecordWriter {
                 Kind::Blob,
                 blob,
                 Some(expires),
-                now >= expires || removed,
+                linked_retention.is_none() && (now >= expires || removed),
                 // 整理の確定を参照し、再投稿で元の受付の保存状態は復活させない。
                 !removed,
             ),
             _ => return Err(StorageError::Corrupt),
         };
-        if now.saturating_sub(expires_at.unwrap_or(received_at)) >= RECEIPT_RETENTION_SECONDS {
+        let retention_start = expires_at
+            .unwrap_or(received_at)
+            .max(checked_at.unwrap_or(0));
+        if now.saturating_sub(retention_start) >= RECEIPT_RETENTION_SECONDS {
             return Ok(None);
         }
         Ok(Some(ReceiptStatus {
@@ -253,6 +293,7 @@ impl RecordWriter {
                 .transpose()?,
             expired,
             persisted,
+            linked_retention,
         }))
     }
 }
@@ -286,10 +327,19 @@ impl ReceiptKey {
     }
 
     /// 照会期限内の資格と署名本文のBlob IDを同じトランザクションで照合する。
-    fn linked_hold(&self, tx: &Transaction<'_>, blob: [u8; 32], now: i64) -> Result<[u8; 32]> {
+    fn linked_hold(
+        &self,
+        tx: &Transaction<'_>,
+        blob: [u8; 32],
+        now: i64,
+    ) -> Result<LinkedBlobReceipt> {
         let found = tx
             .query_row(
-                "SELECT r.verifier,h.hold_id,h.blob_id,h.expires_at
+                "SELECT r.verifier,h.hold_id,h.blob_id,h.expires_at,
+                        EXISTS(SELECT 1 FROM blob_cleanup_plans p WHERE p.blob_id=h.blob_id
+                              AND p.completed_generation>h.generation),
+                        (SELECT max(l.received_at) FROM submission_receipts l
+                         WHERE l.linked_blob_hold_id=h.hold_id AND l.linked_blob_retention IS NOT NULL)
                  FROM submission_receipts r JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
                  WHERE r.id=?1",
                 [self.id],
@@ -299,20 +349,23 @@ impl ReceiptKey {
                         r.get::<_, [u8; 32]>(1)?,
                         r.get::<_, [u8; 32]>(2)?,
                         r.get::<_, i64>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((verifier, hold, target, expires_at)) = found else {
+        let Some((verifier, hold_id, target, expires_at, removed, checked_at)) = found else {
             return Err(StorageError::InvalidBlobReceipt);
         };
         if !bool::from(self.verifier.ct_eq(&verifier))
             || blob != target
-            || now.saturating_sub(expires_at) >= RECEIPT_RETENTION_SECONDS
+            || now.saturating_sub(expires_at.max(checked_at.unwrap_or(0)))
+                >= RECEIPT_RETENTION_SECONDS
         {
             return Err(StorageError::InvalidBlobReceipt);
         }
-        Ok(hold)
+        Ok(LinkedBlobReceipt { hold_id, removed })
     }
 
     fn persist(
@@ -400,7 +453,41 @@ impl RecordWriter {
             if capacity.available <= capacity.reserved_floor.saturating_add(reserve) {
                 return Err(StorageError::Capacity);
             }
-            credentials.persist(&tx, record, payload, linked_hold, max_bytes, max_receipts)?;
+            credentials.persist(
+                &tx,
+                record,
+                payload,
+                linked_hold.as_ref().map(|link| link.hold_id),
+                max_bytes,
+                max_receipts,
+            )?;
+            if linked_hold.is_some_and(|link| !link.removed) {
+                let retention = match inspect_payload(
+                    &tx,
+                    &self.store.dir,
+                    self.store.limits.scan_blob_bytes,
+                    record.id(),
+                )? {
+                    QuarantinePayload::Retained => LinkedRetention::Retained,
+                    QuarantinePayload::LengthMismatch { .. } => LinkedRetention::Evidence,
+                    QuarantinePayload::Missing | QuarantinePayload::NoPayload => {
+                        return Err(StorageError::Corrupt);
+                    }
+                };
+                adopt_payload(
+                    &tx,
+                    record.id(),
+                    TemporaryLimits::default().bytes,
+                    self.store.limits.sql_inspection,
+                )?;
+                if tx.execute(
+                    "UPDATE submission_receipts SET linked_blob_retention=?2 WHERE id=?1",
+                    params![credentials.id, retention as i64],
+                )? != 1
+                {
+                    return Err(StorageError::Corrupt);
+                }
+            }
             if let Some((blob, _)) = payload {
                 cleanup::cancel(
                     &tx,
@@ -599,7 +686,7 @@ mod tests {
             Err(StorageError::InvalidBlobReceipt)
         ));
         assert_eq!(
-            link.linked_hold(&tx, blob.bytes, end - 1).unwrap(),
+            link.linked_hold(&tx, blob.bytes, end - 1).unwrap().hold_id,
             held.hold_id
         );
         assert!(matches!(
@@ -647,15 +734,76 @@ mod tests {
         }
         assert_eq!(
             writer.store.quarantine_payload(revision.id()).unwrap(),
-            None
+            Some(super::QuarantinePayload::Retained)
+        );
+        for (receipt, expected) in [(&ticket, Some("retained")), (&other, None)] {
+            let status = writer
+                .receipt_status_at(&receipt.id, &receipt.secret, held.expires_at - 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.linked_retention, expected);
+            assert!(status.persisted);
+        }
+        let checked = writer
+            .receipt_status_at(&ticket.id, &ticket.secret, held.expires_at + 1)
+            .unwrap()
+            .unwrap();
+        assert!(!checked.expired);
+        assert_eq!(checked.linked_retention, Some("retained"));
+        let late = held.expires_at + 1;
+        let key = ReceiptKey::decode(&record_ticket.id, &record_ticket.secret).unwrap();
+        // 期限後に保持が確定した場合を、壁時計に依存せず再現する。
+        writer
+            .store
+            .conn
+            .execute(
+                "UPDATE submission_receipts SET received_at=?2 WHERE id=?1",
+                super::params![key.id, late],
+            )
+            .unwrap();
+        let linked_end = late + RECEIPT_RETENTION_SECONDS;
+        assert!(
+            writer
+                .receipt_status_at(&ticket.id, &ticket.secret, linked_end - 1)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            writer
+                .receipt_status_at(&ticket.id, &ticket.secret, linked_end)
+                .unwrap()
+                .is_none()
+        );
+        let tx = writer.store.conn.transaction().unwrap();
+        assert!(link.linked_hold(&tx, blob.bytes, linked_end - 1).is_ok());
+        assert!(matches!(
+            link.linked_hold(&tx, blob.bytes, linked_end),
+            Err(StorageError::InvalidBlobReceipt)
+        ));
+        tx.rollback().unwrap();
+        let mismatch = rev(&[], 15, "private evidence");
+        writer
+            .receive_record_submission(&mismatch, Some((&other.id, &other.secret)))
+            .unwrap();
+        let evidence = writer
+            .receipt_status(&other.id, &other.secret)
+            .unwrap()
+            .unwrap();
+        assert_eq!(evidence.linked_retention, Some("evidence"));
+        assert_eq!(
+            writer.store.quarantine_payload(mismatch.id()).unwrap(),
+            Some(super::QuarantinePayload::LengthMismatch {
+                declared: 15,
+                actual: 14
+            })
         );
 
         writer
             .store
             .conn
             .execute_batch(
-                "CREATE TEMP TRIGGER refuse_link BEFORE INSERT ON submission_receipts
-             WHEN NEW.linked_blob_hold_id IS NOT NULL
+                "CREATE TEMP TRIGGER refuse_link BEFORE UPDATE OF linked_blob_retention ON submission_receipts
+             WHEN NEW.linked_blob_retention IS NOT NULL
              BEGIN SELECT RAISE(ABORT,'test refusal'); END;",
             )
             .unwrap();

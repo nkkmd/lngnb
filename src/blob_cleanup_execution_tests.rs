@@ -98,18 +98,24 @@ fn blob_receipt_remains_missing_after_its_cleaned_bytes_are_posted_again() {
             DEFAULT_MAX_RECEIPTS,
         )
         .unwrap();
+    let revision = rev(&[], payload.len() as u64, "old receipt remains missing");
+    w.receive_record_submission(&revision, Some((&original.id, &original.secret)))
+        .unwrap();
+    assert_eq!(w.store.quarantine_payload(revision.id()).unwrap(), None);
     let expired = w
         .receipt_status(&original.id, &original.secret)
         .unwrap()
         .unwrap();
     assert!(expired.expired);
     assert!(!expired.persisted);
+    assert!(expired.linked_retention.is_none());
     let active = w
         .receipt_status(&repost.id, &repost.secret)
         .unwrap()
         .unwrap();
     assert!(!active.expired);
     assert!(active.persisted);
+    assert!(active.linked_retention.is_none());
 }
 
 #[test]
