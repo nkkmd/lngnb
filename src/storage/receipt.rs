@@ -533,6 +533,7 @@ impl RecordWriter {
             if capacity.available <= capacity.reserved_floor.saturating_add(reserve) {
                 return Err(StorageError::Capacity);
             }
+            auto_publication::capture_first_receipt(&tx, record)?;
             credentials.persist(
                 &tx,
                 record,
