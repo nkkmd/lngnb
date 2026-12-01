@@ -660,6 +660,37 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
     let before = request(address, &get_blob_receipt, &[]);
     assert!(before.starts_with("HTTP/1.1 200 "));
     assert!(before.contains("\"retention\":\"temporary\""));
+    let unlinked = parent_revision(&[revision.id()], &bytes);
+    check_receipt(
+        address,
+        &put(address, "", unlinked.bytes().len(), unlinked.bytes()),
+        &unlinked,
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        temp.data().join("database.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let adopted: bool = db
+            .query_row(
+                "SELECT adopted FROM quarantine_records WHERE id=?1",
+                [unlinked.id().bytes],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if adopted {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "existing Blob was not adopted"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(db);
+    assert_eq!(request(address, &get_blob_receipt, &[]), before);
     let forbidden = put(address, &wrong, revision.bytes().len(), revision.bytes());
     assert!(forbidden.starts_with("HTTP/1.1 403 "));
     assert_eq!(

@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
+    time::Instant,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -258,6 +259,24 @@ pub(super) fn verify_file(
     length: Option<u64>,
     budget: u64,
 ) -> Result<(File, u64)> {
+    verify_file_until(dir, id, length, budget, None)
+}
+
+fn verify_file_until(
+    dir: &OwnedFd,
+    id: Id,
+    length: Option<u64>,
+    budget: u64,
+    deadline: Option<Instant>,
+) -> Result<(File, u64)> {
+    let check_deadline = || {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            Err(StorageError::BudgetExceeded)
+        } else {
+            Ok(())
+        }
+    };
+    check_deadline()?;
     let mut file = checked_file(dir, &hex(&id.bytes))?;
     let expected_len = file.metadata()?.len();
     // 台帳/確定転送と異なる物理長は破損。検査の予算不足と混同しない。
@@ -271,6 +290,7 @@ pub(super) fn verify_file(
     let mut total = 0u64;
     let mut buffer = [0; 65536];
     loop {
+        check_deadline()?;
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
@@ -281,6 +301,7 @@ pub(super) fn verify_file(
         }
         hash.update(&buffer[..n]);
     }
+    check_deadline()?;
     if total != expected_len || hash.finish() != id {
         return Err(StorageError::Corrupt);
     }
@@ -322,6 +343,16 @@ impl RecordStore {
         budget: u64,
         id: Id,
     ) -> Result<Option<(File, u64)>> {
+        Self::verified_blob_until(conn, root, budget, id, None)
+    }
+
+    pub(super) fn verified_blob_until(
+        conn: &Connection,
+        root: &OwnedFd,
+        budget: u64,
+        id: Id,
+        deadline: Option<Instant>,
+    ) -> Result<Option<(File, u64)>> {
         if id.kind != Kind::Blob {
             return Err(StorageError::InvalidBlobId);
         }
@@ -336,7 +367,7 @@ impl RecordStore {
             None => Ok(None),
             Some(n) if n >= 0 => {
                 let dir = blob_directory(root, "blobs")?;
-                match verify_file(&dir, id, Some(n as u64), budget) {
+                match verify_file_until(&dir, id, Some(n as u64), budget, deadline) {
                     Ok(verified) => Ok(Some(verified)),
                     Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                         Err(StorageError::Corrupt)
