@@ -1,15 +1,16 @@
-//! 管理者が明示したHTTPS待受けでのBlob受付。接続ごとに一要求だけ扱う。
+//! 管理者が明示したHTTPS待受けでの投稿受付。接続ごとに一要求だけ扱う。
 use super::*;
 use crate::storage::{
     DEFAULT_MAX_RECEIPTS, OpenBlobBudget, SubmissionRateLimits, SubmissionSource, TemporaryLimits,
 };
+use crate::{record::LocalRecord, submission_token::Denial};
 use std::net::IpAddr;
 
 type Failure = (u16, &'static str);
 
 #[derive(PartialEq, Eq)]
 struct PutHead<'a> {
-    id: Id,
+    blob: Option<Id>,
     length: u64,
     authorization: Option<&'a str>,
     knowledge: Option<Id>,
@@ -28,10 +29,15 @@ fn parse<'a>(
     let mut lines = text.split("\r\n");
     let raw = lines
         .next()
-        .and_then(|s| s.strip_prefix("PUT /v1/blobs/"))
+        .and_then(|s| s.strip_prefix("PUT "))
         .and_then(|s| s.strip_suffix(" HTTP/1.1"))
         .ok_or(invalid)?;
-    let id = Id::parse(Kind::Blob, raw).map_err(|_| invalid)?;
+    let blob = if raw == "/v1/records" {
+        None
+    } else {
+        let id = raw.strip_prefix("/v1/blobs/").ok_or(invalid)?;
+        Some(Id::parse(Kind::Blob, id).map_err(|_| invalid)?)
+    };
     let mut authority = None;
     let mut length = None;
     let mut mime = None;
@@ -78,12 +84,13 @@ fn parse<'a>(
                     return Err(invalid);
                 }
             }
-            "lngnb-knowledge-id" if mode == BlobPutMode::Restricted => {
+            "lngnb-knowledge-id" if blob.is_some() && mode == BlobPutMode::Restricted => {
                 let id = Id::parse(Kind::Knowledge, value).map_err(|_| invalid)?;
                 if knowledge.replace(id).is_some() {
                     return Err(invalid);
                 }
             }
+            "lngnb-blob-receipt" if blob.is_none() => return Err((403, "forbidden")),
             "origin" => return Err((403, "forbidden")),
             "transfer-encoding" | "expect" | "content-range" => return Err(invalid),
             _ => (),
@@ -93,13 +100,18 @@ fn parse<'a>(
     if host.is_some_and(|expected| expected != &actual) {
         return Err(invalid);
     }
-    if !mime.is_some_and(|m| m.eq_ignore_ascii_case("application/octet-stream"))
+    let media_type = if blob.is_some() {
+        "application/octet-stream"
+    } else {
+        "application/cbor"
+    };
+    if !mime.is_some_and(|m| m.eq_ignore_ascii_case(media_type))
         || encoding.is_some_and(|e| !e.eq_ignore_ascii_case("identity"))
     {
         return Err((415, "unsupported_media_type"));
     }
     Ok(PutHead {
-        id,
+        blob,
         length: length.ok_or(invalid)?,
         authorization,
         knowledge,
@@ -150,27 +162,35 @@ pub(super) fn serve<S: RequestStream>(
             reserve(writer, SubmissionSource::Open(source))?;
         }
         let PutHead {
-            id,
+            blob,
             length,
             authorization,
             knowledge,
         } = parse(head, host, mode)?;
-        let open_budget = match mode {
-            BlobPutMode::Open => Some(OpenBlobBudget::new(source)),
+        let bearer = match mode {
+            BlobPutMode::Open => None,
             BlobPutMode::Restricted => {
-                use crate::submission_token::Denial;
                 let bearer = bearer_secret(authorization).ok_or((401, "unauthorized"))?;
-                let verifier = writer
-                    .authorize_blob_submission(bearer, knowledge)
-                    .map_err(|_| (503, "storage_unavailable"))?
-                    .map_err(|denial| match denial {
-                        Denial::Unauthorized => (401, "unauthorized"),
-                        Denial::Forbidden => (403, "forbidden"),
-                    })?;
-                reserve(writer, SubmissionSource::Restricted(verifier))?;
-                None
+                let verifier = if blob.is_some() {
+                    writer.authorize_submission(bearer, knowledge)
+                } else {
+                    writer.authenticate_submission(bearer)
+                };
+                reserve(
+                    writer,
+                    SubmissionSource::Restricted(check_credential(verifier)?),
+                )?;
+                Some(bearer)
             }
         };
+        let body = Body {
+            reader,
+            left: length,
+        };
+        let Some(id) = blob else {
+            return receive_record(writer, body, bearer, deadline);
+        };
+        let open_budget = (mode == BlobPutMode::Open).then(|| OpenBlobBudget::new(source));
         if length > writer.blob_input_limit() {
             return Err((413, "policy_limit"));
         }
@@ -178,10 +198,7 @@ pub(super) fn serve<S: RequestStream>(
         let (held, receipt) = writer
             .receive_blob_submission(
                 id,
-                Body {
-                    reader,
-                    left: length,
-                },
+                body,
                 86_400,
                 TemporaryLimits::default(),
                 open_budget,
@@ -240,6 +257,61 @@ pub(super) fn serve<S: RequestStream>(
     Ok(true)
 }
 
+fn check_credential(
+    result: crate::storage::Result<Result<[u8; 32], Denial>>,
+) -> Result<[u8; 32], Failure> {
+    result
+        .map_err(|_| (503, "storage_unavailable"))?
+        .map_err(|denial| match denial {
+            Denial::Unauthorized => (401, "unauthorized"),
+            Denial::Forbidden => (403, "forbidden"),
+        })
+}
+
+fn receive_record(
+    writer: &mut RecordWriter,
+    body: Body<'_, impl Read>,
+    bearer: Option<&str>,
+    deadline: Instant,
+) -> Result<serde_json::Value, Failure> {
+    let length = body.left;
+    if length > crate::cbor::MAX_RECORD as u64 {
+        return Err((413, "policy_limit"));
+    }
+    let mut bytes = vec![0; length as usize];
+    let mut body = body;
+    body.read_exact(&mut bytes)
+        .map_err(|_| (400, "invalid_request"))?;
+    let record = LocalRecord::check(&bytes, None).map_err(|error| match error {
+        crate::Error::UnsupportedProfile => (415, "unsupported_profile"),
+        crate::Error::UnsupportedKind => (415, "unsupported_kind"),
+        crate::Error::InvalidSignature | crate::Error::WrongPublisher => (400, "invalid_signature"),
+        _ => (400, "invalid_format"),
+    })?;
+    if let Some(bearer) = bearer {
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: record.identity().knowledge,
+        };
+        check_credential(writer.authorize_submission(bearer, Some(knowledge)))?;
+    }
+    remaining(deadline).map_err(|_| (503, "storage_unavailable"))?;
+    let receipt = writer
+        .receive_record(&record)
+        .map_err(|_| (503, "storage_unavailable"))?;
+    Ok(serde_json::json!({
+        "api_version": "lngnb-http-1",
+        "receipt_id": receipt.id,
+        "receipt_secret": receipt.secret.as_str(),
+        "object_kind": "record",
+        "object_id": record.id().to_string(),
+        "stage": "received",
+        "persisted": true,
+        "expires_at": null,
+        "status_url": format!("receipts/{}", receipt.id)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,10 +349,10 @@ mod tests {
                 host.as_ref(),
                 BlobPutMode::Open,
             )
-            .map(|parsed| (parsed.id, parsed.length))
+            .map(|parsed| (parsed.blob, parsed.length))
         };
-        assert_eq!(check(""), Ok((id, 1)));
-        assert_eq!(check("Content-Encoding: identity\r\n"), Ok((id, 1)));
+        assert_eq!(check(""), Ok((Some(id), 1)));
+        assert_eq!(check("Content-Encoding: identity\r\n"), Ok((Some(id), 1)));
         for (line, status) in [
             ("Host: localhost", 400),
             ("hOsT: other", 400),

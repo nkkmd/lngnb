@@ -177,9 +177,10 @@ pub enum BlobPutMode {
     Restricted,
 }
 
-/// 固定オブジェクトの取得と、明示設定時のBlob投稿を扱うHTTPS待受け。
+/// 固定オブジェクトの取得と、明示設定時の投稿を扱うHTTPS待受け。
 pub struct FixedRecordHttpsListener {
     blob_put_mode: Option<BlobPutMode>,
+    record_put: bool,
     refresh_after_put: Option<Instant>,
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
@@ -203,6 +204,7 @@ impl FixedRecordHttpsListener {
         Ok(Self {
             listener,
             blob_put_mode: None,
+            record_put: false,
             refresh_after_put: None,
             config: Arc::new(config),
             host,
@@ -211,6 +213,12 @@ impl FixedRecordHttpsListener {
 
     pub fn enable_blob_put(&mut self, mode: BlobPutMode) {
         self.blob_put_mode = Some(mode);
+        self.record_put = false;
+    }
+
+    pub fn enable_submission_put(&mut self, mode: BlobPutMode) {
+        self.enable_blob_put(mode);
+        self.record_put = true;
     }
 
     pub fn enable_open_blob_put(&mut self) {
@@ -287,6 +295,7 @@ impl FixedRecordHttpsListener {
             deadline,
             Some(HttpsRequest {
                 host: self.host.as_ref(),
+                record_put: self.record_put,
                 blob_put: self
                     .blob_put_mode
                     .map(|mode| (mode, peer.ip(), &mut self.refresh_after_put)),
@@ -393,6 +402,7 @@ pub fn serve_fixed_record_connection(
 
 struct HttpsRequest<'a> {
     host: Option<&'a HttpsHost>,
+    record_put: bool,
     blob_put: Option<(BlobPutMode, std::net::IpAddr, &'a mut Option<Instant>)>,
 }
 
@@ -405,14 +415,17 @@ fn serve_request(
     https: Option<HttpsRequest<'_>>,
 ) -> Result<bool, StorageError> {
     let is_https = https.is_some();
-    let (expected_host, mut blob_put) = https
-        .map(|request| (request.host, request.blob_put))
+    let (expected_host, record_put, mut blob_put) = https
+        .map(|request| (request.host, request.record_put, request.blob_put))
         .unwrap_or_default();
     let mut reader = BufReader::new(stream);
     let head = read_request_head_from(&mut reader, read_deadline, |stream| {
         stream.read_until_deadline(read_deadline)
     })?;
-    if head.starts_with(b"PUT /v1/blobs/") {
+    if head.starts_with(b"PUT /v1/blobs/")
+        || record_put
+            && (head.starts_with(b"PUT /v1/records ") || head.starts_with(b"PUT /v1/records?"))
+    {
         if let Some(options) = blob_put.take() {
             return blob_put::serve(
                 writer,
@@ -502,6 +515,18 @@ fn serve_request(
                 status,
                 JSON,
                 body,
+            )?;
+            return Ok(true);
+        }
+        if path == "/v1/records" && method != "GET" && record_put {
+            write_response_with_headers(
+                *reader.get_mut(),
+                write_deadline,
+                method,
+                405,
+                JSON,
+                METHOD_NOT_ALLOWED,
+                "Allow: GET, PUT\r\n",
             )?;
             return Ok(true);
         }

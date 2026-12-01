@@ -104,14 +104,29 @@ impl RecordWriter {
 }
 
 impl RecordWriter {
+    /// 本文の読取り前に資格の有効性だけを確認して、頻度枠を計上できるようにする。
+    pub(crate) fn authenticate_submission(
+        &self,
+        bearer: &str,
+    ) -> Result<std::result::Result<[u8; 32], Denial>> {
+        let now = u64::try_from(blobs::unix_now()?).map_err(|_| StorageError::Corrupt)?;
+        authorize_in(&self.store.conn, bearer, now, None, false)
+    }
+
     /// 同じ排他を保持するwriterで投稿資格と頻度計上用の照合値を得る。
-    pub(crate) fn authorize_blob_submission(
+    pub(crate) fn authorize_submission(
         &self,
         bearer: &str,
         target: Option<Id>,
     ) -> Result<std::result::Result<[u8; 32], Denial>> {
         let now = u64::try_from(blobs::unix_now()?).map_err(|_| StorageError::Corrupt)?;
-        authorize_in(&self.store.conn, bearer, now, target.map(|id| id.bytes))
+        authorize_in(
+            &self.store.conn,
+            bearer,
+            now,
+            target.map(|id| id.bytes),
+            true,
+        )
     }
 }
 
@@ -121,6 +136,7 @@ fn authorize_in(
     bearer: &str,
     now: u64,
     target: Option<[u8; 32]>,
+    enforce_scope: bool,
 ) -> Result<std::result::Result<[u8; 32], Denial>> {
     submission_token::authorize_with_key(bearer, now, target, |key| {
         Ok(conn
@@ -135,7 +151,8 @@ fn authorize_in(
                     Ok(Policy {
                         revoked: row.get(0)?,
                         expires_at: row.get::<_, Option<[u8; 8]>>(1)?.map(u64::from_be_bytes),
-                        knowledge: scoped.then(|| target.filter(|_| matches).into_iter().collect()),
+                        knowledge: (enforce_scope && scoped)
+                            .then(|| target.filter(|_| matches).into_iter().collect()),
                     })
                 },
             )
@@ -150,7 +167,7 @@ impl RecordStore {
         now: u64,
         target: Option<[u8; 32]>,
     ) -> Result<std::result::Result<(), Denial>> {
-        authorize_in(&self.conn, bearer, now, target).map(|result| result.map(|_| ()))
+        authorize_in(&self.conn, bearer, now, target, true).map(|result| result.map(|_| ()))
     }
 }
 

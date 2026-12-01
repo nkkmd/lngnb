@@ -459,6 +459,188 @@ fn verified_https_client(
 }
 
 #[test]
+fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope() {
+    use lngnb::id::{Id, Kind};
+    use lngnb::storage::{SubmissionRateLimits, SubmissionSource};
+    use std::io::{Read, Write};
+
+    let temp = Temp::new();
+    let cert = temp.0.join("server.crt");
+    let key = temp.0.join("server.key");
+    generate_https_certificate(&cert, &key);
+    let genesis = fixture();
+    let revision = named_fixture("revision");
+    let knowledge = Id::parse(
+        Kind::Knowledge,
+        fixture_data()["knowledge_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    let other = Id::random_knowledge().unwrap();
+    let mut writer = RecordStore::initialize(&temp.data(), Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    let (allowed, _) = writer
+        .issue_submission_token(None, Some(&[knowledge.bytes]))
+        .unwrap();
+    let (denied, _) = writer
+        .issue_submission_token(None, Some(&[other.bytes]))
+        .unwrap();
+    let (limited, verifier) = writer.issue_submission_token(None, None).unwrap();
+    let limits = SubmissionRateLimits::default();
+    for _ in 0..limits.restricted_per_token {
+        assert!(
+            writer
+                .reserve_submission_attempt(SubmissionSource::Restricted(verifier), &limits)
+                .unwrap()
+        );
+    }
+    writer.finish().unwrap();
+
+    let start = |mode: &str| {
+        let opts = [
+            "--https-listen",
+            "127.0.0.1:0",
+            "--https-cert",
+            cert.to_str().unwrap(),
+            "--https-key",
+            key.to_str().unwrap(),
+            "--https-put",
+            mode,
+        ];
+        let server = Server::configured(&temp, &opts);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let address = loop {
+            let log = fs::read_to_string(&server.log).unwrap();
+            if let Some(address) = log
+                .lines()
+                .find_map(|line| line.strip_prefix("HTTPS待受け https://"))
+            {
+                break address.parse().unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "HTTPS did not become ready"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        (server, address)
+    };
+    let request = |address, head: &str, bytes: &[u8]| {
+        let mut client = verified_https_client(&cert, address);
+        client.write_all(head.as_bytes()).unwrap();
+        if !bytes.is_empty() {
+            client.write_all(bytes).unwrap();
+        }
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    };
+    let put = |address, extra: &str, count: usize, bytes: &[u8]| {
+        request(
+            address,
+            &format!(
+                "PUT /v1/records HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/cbor\r\nContent-Length: {count}\r\n{extra}\r\n"
+            ),
+            bytes,
+        )
+    };
+    let authorization = |bearer: &str| format!("Authorization: Bearer {bearer}\r\n");
+    let check_receipt = |address, response: &str, record: &LocalRecord| {
+        assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
+        assert!(response.contains("Cache-Control: no-store\r\n"));
+        let (_, json) = response.split_once("\r\n\r\n").unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(json).unwrap();
+        let id = receipt["receipt_id"].as_str().unwrap();
+        let secret = receipt["receipt_secret"].as_str().unwrap();
+        assert_eq!(receipt["object_kind"], "record");
+        assert_eq!(receipt["object_id"], record.id().to_string());
+        assert_eq!(receipt["persisted"], true);
+        assert_eq!(receipt["stage"], "received");
+        assert!(receipt["expires_at"].is_null());
+        assert_eq!(receipt["status_url"], format!("receipts/{id}"));
+        let response = request(
+            address,
+            &format!(
+                "GET /v1/receipts/{id} HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+                authorization(secret),
+            ),
+            &[],
+        );
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert!(!response.contains(secret));
+        (id.to_owned(), secret.to_owned())
+    };
+    let (mut server, address) = start("restricted");
+    assert!(put(address, "", genesis.bytes().len(), &[]).starts_with("HTTP/1.1 401 "));
+    assert!(
+        put(
+            address,
+            &authorization(&limited),
+            genesis.bytes().len(),
+            &[]
+        )
+        .starts_with("HTTP/1.1 429 ")
+    );
+    let forged_scope = format!("{}LNGNB-Knowledge-ID: {other}\r\n", authorization(&denied));
+    assert!(
+        put(
+            address,
+            &forged_scope,
+            genesis.bytes().len(),
+            genesis.bytes()
+        )
+        .starts_with("HTTP/1.1 403 ")
+    );
+    let credential = authorization(&allowed);
+    assert!(
+        put(address, &credential, lngnb::cbor::MAX_RECORD + 1, &[]).starts_with("HTTP/1.1 413 ")
+    );
+    assert!(put(address, &credential, 1, &[0xff]).starts_with("HTTP/1.1 400 "));
+    let ticket = check_receipt(
+        address,
+        &put(address, &credential, genesis.bytes().len(), genesis.bytes()),
+        &genesis,
+    );
+    assert!(
+        request(
+            address,
+            &format!(
+                "GET /v1/records/{} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                genesis.id(),
+            ),
+            &[]
+        )
+        .starts_with("HTTP/1.1 404 ")
+    );
+    server.signal("-TERM");
+    assert!(server.wait().success());
+    for path in [&server.log, &server.errors] {
+        let log = fs::read_to_string(path).unwrap();
+        assert!(!log.contains(&ticket.1) && !log.contains(allowed.as_str()));
+    }
+
+    let (mut server, address) = start("open");
+    let retry = check_receipt(
+        address,
+        &put(address, "", genesis.bytes().len(), genesis.bytes()),
+        &genesis,
+    );
+    assert_ne!(retry.0, ticket.0);
+    assert_ne!(retry.1, ticket.1);
+    check_receipt(
+        address,
+        &put(address, "", revision.bytes().len(), revision.bytes()),
+        &revision,
+    );
+    server.signal("-TERM");
+    assert!(server.wait().success());
+    let store = RecordStore::open(&temp.data(), Limits::default()).unwrap();
+    assert!(store.record(genesis.id()).unwrap().is_none());
+    assert!(store.record(revision.id()).unwrap().is_none());
+}
+
+#[test]
 fn foreground_https_serves_verified_record_after_failed_connections() {
     use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
     use std::io::{Read, Write};
