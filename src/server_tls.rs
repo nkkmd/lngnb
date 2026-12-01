@@ -264,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn open_blob_put_commits_only_complete_tls_requests() {
+    fn blob_put_enforces_tls_framing_and_restricted_credentials() {
         use crate::fixed_record_http::FixedRecordHttpsListener;
         use crate::storage::{DistributionGate, Limits, RecordStore};
         use std::io::Write;
@@ -349,6 +349,89 @@ mod tests {
             missing,
             request(&mut listener, &mut writer, duplicate, false)
         );
+        use crate::fixed_record_http::BlobPutMode;
+        use crate::id::Id;
+        use crate::storage::{SubmissionRateLimits, SubmissionSource};
+        listener.enable_blob_put(BlobPutMode::Restricted);
+        let knowledge = Id::random_knowledge().unwrap();
+        let other = Id::random_knowledge().unwrap();
+        let (token, verifier) = writer
+            .issue_submission_token(None, Some(&[knowledge.bytes]))
+            .unwrap();
+        let (expired, _) = writer.issue_submission_token(Some(1), None).unwrap();
+        let (revoked, revoked_key) = writer.issue_submission_token(None, None).unwrap();
+        assert!(writer.revoke_submission_token(revoked_key).unwrap());
+        let unknown = crate::submission_token::issue().unwrap().0;
+        let restricted_put = |credential: Option<&str>, scope: Option<Id>, body: &str| {
+            let mut request = format!(
+                "PUT /v1/blobs/{id} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nContent-Type: application/octet-stream\r\n"
+            );
+            if let Some(bearer) = credential {
+                request.push_str(&format!("Authorization: Bearer {bearer}\r\n"));
+            }
+            if let Some(scope) = scope {
+                request.push_str(&format!("LNGNB-Knowledge-ID: {scope}\r\n"));
+            }
+            request.push_str("\r\n");
+            request.push_str(body);
+            request
+        };
+        for bearer in [
+            None,
+            Some(unknown.as_str()),
+            Some(expired.as_str()),
+            Some(revoked.as_str()),
+        ] {
+            let denied = request(
+                &mut listener,
+                &mut writer,
+                restricted_put(bearer, Some(knowledge), ""),
+                false,
+            );
+            assert!(denied.starts_with("HTTP/1.1 401 "));
+            assert!(denied.contains("WWW-Authenticate: Bearer\r\n"));
+            assert!(!denied.contains("pt1_"));
+        }
+        for target in [None, Some(other)] {
+            let denied = request(
+                &mut listener,
+                &mut writer,
+                restricted_put(Some(token.as_str()), target, ""),
+                false,
+            );
+            assert!(denied.starts_with("HTTP/1.1 403 "));
+        }
+        let accepted = request(
+            &mut listener,
+            &mut writer,
+            restricted_put(Some(token.as_str()), Some(knowledge), "abc"),
+            false,
+        );
+        assert!(accepted.starts_with("HTTP/1.1 202 "));
+        assert!(!accepted.contains(token.as_str()));
+        let limits = SubmissionRateLimits::default();
+        for _ in 1..limits.restricted_per_token {
+            assert!(
+                writer
+                    .reserve_submission_attempt(SubmissionSource::Restricted(verifier), &limits)
+                    .unwrap()
+            );
+        }
+        let limited = request(
+            &mut listener,
+            &mut writer,
+            restricted_put(Some(token.as_str()), Some(knowledge), ""),
+            false,
+        );
+        assert!(limited.starts_with("HTTP/1.1 429 "));
+        let (unscoped, _) = writer.issue_submission_token(None, None).unwrap();
+        let accepted = request(
+            &mut listener,
+            &mut writer,
+            restricted_put(Some(unscoped.as_str()), None, "abc"),
+            false,
+        );
+        assert!(accepted.starts_with("HTTP/1.1 202 "));
         writer.finish().unwrap();
 
         let mut writer = RecordStore::open(&temp.0.join("data"), Limits::default())

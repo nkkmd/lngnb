@@ -171,9 +171,15 @@ impl TrustedProxySources {
     }
 }
 
-/// 明示的なTLS設定で固定Recordだけを提供するHTTPS待受け。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobPutMode {
+    Open,
+    Restricted,
+}
+
+/// 固定オブジェクトの取得と、明示設定時のBlob投稿を扱うHTTPS待受け。
 pub struct FixedRecordHttpsListener {
-    open_blob_put: bool,
+    blob_put_mode: Option<BlobPutMode>,
     refresh_after_put: Option<Instant>,
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
@@ -196,15 +202,19 @@ impl FixedRecordHttpsListener {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
-            open_blob_put: false,
+            blob_put_mode: None,
             refresh_after_put: None,
             config: Arc::new(config),
             host,
         })
     }
 
+    pub fn enable_blob_put(&mut self, mode: BlobPutMode) {
+        self.blob_put_mode = Some(mode);
+    }
+
     pub fn enable_open_blob_put(&mut self) {
-        self.open_blob_put = true;
+        self.enable_blob_put(BlobPutMode::Open);
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -277,9 +287,9 @@ impl FixedRecordHttpsListener {
             deadline,
             Some(HttpsRequest {
                 host: self.host.as_ref(),
-                open_source: self
-                    .open_blob_put
-                    .then_some((peer.ip(), &mut self.refresh_after_put)),
+                blob_put: self
+                    .blob_put_mode
+                    .map(|mode| (mode, peer.ip(), &mut self.refresh_after_put)),
             }),
         );
         stream.conn.send_close_notify();
@@ -383,7 +393,7 @@ pub fn serve_fixed_record_connection(
 
 struct HttpsRequest<'a> {
     host: Option<&'a HttpsHost>,
-    open_source: Option<(std::net::IpAddr, &'a mut Option<Instant>)>,
+    blob_put: Option<(BlobPutMode, std::net::IpAddr, &'a mut Option<Instant>)>,
 }
 
 fn serve_request(
@@ -395,22 +405,22 @@ fn serve_request(
     https: Option<HttpsRequest<'_>>,
 ) -> Result<bool, StorageError> {
     let is_https = https.is_some();
-    let (expected_host, mut open_source) = https
-        .map(|request| (request.host, request.open_source))
+    let (expected_host, mut blob_put) = https
+        .map(|request| (request.host, request.blob_put))
         .unwrap_or_default();
     let mut reader = BufReader::new(stream);
     let head = read_request_head_from(&mut reader, read_deadline, |stream| {
         stream.read_until_deadline(read_deadline)
     })?;
     if head.starts_with(b"PUT /v1/blobs/") {
-        if let Some((source, refresh)) = open_source.take() {
+        if let Some(options) = blob_put.take() {
             return blob_put::serve(
                 writer,
                 gate,
                 &mut reader,
                 &head,
                 expected_host,
-                (source, refresh),
+                options,
                 write_deadline,
             );
         }
@@ -501,7 +511,7 @@ fn serve_request(
             } else {
                 (400, INVALID)
             };
-            if status == 405 && open_source.is_some() {
+            if status == 405 && blob_put.is_some() {
                 write_response_with_headers(
                     stream,
                     write_deadline,
@@ -820,6 +830,7 @@ fn write_response_with_headers(
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
+        401 => "Unauthorized",
         403 => "Forbidden",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",

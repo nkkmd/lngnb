@@ -103,14 +103,26 @@ impl RecordWriter {
     }
 }
 
-/// 呼出側の受付トランザクションで資格と対象を照合する。
+impl RecordWriter {
+    /// 同じ排他を保持するwriterで投稿資格と頻度計上用の照合値を得る。
+    pub(crate) fn authorize_blob_submission(
+        &self,
+        bearer: &str,
+        target: Option<Id>,
+    ) -> Result<std::result::Result<[u8; 32], Denial>> {
+        let now = u64::try_from(blobs::unix_now()?).map_err(|_| StorageError::Corrupt)?;
+        authorize_in(&self.store.conn, bearer, now, target.map(|id| id.bytes))
+    }
+}
+
+/// 受付時の台帳で資格と対象を照合する。
 fn authorize_in(
     conn: &Connection,
     bearer: &str,
     now: u64,
     target: Option<[u8; 32]>,
-) -> Result<std::result::Result<(), Denial>> {
-    submission_token::authorize(bearer, now, target, |key| {
+) -> Result<std::result::Result<[u8; 32], Denial>> {
+    submission_token::authorize_with_key(bearer, now, target, |key| {
         Ok(conn
             .query_row(
                 "SELECT revoked,expires_at,scoped,EXISTS(
@@ -138,7 +150,7 @@ impl RecordStore {
         now: u64,
         target: Option<[u8; 32]>,
     ) -> Result<std::result::Result<(), Denial>> {
-        authorize_in(&self.conn, bearer, now, target)
+        authorize_in(&self.conn, bearer, now, target).map(|result| result.map(|_| ()))
     }
 }
 

@@ -477,6 +477,18 @@ impl RecordWriter {
         budget: OpenBlobBudget,
         max_receipts: u64,
     ) -> Result<(TemporaryBlob, SubmissionReceipt)> {
+        self.receive_blob_submission(id, input, ttl_seconds, limits, Some(budget), max_receipts)
+    }
+
+    pub(crate) fn receive_blob_submission(
+        &mut self,
+        id: Id,
+        input: impl Read,
+        ttl_seconds: u64,
+        limits: TemporaryLimits,
+        open: Option<OpenBlobBudget>,
+        max_receipts: u64,
+    ) -> Result<(TemporaryBlob, SubmissionReceipt)> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
         }
@@ -490,8 +502,7 @@ impl RecordWriter {
             return Err(StorageError::Capacity);
         }
         let (key, receipt) = receipt::ReceiptKey::issue()?;
-        let held =
-            self.stage_with_budget(id, input, ttl_seconds, limits, Some(budget), Some(key))?;
+        let held = self.stage_with_budget(id, input, ttl_seconds, limits, open, Some(key))?;
         Ok((held, receipt))
     }
 
