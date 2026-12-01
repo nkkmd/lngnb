@@ -2,6 +2,7 @@
 use super::*;
 use data_encoding::BASE32_NOPAD;
 use sha2::{Digest, Sha256};
+use std::time::Instant;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -28,6 +29,7 @@ fn inspect_payload(
     root: &OwnedFd,
     budget: u64,
     id: Id,
+    deadline: Option<Instant>,
 ) -> Result<QuarantinePayload> {
     let mut scan_key = id.bytes.to_vec();
     scan_key.push(1);
@@ -35,7 +37,7 @@ fn inspect_payload(
     let Some((bytes, declared)) = checked.payload().map_err(|_| StorageError::Corrupt)? else {
         return Ok(QuarantinePayload::NoPayload);
     };
-    let Some((_, actual)) = RecordStore::verified_blob(
+    let Some((_, actual)) = RecordStore::verified_blob_until(
         conn,
         root,
         budget,
@@ -43,6 +45,7 @@ fn inspect_payload(
             kind: Kind::Blob,
             bytes,
         },
+        deadline,
     )?
     else {
         return Ok(QuarantinePayload::Missing);
@@ -96,6 +99,7 @@ impl RecordStore {
                 &self.dir,
                 self.limits.scan_blob_bytes,
                 record,
+                None,
             )?)
         } else {
             None
@@ -112,12 +116,12 @@ impl RecordWriter {
         &mut self,
         after: Option<[u8; 32]>,
         byte_limit: u64,
-        deadline: std::time::Instant,
+        deadline: Instant,
     ) -> Result<Option<[u8; 32]>> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
         }
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let budget = self
             .store
             .limits
@@ -145,7 +149,7 @@ impl RecordWriter {
                 kind: Kind::Record,
                 bytes,
             };
-            match self.adopt_quarantine_record(record, byte_limit) {
+            match self.adopt_quarantine_record_until(record, byte_limit, Some(deadline)) {
                 Ok(Some(
                     QuarantinePayload::Retained | QuarantinePayload::LengthMismatch { .. },
                 ))
@@ -163,13 +167,30 @@ impl RecordWriter {
         record: Id,
         byte_limit: u64,
     ) -> Result<Option<QuarantinePayload>> {
+        self.adopt_quarantine_record_until(record, byte_limit, None)
+    }
+
+    fn adopt_quarantine_record_until(
+        &mut self,
+        record: Id,
+        byte_limit: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Option<QuarantinePayload>> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
         }
         if record.kind != Kind::Record {
             return Ok(None);
         }
+        let check_deadline = || {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                Err(StorageError::BudgetExceeded)
+            } else {
+                Ok(())
+            }
+        };
         let result = (|| {
+            check_deadline()?;
             let capacity = self.store.capacity()?;
             let tx = self.store.conn.transaction()?;
             let existing: Option<bool> = tx
@@ -187,13 +208,21 @@ impl RecordWriter {
                 &self.store.dir,
                 self.store.limits.scan_blob_bytes,
                 record,
+                deadline,
             )?;
+            check_deadline()?;
             if !adopted {
                 if capacity.available <= capacity.reserved_floor.saturating_add(65536) {
                     return Err(StorageError::Capacity);
                 }
-                adopt_payload(&tx, record, byte_limit, self.store.limits.sql_inspection)?;
+                let mut budget = self.store.limits.sql_inspection;
+                if let Some(end) = deadline {
+                    let now = Instant::now();
+                    budget = budget.within(now, end.saturating_duration_since(now));
+                }
+                adopt_payload(&tx, record, byte_limit, budget)?;
             }
+            check_deadline()?;
             tx.commit()?;
             Ok(Some(state))
         })();
@@ -518,6 +547,7 @@ impl RecordWriter {
                     &self.store.dir,
                     self.store.limits.scan_blob_bytes,
                     record.id(),
+                    None,
                 )? {
                     QuarantinePayload::Retained => LinkedRetention::Retained,
                     QuarantinePayload::LengthMismatch { .. } => LinkedRetention::Evidence,
@@ -903,6 +933,14 @@ mod tests {
             .begin()
             .unwrap();
         let deadline = || Instant::now() + Duration::from_secs(2);
+        assert!(matches!(
+            writer.adopt_quarantine_record_until(records[0].id(), 14, Some(Instant::now())),
+            Err(super::StorageError::BudgetExceeded)
+        ));
+        assert_eq!(
+            writer.store.quarantine_payload(records[0].id()).unwrap(),
+            None
+        );
         let first = writer
             .adopt_next_pending_payload(None, 13, deadline())
             .unwrap()
