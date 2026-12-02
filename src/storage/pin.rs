@@ -118,6 +118,7 @@ impl RecordWriter {
                 return Err(StorageError::Corrupt);
             }
             if let Some(old) = previous {
+                auto_publication::disable_for_released_pin(&tx, knowledge, old)?;
                 tx.execute(
                     "UPDATE quarantine_records SET managed_genesis=NULL,managed_generation=NULL WHERE managed_genesis=?1",
                     [old.bytes],

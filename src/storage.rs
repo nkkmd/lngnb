@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 33;
+pub const SCHEMA_VERSION: i64 = 34;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -389,6 +389,26 @@ CREATE TRIGGER pin_changes_no_update BEFORE UPDATE ON pin_changes
  BEGIN SELECT RAISE(ABORT,'immutable_pin_change'); END;
 CREATE TRIGGER pin_changes_no_delete BEFORE DELETE ON pin_changes
  BEGIN SELECT RAISE(ABORT,'immutable_pin_change'); END;
+CREATE TABLE auto_publication_changes (
+ generation INTEGER PRIMARY KEY REFERENCES history(generation),
+ profile_id TEXT NOT NULL,
+ knowledge_id BLOB NOT NULL CHECK(length(knowledge_id)=32),
+ genesis_id BLOB NOT NULL REFERENCES records(id),
+ enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+) STRICT;
+CREATE INDEX auto_publication_scope ON auto_publication_changes(profile_id,knowledge_id,genesis_id,generation);
+CREATE TRIGGER auto_publication_changes_no_update BEFORE UPDATE ON auto_publication_changes
+ BEGIN SELECT RAISE(ABORT,'immutable_auto_publication_change'); END;
+CREATE TRIGGER auto_publication_changes_no_delete BEFORE DELETE ON auto_publication_changes
+ BEGIN SELECT RAISE(ABORT,'immutable_auto_publication_change'); END;
+CREATE TABLE revision_first_receipts (
+ record_id BLOB PRIMARY KEY NOT NULL CHECK(length(record_id)=32),
+ rule_generation INTEGER REFERENCES auto_publication_changes(generation)
+) STRICT;
+CREATE TRIGGER revision_first_receipts_no_update BEFORE UPDATE ON revision_first_receipts
+ BEGIN SELECT RAISE(ABORT,'immutable_revision_first_receipt'); END;
+CREATE TRIGGER revision_first_receipts_no_delete BEFORE DELETE ON revision_first_receipts
+ BEGIN SELECT RAISE(ABORT,'immutable_revision_first_receipt'); END;
 CREATE INDEX history_admin_config ON history(generation) WHERE new_state='admin_config_saved_local_only';
 CREATE INDEX history_blob_retention ON history(target,generation) WHERE new_state IN ('blob_staged_local_only','blob_retained_local_only');
 ";
@@ -410,6 +430,7 @@ pub enum StorageError {
     InvalidBlobReceipt,
     InvalidBlobId,
     InvalidPinTarget,
+    InvalidAutoPublicationTarget,
     InspectionPending,
     EvaluationInputPending,
     StaleRecoveryReview,
@@ -434,6 +455,7 @@ impl std::fmt::Display for StorageError {
             Self::InvalidBlobReceipt => "forbidden",
             Self::InvalidBlobId => "invalid_blob_id",
             Self::InvalidPinTarget => "invalid_pin_target",
+            Self::InvalidAutoPublicationTarget => "invalid_auto_publication_target",
             Self::InspectionPending => "startup_inspection_pending",
             Self::EvaluationInputPending => "evaluation_input_pending",
             Self::StaleRecoveryReview => "stale_recovery_review",
@@ -675,6 +697,7 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
         "admin_config_saved_local_only",
         "publication_saved_local_only",
         "pin_saved_local_only",
+        "auto_publication_rule_saved_local_only",
         "payload_managed_local_only",
         "stored_local_only",
         "blob_retained_local_only",
@@ -1128,6 +1151,7 @@ impl RecordWriter {
         self.reserved += reserve;
         let result: Result<()> = (|| {
             let tx = self.store.conn.transaction()?;
+            auto_publication::capture_first_receipt(&tx, record)?;
             tx.execute(
                 "INSERT INTO records(id,bytes) VALUES(?1,?2)",
                 params![&record.id().bytes, record.bytes()],
@@ -1236,6 +1260,7 @@ pub use publication::{
     PublicationPermission, RecordPublication, SavedPublicationPermission,
 };
 
+mod auto_publication;
 mod pin;
 
 mod managed_payload;
