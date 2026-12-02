@@ -2453,6 +2453,178 @@ fn receipt_prune_cli_recovers_expired_slots_and_requires_stopped_area() {
     assert_eq!(count, 1);
 }
 
+fn blob_cleanup_cli(data: &Path, action: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lngnb"))
+        .args(["admin", action, "--data-dir"])
+        .arg(data)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn cleanup_stdout(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn cleanup_field<'a>(text: &'a str, prefix: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap()
+}
+
+#[test]
+fn blob_cleanup_cli_only_executes_an_active_expired_plan() {
+    use lngnb::{id::blob_id, storage::TemporaryLimits};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    let expired = b"expired fixture";
+    let to_keep = b"kept fixture";
+    let live = b"live fixture";
+    let expired_id = blob_id(expired);
+    let keep_id = blob_id(to_keep);
+    let live_id = blob_id(live);
+    let mut writer = RecordStore::initialize(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    for (blob, bytes, ttl) in [
+        (expired_id, expired.as_slice(), 1),
+        (keep_id, to_keep.as_slice(), 1),
+        (live_id, live.as_slice(), 3600),
+    ] {
+        writer
+            .stage_blob(blob, bytes, ttl, TemporaryLimits::default())
+            .unwrap();
+    }
+    let plan = |id: lngnb::id::Id| {
+        blob_cleanup_cli(&data, "blob-cleanup-plan", &["--blob-id", &id.to_string()])
+    };
+    assert_eq!(plan(expired_id).status.code(), Some(1));
+    writer.finish().unwrap();
+    assert_eq!(cleanup_stdout(plan(live_id)), "decision: protected\n");
+    assert_eq!(
+        cleanup_stdout(plan(blob_id(b"unknown"))),
+        "decision: unregistered\n"
+    );
+    std::thread::sleep(std::time::Duration::from_secs(1));
+
+    let planned = cleanup_stdout(plan(expired_id));
+    let expired_plan = cleanup_field(&planned, "plan_id: ");
+    assert_eq!(cleanup_stdout(plan(expired_id)), planned);
+    let keep_plan = cleanup_stdout(plan(keep_id));
+    let keep_plan = cleanup_field(&keep_plan, "plan_id: ");
+
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.put_blob(keep_id, to_keep.as_slice()).unwrap();
+    writer.finish().unwrap();
+
+    let execute = |id: &str| blob_cleanup_cli(&data, "blob-cleanup-execute", &["--plan-id", id]);
+    assert_eq!(execute("a").status.code(), Some(2));
+    assert_eq!(execute(&"00".repeat(32)).status.code(), Some(1));
+    assert_eq!(execute(keep_plan).status.code(), Some(1));
+    assert!(cleanup_stdout(execute(expired_plan)).starts_with("outcome: removed\n"));
+    assert_eq!(execute(expired_plan).status.code(), Some(1));
+    assert_eq!(cleanup_stdout(plan(expired_id)), "decision: unregistered\n");
+
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(
+        store.startup_state().unwrap(),
+        lngnb::storage::StartupState::Clean
+    );
+    let protection = store
+        .blob_protection(lngnb::storage::ProtectionBudget::default())
+        .unwrap();
+    let entry = |id| {
+        protection
+            .blobs
+            .iter()
+            .find(|blob| blob.blob_id == id)
+            .unwrap()
+    };
+    assert_eq!(entry(expired_id).recorded_length, None);
+    assert_eq!(entry(expired_id).temporary_holds.len(), 1);
+    assert_eq!(entry(live_id).recorded_length, Some(live.len() as u64));
+    assert!(entry(keep_id).manual_retention_recorded);
+}
+
+#[test]
+fn blob_cleanup_cli_recovers_interrupted_unlink_without_resuming_storage() {
+    use lngnb::{
+        id::blob_id,
+        storage::{StartupState, TemporaryLimits},
+    };
+
+    let temp = Temp::new();
+    let data = temp.data();
+    let bytes = b"fixture unlink before SQLite commit";
+    let id = blob_id(bytes);
+    let mut writer = RecordStore::initialize(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer
+        .stage_blob(id, bytes.as_slice(), 1, TemporaryLimits::default())
+        .unwrap();
+    writer.finish().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+
+    let result = cleanup_stdout(blob_cleanup_cli(
+        &data,
+        "blob-cleanup-plan",
+        &["--blob-id", &id.to_string()],
+    ));
+    let plan = cleanup_field(&result, "plan_id: ");
+    let conn = rusqlite::Connection::open(data.join("database.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER deny_cleanup BEFORE DELETE ON blobs
+        BEGIN SELECT RAISE(ABORT,'test'); END;",
+    )
+    .unwrap();
+    let execute = || blob_cleanup_cli(&data, "blob-cleanup-execute", &["--plan-id", plan]);
+    assert_eq!(execute().status.code(), Some(3));
+
+    let status = || cleanup_stdout(blob_cleanup_cli(&data, "blob-cleanup-status", &[]));
+    let result = status();
+    assert!(result.starts_with("pending: true\n"));
+    assert_eq!(cleanup_field(&result, "plan_id: "), plan);
+    let run = cleanup_field(&result, "run_id: ");
+    let recover = |id: &str, reason: &str| {
+        blob_cleanup_cli(
+            &data,
+            "blob-cleanup-recover",
+            &["--run-id", id, "--reason", reason],
+        )
+    };
+    assert_eq!(recover(run, " ").status.code(), Some(2));
+    assert_eq!(recover(&"00".repeat(32), "wrong ID").status.code(), Some(1));
+    assert_eq!(status(), result);
+    conn.execute_batch("DROP TRIGGER deny_cleanup;").unwrap();
+    drop(conn);
+
+    assert!(
+        cleanup_stdout(recover(run, "fixture interruption verified"))
+            .starts_with("outcome: recovery_absent\n")
+    );
+    assert_eq!(status(), "pending: false\n");
+    assert_eq!(recover(run, "duplicate").status.code(), Some(1));
+    assert_eq!(execute().status.code(), Some(1));
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(store.startup_state().unwrap(), StartupState::NeedsReview);
+    assert_eq!(
+        store.blob_cleanup_executions(1).unwrap()[0].outcome,
+        Some(lngnb::storage::CleanupOutcome::RecoveryAbsent)
+    );
+}
+
 #[test]
 fn submission_token_cli_manages_scoped_credentials_across_sessions() {
     use lngnb::{id::Id, submission_token::Denial};

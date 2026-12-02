@@ -467,6 +467,39 @@ impl RecordStore {
         now: i64,
         mut hook: impl FnMut(Point, &Connection) -> Result<()>,
     ) -> Result<CleanupExecution> {
+        let result = self.recover_cleanup_intent(run_id, b, confirmation, now, &mut hook)?;
+        self.blob_recovery = self.scan_blobs()?;
+        Ok(result)
+    }
+
+    /// 分割検査済みの停止領域を処理し、同じStoreを後続操作へ渡さない。
+    pub(in crate::storage) fn finish_stopped_blob_cleanup(
+        mut self,
+        run_id: [u8; 32],
+        b: CleanupBudget,
+        confirmation: &str,
+    ) -> Result<CleanupExecution> {
+        let result = self.recover_cleanup_intent(
+            run_id,
+            b,
+            confirmation,
+            blobs::unix_now()?,
+            &mut |_, _| Ok(()),
+        )?;
+        self.conn
+            .close()
+            .map_err(|(_, error)| StorageError::Sql(error))?;
+        Ok(result)
+    }
+
+    fn recover_cleanup_intent(
+        &mut self,
+        run_id: [u8; 32],
+        b: CleanupBudget,
+        confirmation: &str,
+        now: i64,
+        hook: &mut impl FnMut(Point, &Connection) -> Result<()>,
+    ) -> Result<CleanupExecution> {
         if confirmation.trim().is_empty()
             || confirmation.len() > 4096
             || confirmation.contains('\0')
@@ -495,9 +528,7 @@ impl RecordStore {
                 blobs::hex(&run_id)
             ),
         )?;
-        let result = finish_run(self, run, b, now, true, Instant::now(), &mut hook)?;
-        self.blob_recovery = self.scan_blobs()?;
-        Ok(result)
+        finish_run(self, run, b, now, true, Instant::now(), hook)
     }
 }
 #[cfg(test)]

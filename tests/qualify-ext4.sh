@@ -41,7 +41,7 @@ cargo test --locked --offline --lib storage::cleanup::tests::quarantined_referen
 cargo test --locked --offline --lib storage::cleanup::tests::record_and_both_retention_changes_roll_back_if_plan_cancellation_cannot_persist -- --exact --test-threads=1
 cargo test --locked --offline --lib storage::managed_payload::tests:: -- --test-threads=1
 cargo test --locked --offline --test record_cli admit_quarantined_cli_preserves_first_generation -- --exact --test-threads=1
-cargo test --locked --offline --test record_cli -- auto_publication_cli receipt_prune_cli --test-threads=1
+cargo test --locked --offline --test record_cli -- auto_publication_cli receipt_prune_cli blob_cleanup_cli --test-threads=1
 cargo test --locked --offline --lib storage::receipt::tests:: -- --test-threads=1
 cargo test --locked --offline --lib storage::blobs::tests::file_io_fault_points_never_create_durable_success -- --exact --test-threads=1
 cargo test --locked --offline --lib storage::blobs::tests::process_kill_between_placement_and_database_commit -- --exact --test-threads=1

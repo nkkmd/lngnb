@@ -627,6 +627,137 @@ pub fn prune_submission_receipts(path: &std::path::Path) -> Result<u32> {
     super::receipt::prune_stopped(path, super::Limits::default())
 }
 
+/// 正常停止中の領域を分割検査し、排他を維持する。評価は開始しない。
+pub(super) fn inspect_stopped_for_cleanup(
+    path: &std::path::Path,
+    limits: super::Limits,
+) -> Result<RecordStore> {
+    use super::{StorageError, cleanup, state};
+
+    let store = RecordStore::open_locked(path, limits)?;
+    if state(&store.conn)? != StartupState::Clean {
+        return Err(StorageError::NeedsReview);
+    }
+    if cleanup::pending(&store.conn, store.limits.sql_inspection)? {
+        return Err(StorageError::CleanupPending);
+    }
+    let store = inspect_cleanup_store(store)?;
+    if store.startup_state()? != StartupState::Clean {
+        return Err(StorageError::NeedsReview);
+    }
+    Ok(store)
+}
+
+fn inspect_cleanup_store(store: RecordStore) -> Result<RecordStore> {
+    use super::{InspectionBudget, RecordInspection, StorageError};
+
+    let mut inspection = RecordInspection::from_store(store)?;
+    loop {
+        let progress = match inspection.step(InspectionBudget::default()) {
+            Ok(progress) => progress,
+            Err(error @ (StorageError::BudgetExceeded | StorageError::Capacity)) => {
+                if !inspection.recovery_needs_review() {
+                    inspection.pause()?;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        if progress.checks_complete {
+            break;
+        }
+    }
+    inspection.into_store()
+}
+
+pub fn plan_blob_cleanup_stopped(
+    path: &std::path::Path,
+    blob: Id,
+) -> Result<super::CleanupDecision> {
+    use super::StorageError;
+
+    if blob.kind != crate::id::Kind::Blob {
+        return Err(StorageError::InvalidBlobId);
+    }
+    let mut writer = inspect_stopped_for_cleanup(path, super::Limits::default())?.begin()?;
+    let result = writer.plan_blob_cleanup(blob, super::CleanupBudget::default());
+    if result.is_ok()
+        || matches!(
+            result,
+            Err(StorageError::BudgetExceeded | StorageError::Capacity)
+        )
+    {
+        writer.finish()?;
+    }
+    result
+}
+
+/// 未知・取消済み・実行済みの予定は書込みsessionを始めずに拒否する。
+pub fn execute_blob_cleanup_stopped(
+    path: &std::path::Path,
+    plan_id: [u8; 32],
+) -> Result<Option<super::CleanupExecution>> {
+    use super::StorageError;
+
+    let budget = super::CleanupBudget::default();
+    let store = inspect_stopped_for_cleanup(path, super::Limits::default())?;
+    if !store.blob_cleanup_plans(budget.plans)?.iter().any(|p| {
+        p.plan_id == plan_id && p.cancelled_generation.is_none() && p.completed_generation.is_none()
+    }) {
+        return Ok(None);
+    }
+    let mut writer = store.begin()?;
+    let result = writer.execute_blob_cleanup(plan_id, budget);
+    // 意思確定後の予算不足もあり得る。その場合は停止印を戻さず明示復旧へ渡す。
+    if result.is_ok()
+        || matches!(
+            result,
+            Err(StorageError::BudgetExceeded | StorageError::Capacity)
+        ) && !super::cleanup::pending(&writer.store.conn, writer.store.limits.sql_inspection)?
+    {
+        writer.finish()?;
+    }
+    result.map(Some)
+}
+
+/// 未完了の実行意思を、手動確認待ちの領域でも観測できる。
+pub fn pending_blob_cleanup_stopped(
+    path: &std::path::Path,
+) -> Result<Option<super::CleanupExecution>> {
+    let store = RecordStore::open_locked(path, super::Limits::default())?;
+    pending_blob_cleanup(&store)
+}
+
+fn pending_blob_cleanup(store: &RecordStore) -> Result<Option<super::CleanupExecution>> {
+    let executions = store.blob_cleanup_executions(super::CleanupBudget::default().plans)?;
+    let mut pending = executions
+        .into_iter()
+        .filter(|r| r.finished_generation.is_none());
+    let run = pending.next();
+    if pending.next().is_some() {
+        return Err(super::StorageError::Corrupt);
+    }
+    Ok(run)
+}
+
+pub fn recover_blob_cleanup_stopped(
+    path: &std::path::Path,
+    run_id: [u8; 32],
+    confirmation: &str,
+) -> Result<Option<super::CleanupExecution>> {
+    let store = RecordStore::open_locked(path, super::Limits::default())?;
+    if pending_blob_cleanup(&store)?.is_none_or(|r| r.run_id != run_id) {
+        return Ok(None);
+    }
+    if super::state(&store.conn)? != StartupState::NeedsReview {
+        return Err(super::StorageError::NeedsReview);
+    }
+    let store = inspect_cleanup_store(store)?;
+    store
+        .finish_stopped_blob_cleanup(run_id, super::CleanupBudget::default(), confirmation)
+        .map(Some)
+}
+
 /// 停止中の管理操作。通常保存へ受け入れ、共通の評価を確定してから正常終了する。
 pub fn admit_quarantined_stopped(path: &std::path::Path, id: Id) -> Result<Option<bool>> {
     let mut writer = stopped_management_writer(path)?;

@@ -117,6 +117,23 @@ lngnb admin receipt-prune --data-dir /path/to/data
 
 この操作で回復するのは受付票の枠です。本文の仮保存約束や保持台帳は別の管理対象です。保存または正常終了を確認できない場合は終了3です。
 
+## 期限切れの仮保存本文を個別に整理する
+
+| 操作 | コマンド引数 |
+|---|---|
+| 削除予定の作成 | `admin blob-cleanup-plan --data-dir PATH --blob-id ID` |
+| 削除予定の実行 | `admin blob-cleanup-execute --data-dir PATH --plan-id ID` |
+| 未完了の実行を照会 | `admin blob-cleanup-status --data-dir PATH` |
+| 中断した実行の復旧 | `admin blob-cleanup-recover --data-dir PATH --run-id ID --reason TEXT` |
+
+正常停止を確認し、同じ領域でバックアップやコピーが進行中の場合は完了を待ってください。予定作成と実行は同じ種類の領域排他を取得し、分割検査後に操作します。予定作成の `decision` は `planned`（予定保存）、`protected`（保持根拠あり）、`unregistered`（保持実体の登録なし）です。予定の `blob_id` と `byte_length` を確認し、実行する場合は小文字16進64桁の `plan_id` を指定します。
+
+実行は仮保存期限、現在の保持根拠、実長、ハッシュとファイル状態を再照合し、削除意思を先に保存します。参照の追加や明示保持で取り消された予定は実行できません。本文の削除・ディレクトリ同期・台帳の確定・正常終了の後に `outcome: removed` を返します。既知不正の根拠や存続中の仮保存約束は物理削除を防ぎます。過去の仮保存約束と受付の来歴は保持します。
+
+中断や終了3ではデータ領域を保全し、`blob-cleanup-status` の `pending` と保存状態を確認してください。照会は未完了の実行意思を表示します。`pending: false` から領域の健全性は判定できません。未完了の `run_id` と確認理由を指定した復旧では、根拠と実体を再照合して、残存ファイルを削除した場合は `recovery_removed`、確定前の削除で既に不在の場合は `recovery_absent` と記録します。復旧後も手動確認待ちを維持します。その他の保存障害も含めて確認したうえで、既存の復旧確認・明示再開の手順に従ってください。
+
+引数不正は終了2です。稼働中・対象外の予定や実行ID・出力失敗は終了1です。保存結果を確認できない場合は終了3です。既定の保護検査・SQL・ハッシュ予算を使い、予算超過時は完了を報告しません。物理本文の整理で隔離本文の実長計上は解放されます。仮保存約束の件数枠の再利用は後続の作業です。
+
 ## 固定RecordのHTTPS待受け
 
 `lngnb admin serve --data-dir PATH --https-listen IP:PORT --https-cert CERT.pem --https-key KEY.pem`
