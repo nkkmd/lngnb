@@ -622,6 +622,11 @@ pub fn set_auto_publication_stopped(
     }
 }
 
+/// 正常停止中の領域から期限切れの投稿受付票を一括で整理する。
+pub fn prune_submission_receipts(path: &std::path::Path) -> Result<u32> {
+    super::receipt::prune_stopped(path)
+}
+
 /// 停止中の管理操作。通常保存へ受け入れ、共通の評価を確定してから正常終了する。
 pub fn admit_quarantined_stopped(path: &std::path::Path, id: Id) -> Result<Option<bool>> {
     let mut writer = stopped_management_writer(path)?;

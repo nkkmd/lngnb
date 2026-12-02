@@ -48,6 +48,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb admin token-issue --data-dir PATH --expires-at UNIX_SECONDS|never (--scope all | --knowledge-id ID [--knowledge-id ID]...)
   lngnb admin token-reissue --data-dir PATH --token-id ID --expires-at UNIX_SECONDS|never
   lngnb admin token-revoke --data-dir PATH --token-id ID
+  lngnb admin receipt-prune --data-dir PATH
   lngnb admin config-change --data-dir PATH --request-timeout-ms N --max-new-records N --max-diagnostic-records N --startup-records-per-step N
   lngnb http dev-serve --data-dir PATH --listen LOOPBACK:PORT
   lngnb admin serve --data-dir PATH [--dev-http-listen LOOPBACK:PORT] [--https-listen IP:PORT --https-cert PEM --https-key PEM [--https-put open|restricted | --https-blob-put open|restricted] [--https-host HOST[:PORT]] [--public-base-url URL [--trusted-proxy-ip IP]...]] [--request-timeout-ms N] [--max-new-records N] [--max-diagnostic-records N] [--startup-records-per-step N] [--startup-record-bytes-per-step N] [--startup-blob-bytes-per-step N] [--startup-blob-targets-per-step N] [--startup-record-edges-per-step N] [--startup-evaluation-records-per-step N] [--sql-inspection-callbacks N] [--sql-inspection-timeout-ms N] [--startup-inspection-timeout-ms N] [--startup-record-input-timeout-ms N] [--startup-blob-input-timeout-ms N] [--startup-evaluation-timeout-ms N]

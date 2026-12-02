@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 36;
+pub const SCHEMA_VERSION: i64 = 37;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -97,12 +97,33 @@ CREATE TABLE submission_receipts (
  linked_blob_hold_id BLOB REFERENCES submission_receipts(hold_id),
  linked_blob_retention INTEGER CHECK (linked_blob_retention IN (1,2)),
  received_at INTEGER NOT NULL,
+ retired_link_retention INTEGER CHECK(retired_link_retention IN (1,2)),
+ retired_link_at INTEGER CHECK(retired_link_at>=0),
+ CHECK ((retired_link_retention IS NULL)=(retired_link_at IS NULL)),
+ CHECK (retired_link_at IS NULL OR hold_id IS NOT NULL),
  CHECK ((record_id IS NULL) != (hold_id IS NULL)),
  CHECK (linked_blob_hold_id IS NULL OR record_id IS NOT NULL),
  CHECK (linked_blob_retention IS NULL OR linked_blob_hold_id IS NOT NULL)
 ) STRICT;
 CREATE INDEX submission_receipt_blob_link ON submission_receipts(linked_blob_hold_id,linked_blob_retention)
  WHERE linked_blob_hold_id IS NOT NULL;
+CREATE INDEX submission_receipt_link_ref ON submission_receipts(linked_blob_hold_id)
+ WHERE linked_blob_hold_id IS NOT NULL;
+CREATE INDEX submission_record_receipt_expiry ON submission_receipts(received_at,id)
+ WHERE record_id IS NOT NULL;
+CREATE VIEW blob_receipt_facts AS
+ SELECT r.id,r.verifier,h.hold_id,h.blob_id,h.expires_at,
+   EXISTS(SELECT 1 FROM blob_cleanup_plans p WHERE p.blob_id=h.blob_id
+          AND p.completed_generation>h.generation) AS removed,
+   nullif(max(coalesce(r.retired_link_retention,0),coalesce((
+     SELECT max(l.linked_blob_retention) FROM submission_receipts l
+     WHERE l.linked_blob_hold_id=h.hold_id AND l.linked_blob_retention IS NOT NULL
+   ),0)),0) AS retention,
+   max(h.expires_at,coalesce(r.retired_link_at,0),coalesce((
+     SELECT max(l.received_at) FROM submission_receipts l
+     WHERE l.linked_blob_hold_id=h.hold_id AND l.linked_blob_retention IS NOT NULL
+   ),0)) AS retention_start
+ FROM submission_receipts r JOIN temporary_blob_holds h ON h.hold_id=r.hold_id;
 CREATE TABLE record_inspection (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
  source_epoch INTEGER NOT NULL CHECK(source_epoch>=0),
@@ -711,6 +732,7 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
         "publication_saved_local_only",
         "pin_saved_local_only",
         "auto_publication_rule_saved_local_only",
+        "submission_receipts_pruned_local_only",
         "payload_managed_local_only",
         "stored_local_only",
         "blob_retained_local_only",
