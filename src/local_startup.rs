@@ -1,5 +1,5 @@
 //! R20/R24/R26/R27/R30: 保存領域の起動検査から親評価までを同じ排他のまま接続する。
-//! ローカル保存用。公開リレーの起動・公開許可・手動解除を提供しない。
+//! 正常停止からの起動では確定評価と同時に自動公開規則を照合する。
 use super::*;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -209,7 +209,7 @@ impl LocalStartup {
         }
     }
     /// 初めが正常停止で、起動検査・全対象の評価処理が確定した時だけwriterを返す。
-    /// 必要親不足はそのままpendingであり、valid・公開を付与しない。
+    /// 必要親不足の版はpendingのまま保持する。
     pub fn into_writer(mut self) -> Result<RecordWriter> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);

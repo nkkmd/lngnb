@@ -41,6 +41,86 @@ fn admin_config_startup_keeps_lock_and_selects_session_limit_before_inspection()
         writer.finish().unwrap();
     }
 }
+#[test]
+fn startup_auto_publication_requires_clean_provenance_and_complete_evaluation() {
+    for clean in [false, true] {
+        let t = Temp::new();
+        let mut writer = t.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let revision = rev(&[], 14, "startup publication");
+        writer.insert(&genesis).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "pin")
+            .unwrap();
+        writer
+            .save_auto_publication_rule(
+                crate::record::PROFILE,
+                knowledge,
+                genesis.id(),
+                true,
+                "enable",
+            )
+            .unwrap();
+        writer.insert(&revision).unwrap();
+        if clean {
+            writer.finish().unwrap();
+        } else {
+            drop(writer);
+        }
+
+        let mut startup = open(&t);
+        let mut partial = false;
+        let snapshot = (0..200)
+            .find_map(|_| {
+                let progress = startup.step(EvaluationLimits::default(), split()).unwrap();
+                if let LocalStartupProgress::Evaluation(progress) = progress {
+                    if progress.processed_complete {
+                        return progress.snapshot;
+                    }
+                    partial = true;
+                    let changes: i64 = raw(&t)
+                        .query_row("SELECT count(*) FROM publication_changes", [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap();
+                    assert_eq!(changes, 0);
+                }
+                None
+            })
+            .expect("startup did not finish");
+        assert!(partial);
+        assert_eq!(
+            evaluation::tests::result(&snapshot, revision.id()).validation,
+            Validation::Valid
+        );
+        assert_eq!(startup.needs_review(), !clean);
+        if clean {
+            startup.into_writer().unwrap().finish().unwrap();
+        } else {
+            assert!(matches!(
+                startup.into_writer(),
+                Err(StorageError::NeedsReview)
+            ));
+        }
+        let saved = store(&t)
+            .saved_publication_permission(revision.id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.permission,
+            if clean {
+                PublicationPermission::Public
+            } else {
+                PublicationPermission::None
+            }
+        );
+    }
+}
+
 fn populate(t: &Temp, bad: bool, clean: bool) -> Vec<LocalRecord> {
     let mut w = t.store().begin().unwrap();
     let a = rev(&[], if bad { 15 } else { 14 }, "parent");

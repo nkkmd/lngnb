@@ -240,7 +240,7 @@ impl RecordStore {
         {
             return Err(StorageError::StaleRecoveryReview);
         }
-        publish(&tx, &mut computed, limits)?;
+        publish(&tx, &mut computed, limits, None)?;
         self.refresh_disclosures(&tx, None, None)?;
         advance(&tx)?;
         audit(

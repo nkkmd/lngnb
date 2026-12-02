@@ -103,6 +103,12 @@ fn load_permission(conn: &Connection, id: Id) -> Result<Option<SavedPublicationP
             "SELECT h.generation,p.decision,
                 p.record_id IS r.id AND h.namespace=s.namespace AND h.generation<=s.generation
                 AND h.new_state IS 'publication_saved_local_only'
+                AND (p.decision IS NOT 'auto_public' OR EXISTS (
+                  SELECT 1 FROM revision_first_receipts f
+                  JOIN auto_publication_changes c ON c.generation=f.rule_generation
+                  WHERE f.record_id=r.id AND c.generation=p.rule_generation
+                    AND c.enabled=1 AND c.generation<h.generation
+                ))
          FROM records r CROSS JOIN storage_state s
          LEFT JOIN history h ON h.generation=(
              SELECT generation FROM history WHERE target=r.id
@@ -126,7 +132,9 @@ fn load_permission(conn: &Connection, id: Id) -> Result<Option<SavedPublicationP
     };
     let (permission, explicitly_stopped) = match (generation, decision.as_deref(), audit_matches) {
         (None, None, false) => (PublicationPermission::None, false),
-        (Some(_), Some("approve_public"), true) => (PublicationPermission::Public, false),
+        (Some(_), Some("approve_public" | "auto_public"), true) => {
+            (PublicationPermission::Public, false)
+        }
         (Some(_), Some("approve_untrusted"), true) => (PublicationPermission::Untrusted, false),
         (Some(_), Some("revoke"), true) => (PublicationPermission::None, true),
         _ => return Err(StorageError::Corrupt),
@@ -136,6 +144,60 @@ fn load_permission(conn: &Connection, id: Id) -> Result<Option<SavedPublicationP
         explicitly_stopped,
         change_generation: generation,
     }))
+}
+
+fn write_decision(
+    tx: &Transaction<'_>,
+    id: Id,
+    decision: &str,
+    rule_generation: Option<i64>,
+) -> Result<()> {
+    if tx.execute(
+        "INSERT INTO publication_changes(generation,record_id,decision,rule_generation)
+         SELECT generation,?1,?2,?3 FROM storage_state WHERE singleton=1",
+        params![id.bytes, decision, rule_generation],
+    )? != 1
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
+fn register_disclosure(
+    tx: &Transaction<'_>,
+    id: Id,
+    knowledge: [u8; 32],
+    genesis: [u8; 32],
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO disclosure_records(record_id,knowledge_id,genesis) VALUES(?1,?2,?3)
+         ON CONFLICT(record_id) DO NOTHING",
+        params![id.bytes, knowledge, genesis],
+    )?;
+    Ok(())
+}
+
+pub(super) fn save_automatic_approval(
+    tx: &Transaction<'_>,
+    id: Id,
+    knowledge: Id,
+    genesis: Id,
+    rule_generation: i64,
+) -> Result<()> {
+    let permission = load_permission(tx, id)?.ok_or(StorageError::Corrupt)?;
+    if permission.permission != PublicationPermission::None || permission.explicitly_stopped {
+        return Ok(());
+    }
+    advance(tx)?;
+    audit(
+        tx,
+        Some(&id.bytes),
+        "unset",
+        "publication_saved_local_only",
+        "auto_publication_rule",
+    )?;
+    write_decision(tx, id, "auto_public", Some(rule_generation))?;
+    register_disclosure(tx, id, knowledge.bytes, genesis.bytes)
 }
 
 /// 空のscope_genesisは通常公開、32 bytesは未確認公開のGenesisを表す。
@@ -997,20 +1059,14 @@ impl RecordWriter {
                 reason,
                 uid,
             )?;
-            if tx.execute(
-                "INSERT INTO publication_changes(generation,record_id,decision)
-                 SELECT generation,?1,?2 FROM storage_state WHERE singleton=1",
-                params![&id.bytes[..], change.as_str()],
-            )? != 1
-            {
-                return Err(StorageError::Corrupt);
-            }
+            write_decision(&tx, id, change.as_str(), None)?;
             if change != ManualPublicationChange::Revoke {
                 let record = self.store.record(id)?.ok_or(StorageError::Corrupt)?;
-                tx.execute(
-                    "INSERT INTO disclosure_records(record_id,knowledge_id,genesis) VALUES(?1,?2,?3)
-                     ON CONFLICT(record_id) DO NOTHING",
-                    params![id.bytes,record.identity().knowledge,record.genesis().map_err(|_| StorageError::Corrupt)?],
+                register_disclosure(
+                    &tx,
+                    id,
+                    record.identity().knowledge,
+                    record.genesis().map_err(|_| StorageError::Corrupt)?,
                 )?;
             }
             self.store.refresh_disclosures(&tx, None, Some(id))?;

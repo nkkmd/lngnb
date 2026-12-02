@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 34;
+pub const SCHEMA_VERSION: i64 = 35;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -368,7 +368,10 @@ CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
 CREATE TABLE publication_changes (
  generation INTEGER PRIMARY KEY REFERENCES history(generation),
  record_id BLOB NOT NULL REFERENCES records(id),
- decision TEXT NOT NULL CHECK(decision IN ('approve_public','approve_untrusted','revoke'))
+ decision TEXT NOT NULL CHECK(decision IN ('approve_public','approve_untrusted','revoke','auto_public')),
+ rule_generation INTEGER REFERENCES auto_publication_changes(generation),
+ CHECK((decision='auto_public')=(rule_generation IS NOT NULL)),
+ CHECK(rule_generation IS NULL OR rule_generation<generation)
 ) STRICT;
 CREATE INDEX history_publication_by_record ON history(target,generation)
  WHERE new_state='publication_saved_local_only';

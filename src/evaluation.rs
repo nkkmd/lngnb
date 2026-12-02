@@ -665,7 +665,7 @@ impl RecordWriter {
         Ok(())
     }
     /// 全集合の完了後だけ、評価・逆依存・新しい不正根拠・履歴・世代を原子的に確定。
-    /// この内部操作は公開許可・pin・手動再開を付与しない。
+    /// 現在の自動公開規則に適合した通常保存Revisionの公開許可も同時に確定する。
     pub fn revalidate(&mut self, limits: EvaluationLimits) -> Result<EvaluationSnapshot> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
@@ -705,7 +705,9 @@ impl RecordWriter {
         self.reserved += reserve;
         let result: Result<()> = (|| {
             let tx = self.store.conn.unchecked_transaction()?;
-            publish(&tx, &mut computed, limits)?;
+            let auto_publication =
+                (self.began_clean && self.publication_block.is_none()).then_some(&self.store);
+            publish(&tx, &mut computed, limits, auto_publication)?;
             self.store.refresh_disclosures(&tx, None, None)?;
             computed.budget.check()?;
             #[cfg(test)]
@@ -731,7 +733,12 @@ impl RecordWriter {
 #[path = "evaluation_tests.rs"]
 pub(super) mod tests;
 
-fn publish(tx: &Transaction<'_>, computed: &mut Computed, limits: EvaluationLimits) -> Result<()> {
+fn publish(
+    tx: &Transaction<'_>,
+    computed: &mut Computed,
+    limits: EvaluationLimits,
+    auto_publication: Option<&RecordStore>,
+) -> Result<()> {
     let old_rows = {
         let mut statement = tx.prepare("SELECT record_id,validation,payload,reason,related,payload_reason FROM evaluations ORDER BY record_id")?;
         let mut old = BTreeMap::new();
@@ -800,6 +807,7 @@ fn publish(tx: &Transaction<'_>, computed: &mut Computed, limits: EvaluationLimi
                 "record_dependency_evaluation",
             )?;
         }
+        let node = &computed.nodes[&row.record_id.bytes];
         tx.execute(
             "INSERT INTO evaluations(record_id,validation,payload,reason,related,payload_reason,payload_blob,declared_length) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
@@ -809,10 +817,17 @@ fn publish(tx: &Transaction<'_>, computed: &mut Computed, limits: EvaluationLimi
                 row.reason.map(Reason::code),
                 row.related.map(|id| id.bytes),
                 row.payload_reason.map(PayloadReason::code),
-                computed.nodes[&row.record_id.bytes].payload.map(|(blob, _)| blob),
-                computed.nodes[&row.record_id.bytes].payload.map(|(_, length)| length)
+                node.payload.map(|(blob, _)| blob),
+                node.payload.map(|(_, length)| length)
             ],
         )?;
+        if let Some(store) = auto_publication.filter(|_| {
+            row.validation == Validation::Valid
+                && node.identity.kind == RecordKind::Revision
+                && !computed.known.contains_key(&row.record_id.bytes)
+        }) {
+            auto_publication::apply_for_valid_revision(store, tx, node.identity, node.genesis)?;
+        }
     }
     advance(tx)?;
     for (key, (blob, n)) in &computed.conflicts {
