@@ -24,10 +24,18 @@ enum Action {
     ShowConfig,
     SocketInventory,
     PruneReceipts,
+    BlobCleanup(BlobCleanup),
     SubmissionToken(SubmissionTokenChange),
     Serve(Overrides),
     SaveConfig(Config),
     ChangeConfig(Config),
+}
+#[derive(Debug, PartialEq, Eq)]
+enum BlobCleanup {
+    Plan(lngnb::id::Id),
+    Execute([u8; 32]),
+    Status,
+    Recover([u8; 32], String),
 }
 pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let usage = || {
@@ -43,6 +51,15 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         Some("token-issue" | "token-reissue" | "token-revoke")
     ) {
         return parse_submission_token(action, rest);
+    }
+    if let Some(
+        action @ ("blob-cleanup-plan"
+        | "blob-cleanup-execute"
+        | "blob-cleanup-status"
+        | "blob-cleanup-recover"),
+    ) = action.to_str()
+    {
+        return parse_blob_cleanup(action, rest);
     }
     if action != "probe"
         && action != "status"
@@ -339,6 +356,77 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         action,
     })
 }
+fn parse_blob_cleanup(action: &str, rest: &[OsString]) -> Result<Command, AppError> {
+    let usage = || {
+        AppError::Usage(
+            "admin blob-cleanup-plan/execute/status/recover の領域・対象・確認理由を指定してください",
+        )
+    };
+    let mut data = None;
+    let mut blob = None;
+    let mut operation_id = None;
+    let mut reason = None;
+    for pair in rest.chunks(2) {
+        let [option, value] = pair else {
+            return Err(usage());
+        };
+        match option.to_str() {
+            Some("--data-dir") if data.is_none() && !value.is_empty() => {
+                data = Some(PathBuf::from(value));
+            }
+            Some("--blob-id") if action == "blob-cleanup-plan" && blob.is_none() => {
+                blob = Some(
+                    lngnb::id::Id::parse(lngnb::id::Kind::Blob, value.to_str().ok_or_else(usage)?)
+                        .map_err(|_| usage())?,
+                );
+            }
+            Some(option)
+                if operation_id.is_none()
+                    && matches!(
+                        (action, option),
+                        ("blob-cleanup-execute", "--plan-id")
+                            | ("blob-cleanup-recover", "--run-id")
+                    ) =>
+            {
+                operation_id = Some(hex_identifier(value).ok_or_else(usage)?);
+            }
+            Some("--reason") if action == "blob-cleanup-recover" && reason.is_none() => {
+                reason = Some(
+                    value
+                        .to_str()
+                        .filter(|text| !text.trim().is_empty() && text.len() <= 4096)
+                        .ok_or_else(usage)?
+                        .to_owned(),
+                );
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let operation = match action {
+        "blob-cleanup-plan" => BlobCleanup::Plan(blob.ok_or_else(usage)?),
+        "blob-cleanup-execute" => BlobCleanup::Execute(operation_id.ok_or_else(usage)?),
+        "blob-cleanup-status" => BlobCleanup::Status,
+        "blob-cleanup-recover" => {
+            BlobCleanup::Recover(operation_id.ok_or_else(usage)?, reason.ok_or_else(usage)?)
+        }
+        _ => return Err(usage()),
+    };
+    Ok(Command {
+        data: data.ok_or_else(usage)?,
+        action: Action::BlobCleanup(operation),
+        https: None,
+    })
+}
+
+fn hex_identifier(value: &OsString) -> Option<[u8; 32]> {
+    let value = value.to_str().filter(|value| value.len() == 64)?;
+    data_encoding::HEXLOWER
+        .decode(value.as_bytes())
+        .ok()?
+        .try_into()
+        .ok()
+}
+
 fn parse_submission_token(action: &OsString, rest: &[OsString]) -> Result<Command, AppError> {
     let usage = || {
         AppError::Usage(
@@ -370,17 +458,7 @@ fn parse_submission_token(action: &OsString, rest: &[OsString]) -> Result<Comman
                 });
             }
             Some("--token-id") if action != "token-issue" && verifier.is_none() => {
-                let raw = value
-                    .to_str()
-                    .filter(|value| value.len() == 64)
-                    .ok_or_else(usage)?;
-                verifier = Some(
-                    data_encoding::HEXLOWER
-                        .decode(raw.as_bytes())
-                        .ok()
-                        .and_then(|bytes| bytes.try_into().ok())
-                        .ok_or_else(usage)?,
-                );
+                verifier = Some(hex_identifier(value).ok_or_else(usage)?);
             }
             Some("--scope")
                 if action == "token-issue" && !all && value == "all" && knowledge.is_empty() =>
@@ -452,6 +530,9 @@ pub enum Error {
     TokenUnknown,
     ReceiptPrune(lngnb::storage::StorageError),
     ReceiptPruneOutput,
+    BlobCleanup(lngnb::storage::StorageError),
+    BlobCleanupUnknown,
+    BlobCleanupOutput,
 }
 impl Error {
     pub fn exit_code(&self) -> u8 {
@@ -463,6 +544,15 @@ impl Error {
                 | lngnb::storage::StorageError::Io(_)
                 | lngnb::storage::StorageError::Corrupt
                 | lngnb::storage::StorageError::UnresolvedFailure,
+            ) => 3,
+            Self::BlobCleanup(
+                lngnb::storage::StorageError::Sql(_)
+                | lngnb::storage::StorageError::Io(_)
+                | lngnb::storage::StorageError::Corrupt
+                | lngnb::storage::StorageError::UnresolvedFailure
+                | lngnb::storage::StorageError::ProtectionChanged
+                | lngnb::storage::StorageError::BudgetExceeded
+                | lngnb::storage::StorageError::Capacity,
             ) => 3,
             _ => 1,
         }
@@ -484,6 +574,11 @@ impl fmt::Display for Error {
                 return write!(f, "期限切れ受付票の整理を確認できません（{error}）。保存状態を確認してください。");
             }
             Self::ReceiptPruneOutput => "期限切れ受付票の整理と正常終了は確認できましたが、結果の出力に失敗しました。",
+            Self::BlobCleanup(error) => {
+                return write!(f, "Blob整理操作の完了を確認できません（{error}）。再実行前に blob-cleanup-status と保存状態を確認してください。");
+            }
+            Self::BlobCleanupUnknown => "指定された整理予定または未完了の整理実行が見つかりません。",
+            Self::BlobCleanupOutput => "Blob整理操作の結果出力に失敗しました。再実行前に保存状態を確認してください。",
             Self::TokenUnknown => "指定の投稿トークンは未知または失効済みです。",
             Self::ChangeOutput => "設定の保存・次操作への適用を確認後、結果出力に失敗しました。起動分割件数は次回起動用です。再送せず確認してください。正常停止・復旧完了の判定ではありません。",
             Self::ConfigRead => "保存設定を取得・照合できません。領域を保全して確認してください。設定の補完・修復・起動・IPC接続・手動待ち解除は行いません。",
@@ -518,6 +613,9 @@ pub fn run(command: Command, output: &mut impl Write) -> Result<(), Error> {
             .and_then(|()| output.flush())
             .map_err(|_| Error::HistoryOutput)?;
         return Ok(());
+    }
+    if let Action::BlobCleanup(operation) = &command.action {
+        return blob_cleanup_report(&command.data, operation, output);
     }
     if command.action == Action::PruneReceipts {
         let count = prune_submission_receipts(&command.data).map_err(Error::ReceiptPrune)?;
@@ -583,6 +681,68 @@ fn submission_token_report(
     }
     .and_then(|()| output.flush())
     .map_err(|_| Error::TokenOutput)
+}
+
+fn blob_cleanup_report(
+    path: &std::path::Path,
+    operation: &BlobCleanup,
+    output: &mut impl Write,
+) -> Result<(), Error> {
+    use data_encoding::HEXLOWER;
+    use lngnb::storage::{CleanupDecision, CleanupOutcome, management};
+
+    let text = match operation {
+        BlobCleanup::Plan(blob) => {
+            match management::plan_blob_cleanup_stopped(path, *blob).map_err(Error::BlobCleanup)? {
+                CleanupDecision::Unregistered => "decision: unregistered\n".to_owned(),
+                CleanupDecision::Protected => "decision: protected\n".to_owned(),
+                CleanupDecision::Planned(plan) => format!(
+                    "decision: planned\nblob_id: {}\nplan_id: {}\nbyte_length: {}\n",
+                    plan.blob_id,
+                    HEXLOWER.encode(&plan.plan_id),
+                    plan.byte_length
+                ),
+            }
+        }
+        BlobCleanup::Status => {
+            match management::pending_blob_cleanup_stopped(path).map_err(Error::BlobCleanup)? {
+                Some(run) => format!(
+                    "pending: true\nblob_id: {}\nplan_id: {}\nrun_id: {}\n",
+                    run.blob_id,
+                    HEXLOWER.encode(&run.plan_id),
+                    HEXLOWER.encode(&run.run_id)
+                ),
+                None => "pending: false\n".to_owned(),
+            }
+        }
+        BlobCleanup::Execute(_) | BlobCleanup::Recover(_, _) => {
+            let result = match operation {
+                BlobCleanup::Execute(id) => management::execute_blob_cleanup_stopped(path, *id),
+                BlobCleanup::Recover(id, reason) => {
+                    management::recover_blob_cleanup_stopped(path, *id, reason)
+                }
+                _ => unreachable!(),
+            };
+            let run = result
+                .map_err(Error::BlobCleanup)?
+                .ok_or(Error::BlobCleanupUnknown)?;
+            let outcome = match run.outcome {
+                Some(CleanupOutcome::Removed) => "removed",
+                Some(CleanupOutcome::RecoveryRemoved) => "recovery_removed",
+                Some(CleanupOutcome::RecoveryAbsent) => "recovery_absent",
+                None => return Err(Error::BlobCleanup(lngnb::storage::StorageError::Corrupt)),
+            };
+            format!(
+                "outcome: {outcome}\nblob_id: {}\nrun_id: {}\n",
+                run.blob_id,
+                HEXLOWER.encode(&run.run_id)
+            )
+        }
+    };
+    output
+        .write_all(text.as_bytes())
+        .and_then(|()| output.flush())
+        .map_err(|_| Error::BlobCleanupOutput)
 }
 
 fn changed_config_report(

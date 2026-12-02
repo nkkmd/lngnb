@@ -472,31 +472,7 @@ fn delete_receipt(tx: &Transaction<'_>, id: &[u8; 32]) -> Result<()> {
 /// 正常停止中の領域で最大1,000件の期限切れ受付票を整理する。評価は開始しない。
 pub(super) fn prune_stopped(path: &Path, limits: Limits) -> Result<u32> {
     let now = blobs::unix_now()?;
-    let store = RecordStore::open_locked(path, limits)?;
-    if state(&store.conn)? != StartupState::Clean {
-        return Err(StorageError::NeedsReview);
-    }
-    if cleanup::pending(&store.conn, store.limits.sql_inspection)? {
-        return Err(StorageError::CleanupPending);
-    }
-    let mut inspection = RecordInspection::from_store(store)?;
-    loop {
-        let progress = match inspection.step(InspectionBudget::default()) {
-            Ok(progress) => progress,
-            Err(error @ (StorageError::BudgetExceeded | StorageError::Capacity)) => {
-                inspection.pause()?;
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        };
-        if inspection.recovery_needs_review() {
-            return Err(StorageError::NeedsReview);
-        }
-        if progress.checks_complete {
-            break;
-        }
-    }
-    let mut writer = inspection.into_store()?.begin()?;
+    let mut writer = super::management::inspect_stopped_for_cleanup(path, limits)?.begin()?;
     let result = writer.prune_expired_receipts_at(now, 1000);
     if result.is_ok() || matches!(result, Err(StorageError::BudgetExceeded)) {
         writer.finish()?;
