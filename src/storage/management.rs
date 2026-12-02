@@ -624,7 +624,7 @@ pub fn set_auto_publication_stopped(
 
 /// 正常停止中の領域から期限切れの投稿受付票を一括で整理する。
 pub fn prune_submission_receipts(path: &std::path::Path) -> Result<u32> {
-    super::receipt::prune_stopped(path)
+    super::receipt::prune_stopped(path, super::Limits::default())
 }
 
 /// 停止中の管理操作。通常保存へ受け入れ、共通の評価を確定してから正常終了する。

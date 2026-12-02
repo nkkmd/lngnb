@@ -470,13 +470,33 @@ fn delete_receipt(tx: &Transaction<'_>, id: &[u8; 32]) -> Result<()> {
 }
 
 /// 正常停止中の領域で最大1,000件の期限切れ受付票を整理する。評価は開始しない。
-pub(super) fn prune_stopped(path: &Path) -> Result<u32> {
+pub(super) fn prune_stopped(path: &Path, limits: Limits) -> Result<u32> {
     let now = blobs::unix_now()?;
-    let store = RecordStore::open(path, Limits::default())?;
+    let store = RecordStore::open_locked(path, limits)?;
+    if state(&store.conn)? != StartupState::Clean {
+        return Err(StorageError::NeedsReview);
+    }
     if cleanup::pending(&store.conn, store.limits.sql_inspection)? {
         return Err(StorageError::CleanupPending);
     }
-    let mut writer = store.begin()?;
+    let mut inspection = RecordInspection::from_store(store)?;
+    loop {
+        let progress = match inspection.step(InspectionBudget::default()) {
+            Ok(progress) => progress,
+            Err(error @ (StorageError::BudgetExceeded | StorageError::Capacity)) => {
+                inspection.pause()?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        if inspection.recovery_needs_review() {
+            return Err(StorageError::NeedsReview);
+        }
+        if progress.checks_complete {
+            break;
+        }
+    }
+    let mut writer = inspection.into_store()?.begin()?;
     let result = writer.prune_expired_receipts_at(now, 1000);
     if result.is_ok() || matches!(result, Err(StorageError::BudgetExceeded)) {
         writer.finish()?;
@@ -915,6 +935,40 @@ mod tests {
             Some(QuarantinePayload::Retained)
         );
         writer.finish().unwrap();
+    }
+
+    #[test]
+    fn receipt_prune_inspects_more_than_one_step_of_blobs() {
+        use super::*;
+        let tmp = Temp::new();
+        let mut writer = tmp.store().begin().unwrap();
+        let record = fixture();
+        writer.insert(&record).unwrap();
+        writer.receive_record(&record).unwrap();
+        for payload in [b"first".as_slice(), b"other".as_slice()] {
+            writer
+                .put_blob(crate::id::blob_id(payload), payload)
+                .unwrap();
+        }
+        writer
+            .store
+            .conn
+            .execute("UPDATE submission_receipts SET received_at=0", [])
+            .unwrap();
+        writer.finish().unwrap();
+
+        let low_blob_budget = Limits {
+            scan_blob_bytes: 5,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            RecordStore::open(&tmp.data(), low_blob_budget),
+            Err(StorageError::BudgetExceeded)
+        ));
+        assert_eq!(prune_stopped(&tmp.data(), low_blob_budget).unwrap(), 1);
+        let store = RecordStore::open(&tmp.data(), Limits::default()).unwrap();
+        assert_eq!(store.startup_state().unwrap(), StartupState::Clean);
+        assert!(store.record(record.id()).unwrap().is_some());
     }
 
     #[test]
