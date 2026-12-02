@@ -574,6 +574,54 @@ fn stopped_management_writer(path: &std::path::Path) -> Result<RecordWriter> {
     startup.into_writer()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct AutoPublicationRuleReceipt {
+    pub changed: bool,
+    pub active_generation: Option<i64>,
+}
+
+/// 停止中の規則変更。旧規則を先に適用しないよう、確定評価を起動しない。
+pub fn set_auto_publication_stopped(
+    path: &std::path::Path,
+    knowledge: Id,
+    genesis: Id,
+    enabled: bool,
+    reason: &str,
+) -> Result<AutoPublicationRuleReceipt> {
+    use super::StorageError;
+    use crate::record::PROFILE;
+
+    let store = RecordStore::open(path, super::Limits::default())?;
+    if super::cleanup::pending(&store.conn, store.limits.sql_inspection)? {
+        return Err(StorageError::CleanupPending);
+    }
+    let mut writer = store.begin()?;
+    match writer.save_auto_publication_rule(PROFILE, knowledge, genesis, enabled, reason) {
+        Ok(changed) => {
+            let active_generation = writer
+                .store
+                .auto_publication_generation(PROFILE, knowledge, genesis)?;
+            if active_generation.is_some() != enabled {
+                return Err(StorageError::Corrupt);
+            }
+            writer.finish()?;
+            Ok(AutoPublicationRuleReceipt {
+                changed,
+                active_generation,
+            })
+        }
+        Err(
+            error @ (StorageError::InvalidAutoPublicationTarget
+            | StorageError::Capacity
+            | StorageError::BudgetExceeded),
+        ) => {
+            writer.finish()?;
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// 停止中の管理操作。通常保存へ受け入れ、共通の評価を確定してから正常終了する。
 pub fn admit_quarantined_stopped(path: &std::path::Path, id: Id) -> Result<Option<bool>> {
     let mut writer = stopped_management_writer(path)?;

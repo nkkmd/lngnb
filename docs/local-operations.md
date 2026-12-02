@@ -326,6 +326,20 @@ lngnb record admit-quarantined --data-dir /path/to/data --record-id ID
 
 対象外は終了1、引数不正は終了2、保存または確定評価を確認できない場合は終了3です。終了3の場合は保存状態を確認してください。
 
+### 後続Revisionの自動公開規則を変更する
+
+```sh
+lngnb record auto-publication --data-dir /path/to/data \
+  --knowledge-id KNOWLEDGE_ID --genesis-id GENESIS_ID \
+  --mode enable --reason '後続版の通常公開を許可'
+```
+
+停止中の正常な保存領域で、通常公開の規則をKnowledgeとGenesisの組に設定します。対象プロファイルは `lngnb-library-core-1` です。既定は版ごとの手動承認で、有効化できるのは現在pinしているGenesisに限ります。有効化後に初めて永続受信し、検証と公開条件を満たした後続Revisionに適用します。
+
+停止するには同じ組を `--mode disable` で指定します。規則変更時には公開評価を開始しません。無効化しても確定済みの版別許可は残るため、公開済みの版を取り下げるには個別の公開取消しを使います。同じ設定を繰り返した場合は `changed: false` を返し、適用世代を維持します。再有効化では新しい世代を発行します。
+
+引数不正は終了2です。稼働中、手動確認待ち、対象不一致、容量不足などで変更できない場合は終了1です。保存や正常終了を確認できない場合は終了3とし、再試行前に保存状態を確認してください。
+
 ### 根拠復旧の確認記録
 
 手動確認待ちの保存領域で、根拠復旧の再検査と管理者の確認内容だけを記録する操作は次のとおりです。まず`data status`の`diagnostic_generation`と対象領域を確認し、その世代・復旧内容・まだ確認できていない事項をすべて明示します。

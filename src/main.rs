@@ -54,6 +54,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb record submit --data-dir PATH --record PATH
   lngnb record post --url HTTPS_URL --state-dir PATH --record PATH --blob PATH [--ca-file PEM] [--token-file PATH]
   lngnb record admit-quarantined --data-dir PATH --record-id ID
+  lngnb record auto-publication --data-dir PATH --knowledge-id ID --genesis-id ID --mode enable|disable --reason TEXT
   lngnb record pin --data-dir PATH --knowledge-id ID --genesis-id ID --reason TEXT
   lngnb record unpin --data-dir PATH --knowledge-id ID --reason TEXT
   lngnb record approve-publication --data-dir PATH --record-id ID --mode public|untrusted --reason TEXT
