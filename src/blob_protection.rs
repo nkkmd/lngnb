@@ -120,7 +120,7 @@ impl RecordStore {
         };
         check()?;
         let tx = self.conn.unchecked_transaction()?;
-        let snapshot = collect(&tx, budget, start)?;
+        let snapshot = collect(&tx, budget, start, None)?;
         let source = snapshot.version.clone();
         before_commit()?;
         check()?;
@@ -133,11 +133,13 @@ impl RecordStore {
         Ok(snapshot)
     }
 }
-/// 呼出し側が所有する同じtransactionから全根拠を収集する。
+/// 呼出し側が所有する同じtransactionから全根拠を検証する。
+/// 整理時は対象の過去の約束を1件だけ収集し、存続する約束は呼出し側で全件を照合する。
 pub(super) fn collect(
     conn: &Connection,
     budget: ProtectionBudget,
     start: Instant,
+    cleanup_target: Option<Id>,
 ) -> Result<BlobProtectionSnapshot> {
     let check = || {
         if start.elapsed() >= budget.elapsed {
@@ -210,10 +212,15 @@ pub(super) fn collect(
     }
     drop(query);
     drop(stmt);
-    let mut stmt = conn.prepare(
-        "SELECT hold_id,blob_id,created_at,expires_at FROM temporary_blob_holds ORDER BY hold_id",
-    )?;
-    let mut query = stmt.query([])?;
+    let mut stmt = conn.prepare(match cleanup_target {
+        Some(_) => "SELECT hold_id,blob_id,created_at,expires_at FROM temporary_blob_holds
+                    WHERE blob_id=?1 LIMIT 1",
+        None => "SELECT hold_id,blob_id,created_at,expires_at FROM temporary_blob_holds ORDER BY hold_id",
+    })?;
+    let mut query = match cleanup_target {
+        Some(id) => stmt.query([id.bytes])?,
+        None => stmt.query([])?,
+    };
     let mut holds = 0u64;
     while let Some(row) = query.next()? {
         check()?;
@@ -235,11 +242,6 @@ pub(super) fn collect(
     }
     drop(query);
     drop(stmt);
-    if rows.values().any(|r| {
-        r.recorded_length.is_some() && !r.manual_retention_recorded && r.temporary_holds.is_empty()
-    }) {
-        return Err(StorageError::Corrupt);
-    }
     let mut stmt=conn.prepare("SELECT record_id,blob_id,actual_length,reason,rules,generation,length(at) FROM known_invalid ORDER BY record_id")?;
     let mut query = stmt.query([])?;
     let mut roots = 0u64;

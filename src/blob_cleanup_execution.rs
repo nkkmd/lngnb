@@ -130,7 +130,7 @@ fn eligible(
     if now < floor {
         return Err(StorageError::BudgetExceeded);
     }
-    let s = protection::collect(conn, b.protection, start)?;
+    let s = protection::collect(conn, b.protection, start, Some(p.blob_id))?;
     let target = s
         .blobs
         .iter()

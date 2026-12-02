@@ -294,6 +294,45 @@ fn missing_corrupt_or_replaced_candidate_never_gets_a_successful_plan() {
     }
 }
 #[test]
+fn cleanup_plan_checks_current_protection_with_many_historical_promises() {
+    let temp = Temp::new();
+    let mut writer = temp.store().begin().unwrap();
+    let first = stage(&mut writer);
+    let second = stage(&mut writer);
+    let unrelated = writer
+        .stage_blob(
+            id::blob_id(b"unrelated"),
+            b"unrelated".as_slice(),
+            60,
+            TemporaryLimits::default(),
+        )
+        .unwrap();
+    let now = first
+        .expires_at
+        .max(second.expires_at)
+        .max(unrelated.created_at);
+    let budget = CleanupBudget {
+        protection: ProtectionBudget {
+            temporary_holds: 1,
+            ..ProtectionBudget::default()
+        },
+        ..CleanupBudget::default()
+    };
+    assert_eq!(
+        writer
+            .plan_at(unrelated.id, budget, now, |_, _| Ok(()))
+            .unwrap(),
+        CleanupDecision::Protected
+    );
+    assert!(matches!(
+        writer.plan_at(first.id, budget, now, |_, _| Ok(())),
+        Ok(CleanupDecision::Planned(_))
+    ));
+    assert_eq!(count(&writer.store, "temporary_blob_holds"), 3);
+    writer.finish().unwrap();
+}
+
+#[test]
 fn plan_budget_time_hash_capacity_and_clock_reject_without_partial_progress() {
     let t = Temp::new();
     let mut w = t.store().begin().unwrap();
