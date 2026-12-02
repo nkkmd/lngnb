@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 35;
+pub const SCHEMA_VERSION: i64 = 36;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -56,6 +56,16 @@ CREATE TABLE quarantine_records (
  CHECK((managed_generation IS NULL)=(managed_genesis IS NULL)),
  CHECK((payload_id IS NULL)=(declared_length IS NULL))
 ) STRICT;
+CREATE TABLE quarantine_admissions (
+ record_id BLOB PRIMARY KEY NOT NULL REFERENCES records(id),
+ genesis_id BLOB NOT NULL REFERENCES records(id),
+ FOREIGN KEY(record_id) REFERENCES quarantine_records(id)
+) STRICT;
+CREATE INDEX quarantine_admissions_by_genesis ON quarantine_admissions(genesis_id,record_id);
+CREATE TRIGGER quarantine_admissions_no_update BEFORE UPDATE ON quarantine_admissions
+ BEGIN SELECT RAISE(ABORT,'immutable_quarantine_admission'); END;
+CREATE TRIGGER quarantine_admissions_no_delete BEFORE DELETE ON quarantine_admissions
+ BEGIN SELECT RAISE(ABORT,'immutable_quarantine_admission'); END;
 CREATE INDEX managed_quarantine_payload ON quarantine_records(managed_genesis,payload_id) WHERE managed_genesis IS NOT NULL;
 CREATE INDEX quarantine_payload ON quarantine_records(payload_id) WHERE payload_id IS NOT NULL;
 -- 同一IDが両領域にあっても、分割起動検査では各コピーを別々に検査する。
@@ -1110,7 +1120,7 @@ impl RecordWriter {
         result
     }
     pub fn insert(&mut self, record: &LocalRecord) -> Result<bool> {
-        let result = self.insert_inner(record);
+        let result = self.insert_inner(record, "store_record", |_| Ok(()));
         if let Err(ref error) = result {
             if !matches!(error, StorageError::BudgetExceeded | StorageError::Capacity) {
                 self.failed = true;
@@ -1118,7 +1128,12 @@ impl RecordWriter {
         }
         result
     }
-    fn insert_inner(&mut self, record: &LocalRecord) -> Result<bool> {
+    fn insert_inner(
+        &mut self,
+        record: &LocalRecord,
+        reason: &str,
+        register: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    ) -> Result<bool> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
         }
@@ -1159,13 +1174,15 @@ impl RecordWriter {
                 "INSERT INTO records(id,bytes) VALUES(?1,?2)",
                 params![&record.id().bytes, record.bytes()],
             )?;
+            register(&tx)?;
             if let Some((blob, _)) = record.payload().map_err(|_| StorageError::Corrupt)? {
                 cleanup::cancel(
                     &tx,
                     &blob,
                     "record_reference",
                     self.store.limits.sql_inspection,
-                )?;
+                )
+                .inspect_err(|_| self.failed = true)?;
             }
             advance(&tx)?;
             audit(
@@ -1173,7 +1190,7 @@ impl RecordWriter {
                 Some(&record.id().bytes),
                 "absent",
                 "stored_local_only",
-                "store_record",
+                reason,
             )?;
             #[cfg(test)]
             cleanup::cancel_point(self.cleanup_cancel_pause, true)?;
@@ -1189,10 +1206,7 @@ impl RecordWriter {
                 self.bytes += bytes;
                 Ok(true)
             }
-            Err(e) => {
-                self.failed = true;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
     /// 配信等は未実装。書込みと必要履歴が全て正常に終わった時だけ呼べる。

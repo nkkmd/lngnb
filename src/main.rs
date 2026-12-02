@@ -53,6 +53,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb admin serve --data-dir PATH [--dev-http-listen LOOPBACK:PORT] [--https-listen IP:PORT --https-cert PEM --https-key PEM [--https-put open|restricted | --https-blob-put open|restricted] [--https-host HOST[:PORT]] [--public-base-url URL [--trusted-proxy-ip IP]...]] [--request-timeout-ms N] [--max-new-records N] [--max-diagnostic-records N] [--startup-records-per-step N] [--startup-record-bytes-per-step N] [--startup-blob-bytes-per-step N] [--startup-blob-targets-per-step N] [--startup-record-edges-per-step N] [--startup-evaluation-records-per-step N] [--sql-inspection-callbacks N] [--sql-inspection-timeout-ms N] [--startup-inspection-timeout-ms N] [--startup-record-input-timeout-ms N] [--startup-blob-input-timeout-ms N] [--startup-evaluation-timeout-ms N]
   lngnb record submit --data-dir PATH --record PATH
   lngnb record post --url HTTPS_URL --state-dir PATH --record PATH --blob PATH [--ca-file PEM] [--token-file PATH]
+  lngnb record admit-quarantined --data-dir PATH --record-id ID
   lngnb record pin --data-dir PATH --knowledge-id ID --genesis-id ID --reason TEXT
   lngnb record unpin --data-dir PATH --knowledge-id ID --reason TEXT
   lngnb record approve-publication --data-dir PATH --record-id ID --mode public|untrusted --reason TEXT
