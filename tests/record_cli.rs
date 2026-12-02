@@ -3253,6 +3253,97 @@ fn blob_revision(payload: &[u8]) -> LocalRecord {
         .1 = Value::Int(payload.len() as i64);
     fixture_sign(body)
 }
+#[test]
+fn admit_quarantined_cli_preserves_first_generation() {
+    use lngnb::{
+        record::PROFILE,
+        storage::{DistributionGate, RecordPublication},
+    };
+    let temp = Temp::new();
+    let data = temp.data();
+    let genesis = fixture();
+    let stale_payload = b"before the current rule";
+    let current_payload = b"under the current rule";
+    let stale = blob_revision(stale_payload);
+    let current = blob_revision(current_payload);
+    let knowledge = current.revision_references().unwrap().knowledge_id;
+    let mut writer = RecordStore::initialize(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.insert(&genesis).unwrap();
+    writer
+        .save_pin(knowledge, Some(genesis.id()), "pin")
+        .unwrap();
+    writer
+        .save_auto_publication_rule(PROFILE, knowledge, genesis.id(), true, "enable")
+        .unwrap();
+    writer.receive_record(&stale).unwrap();
+    writer
+        .save_auto_publication_rule(PROFILE, knowledge, genesis.id(), false, "disable")
+        .unwrap();
+    writer
+        .save_auto_publication_rule(PROFILE, knowledge, genesis.id(), true, "re-enable")
+        .unwrap();
+    writer.receive_record(&current).unwrap();
+    for bytes in [stale_payload.as_slice(), current_payload.as_slice()] {
+        writer.put_blob(lngnb::id::blob_id(bytes), bytes).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let admit = |record: &LocalRecord| {
+        Command::new(env!("CARGO_BIN_EXE_lngnb"))
+            .args(["record", "admit-quarantined", "--data-dir"])
+            .arg(&data)
+            .arg("--record-id")
+            .arg(record.id().to_string())
+            .output()
+            .unwrap()
+    };
+    for (record, inserted) in [(&stale, true), (&current, true), (&current, false)] {
+        let out = admit(record);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains(&format!("inserted: {inserted}"))
+        );
+    }
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    for (record, expected) in [
+        (&stale, RecordPublication::Private),
+        (&current, RecordPublication::Public),
+    ] {
+        assert_eq!(
+            store.record(record.id()).unwrap().unwrap().bytes(),
+            record.bytes()
+        );
+        assert_eq!(
+            store
+                .record_publication(record.id(), DistributionGate::Open)
+                .unwrap(),
+            expected
+        );
+    }
+    let active = store
+        .auto_publication_generation(PROFILE, knowledge, genesis.id())
+        .unwrap();
+    assert_ne!(
+        store.received_auto_publication_generation(&stale).unwrap(),
+        active
+    );
+    assert_eq!(
+        store
+            .received_auto_publication_generation(&current)
+            .unwrap(),
+        active
+    );
+}
+
 fn startup_blobs(temp: &Temp) -> Vec<Vec<u8>> {
     let payloads = vec![
         b"first startup blob".to_vec(),

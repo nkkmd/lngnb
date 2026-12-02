@@ -574,6 +574,21 @@ fn stopped_management_writer(path: &std::path::Path) -> Result<RecordWriter> {
     startup.into_writer()
 }
 
+/// 停止中の管理操作。通常保存へ受け入れ、共通の評価を確定してから正常終了する。
+pub fn admit_quarantined_stopped(path: &std::path::Path, id: Id) -> Result<Option<bool>> {
+    let mut writer = stopped_management_writer(path)?;
+    let outcome = writer.admit_quarantined_revision(id, None);
+    match outcome {
+        Ok(Some(_)) => {
+            writer.revalidate(EvaluationLimits::default())?;
+        }
+        Ok(None) | Err(super::StorageError::Capacity | super::StorageError::BudgetExceeded) => (),
+        Err(error) => return Err(error),
+    }
+    writer.finish()?;
+    outcome
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SubmissionTokenChange {
     Issue {

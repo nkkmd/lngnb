@@ -4,6 +4,154 @@ use super::*;
 /// 同じGenesis IDは署名bytesで一つのKnowledgeに束縛される。
 const DEFAULT_MANAGED_BYTES: u64 = 1024 * 1024 * 1024;
 
+struct VerifiedQuarantine {
+    record: LocalRecord,
+    genesis: Id,
+    payload: Id,
+    managed: bool,
+}
+
+impl RecordStore {
+    fn verify_quarantine_candidate(
+        &self,
+        id: Id,
+        allow_unadopted: bool,
+    ) -> Result<Option<VerifiedQuarantine>> {
+        let Some(previous) = self
+            .conn
+            .query_row(
+                "SELECT managed_genesis FROM quarantine_records WHERE id=?1 AND (adopted=1 OR ?2)",
+                params![id.bytes, allow_unadopted],
+                |row| row.get::<_, Option<[u8; 32]>>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut scan_key = id.bytes.to_vec();
+        scan_key.push(1);
+        let record = Self::checked_stored_record(&self.conn, &scan_key)?;
+        let Some((payload, declared)) = record
+            .revision_payload()
+            .map_err(|_| StorageError::Corrupt)?
+        else {
+            return Ok(None);
+        };
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: record.identity().knowledge,
+        };
+        let genesis = Id {
+            kind: Kind::Record,
+            bytes: record.genesis().map_err(|_| StorageError::Corrupt)?,
+        };
+        if self.saved_pin(knowledge)? != Some(genesis) {
+            return Ok(None);
+        }
+        let anchor = self.record(genesis)?.ok_or(StorageError::Corrupt)?;
+        if record.check_genesis(&anchor).is_err() {
+            return Ok(None);
+        }
+        let Some((_, actual)) =
+            Self::verified_blob(&self.conn, &self.dir, self.limits.scan_blob_bytes, payload)?
+        else {
+            return Ok(None);
+        };
+        if actual != declared {
+            return Ok(None);
+        }
+        if previous.is_some_and(|prior| prior != genesis.bytes) {
+            return Err(StorageError::Corrupt);
+        }
+        Ok(Some(VerifiedQuarantine {
+            record,
+            genesis,
+            payload,
+            managed: previous.is_some(),
+        }))
+    }
+}
+
+impl VerifiedQuarantine {
+    fn register_admission(
+        &self,
+        tx: &Transaction<'_>,
+        budget: SqlInspectionBudget,
+        limit: u64,
+    ) -> Result<()> {
+        let id = self.record.id();
+        let previous: Option<[u8; 32]> = tx
+            .query_row(
+                "SELECT genesis_id FROM quarantine_admissions WHERE record_id=?1",
+                [id.bytes],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match previous {
+            Some(genesis) if genesis != self.genesis.bytes => return Err(StorageError::Corrupt),
+            Some(_) if self.managed => return Ok(()),
+            Some(_) => (),
+            None => {
+                tx.execute(
+                    "INSERT INTO quarantine_admissions(record_id,genesis_id) VALUES(?1,?2)",
+                    params![id.bytes, self.genesis.bytes],
+                )?;
+                advance(tx)?;
+                audit(
+                    tx,
+                    Some(&id.bytes),
+                    "admission_unrecorded",
+                    "stored_local_only",
+                    "register_quarantine_admission",
+                )?;
+            }
+        }
+        self.manage(tx, budget, limit)
+    }
+
+    fn manage(&self, tx: &Transaction<'_>, budget: SqlInspectionBudget, limit: u64) -> Result<()> {
+        if !self.managed {
+            let id = self.record.id();
+            advance(tx)?;
+            audit(
+                tx,
+                Some(&id.bytes),
+                "quarantined_payload",
+                "payload_managed_local_only",
+                &format!(
+                    "manage_payload:{}:{}",
+                    blobs::hex(&self.genesis.bytes),
+                    blobs::hex(&self.payload.bytes)
+                ),
+            )?;
+            if tx.execute(
+                "UPDATE quarantine_records SET adopted=1,managed_genesis=?2,
+                   managed_generation=(SELECT generation FROM storage_state WHERE singleton=1)
+                 WHERE id=?1 AND managed_genesis IS NULL",
+                params![id.bytes, self.genesis.bytes],
+            )? != 1
+            {
+                return Err(StorageError::Corrupt);
+            }
+        }
+        let used: u64 = sql_inspection::run(tx, budget, || {
+            Ok(tx.query_row(
+                "SELECT coalesce(sum(byte_length),0) FROM blobs WHERE id IN
+                 (SELECT payload_id FROM quarantine_records WHERE managed_genesis=?1
+                  UNION
+                  SELECT q.payload_id FROM quarantine_admissions a
+                  JOIN quarantine_records q ON q.id=a.record_id WHERE a.genesis_id=?1)",
+                [self.genesis.bytes],
+                |row| row.get(0),
+            )?)
+        })?;
+        if used > limit {
+            return Err(StorageError::Capacity);
+        }
+        Ok(())
+    }
+}
+
 impl RecordWriter {
     /// 対象参照が現在のpinに基づいて管理されていればtrue。再試行でも資格と実体を再検査する。
     /// 上限Noneは1 GiB。一般公開、仮保存の期限更新、親の正式性の確定は行わない。
@@ -14,107 +162,83 @@ impl RecordWriter {
         if id.kind != Kind::Record {
             return Ok(false);
         }
-        let result = self.promote_payload_inner(id, byte_limit.unwrap_or(DEFAULT_MANAGED_BYTES));
+        let result = (|| {
+            let tx = self.store.conn.unchecked_transaction()?;
+            let Some(candidate) = self.store.verify_quarantine_candidate(id, false)? else {
+                return Ok(false);
+            };
+            // 既に確定した管理参照の再照合では容量を加算しない。
+            if candidate.managed {
+                return Ok(true);
+            }
+            let capacity = self.store.capacity()?;
+            if capacity.available <= capacity.reserved_floor.saturating_add(65536) {
+                return Err(StorageError::Capacity);
+            }
+            candidate.manage(
+                &tx,
+                self.store.limits.sql_inspection,
+                byte_limit.unwrap_or(DEFAULT_MANAGED_BYTES),
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })();
+        self.stop_on_quarantine_failure(&result);
+        result
+    }
+
+    /// 現在pinしている発行元の、本文照合に成功した隔離Revisionを通常保存へ受け入れる。
+    /// Noneは対象外、Someは通常保存済みを示す。評価・公開は別に確定する。
+    pub fn admit_quarantined_revision(
+        &mut self,
+        id: Id,
+        byte_limit: Option<u64>,
+    ) -> Result<Option<bool>> {
+        if self.failed {
+            return Err(StorageError::UnresolvedFailure);
+        }
+        if !self.began_clean || self.publication_block.is_some() {
+            return Err(StorageError::NeedsReview);
+        }
+        if id.kind != Kind::Record {
+            return Ok(None);
+        }
+        let result = (|| {
+            // writerの排他を保持したまま、同じpinの下で本文検査から保存へ進む。
+            let Some(candidate) = self.store.verify_quarantine_candidate(id, true)? else {
+                return Ok(None);
+            };
+            let budget = self.store.limits.sql_inspection;
+            let limit = byte_limit.unwrap_or(DEFAULT_MANAGED_BYTES);
+            if let Some(stored) = self.store.record(id)? {
+                if stored.bytes() != candidate.record.bytes() {
+                    return Err(StorageError::Corrupt);
+                }
+                let capacity = self.store.capacity()?;
+                if capacity.available <= capacity.reserved_floor.saturating_add(65536) {
+                    return Err(StorageError::Capacity);
+                }
+                let tx = self.store.conn.unchecked_transaction()?;
+                candidate.register_admission(&tx, budget, limit)?;
+                tx.commit()?;
+                return Ok(Some(false));
+            }
+            self.insert_inner(&candidate.record, "admit_quarantined_revision", |tx| {
+                candidate.register_admission(tx, budget, limit)
+            })
+            .map(Some)
+        })();
+        self.stop_on_quarantine_failure(&result);
+        result
+    }
+
+    fn stop_on_quarantine_failure<T>(&mut self, result: &Result<T>) {
         if result
             .as_ref()
             .is_err_and(|e| !matches!(e, StorageError::Capacity | StorageError::BudgetExceeded))
         {
             self.failed = true;
         }
-        result
-    }
-
-    fn promote_payload_inner(&self, id: Id, limit: u64) -> Result<bool> {
-        let tx = self.store.conn.unchecked_transaction()?;
-        let Some(previous) = tx
-            .query_row(
-                "SELECT managed_genesis FROM quarantine_records WHERE id=?1 AND adopted=1",
-                [id.bytes],
-                |row| row.get::<_, Option<[u8; 32]>>(0),
-            )
-            .optional()?
-        else {
-            return Ok(false);
-        };
-        let mut scan_key = id.bytes.to_vec();
-        scan_key.push(1);
-        let record = RecordStore::checked_stored_record(&tx, &scan_key)?;
-        let Some((payload, declared)) = record.payload().map_err(|_| StorageError::Corrupt)? else {
-            return Ok(false);
-        };
-        let scope = Id {
-            kind: Kind::Knowledge,
-            bytes: record.identity().knowledge,
-        };
-        let genesis = Id {
-            kind: Kind::Record,
-            bytes: record.genesis().map_err(|_| StorageError::Corrupt)?,
-        };
-        if self.store.saved_pin(scope)? != Some(genesis) {
-            return Ok(false);
-        }
-        let anchor = self.store.record(genesis)?.ok_or(StorageError::Corrupt)?;
-        if record.check_genesis(&anchor).is_err() {
-            return Ok(false);
-        }
-        let blob = Id {
-            kind: Kind::Blob,
-            bytes: payload,
-        };
-        let Some((_, actual)) = RecordStore::verified_blob(
-            &tx,
-            &self.store.dir,
-            self.store.limits.scan_blob_bytes,
-            blob,
-        )?
-        else {
-            return Ok(false);
-        };
-        if actual != declared {
-            return Ok(false);
-        }
-        if let Some(prior) = previous {
-            if prior != genesis.bytes {
-                return Err(StorageError::Corrupt);
-            }
-            return Ok(true);
-        }
-        let capacity = self.store.capacity()?;
-        if capacity.available <= capacity.reserved_floor.saturating_add(65536) {
-            return Err(StorageError::Capacity);
-        }
-        advance(&tx)?;
-        audit(
-            &tx,
-            Some(&id.bytes),
-            "quarantined_payload",
-            "payload_managed_local_only",
-            &format!(
-                "manage_payload:{}:{}",
-                blobs::hex(&genesis.bytes),
-                blobs::hex(&payload)
-            ),
-        )?;
-        let changed = tx.execute(
-            "UPDATE quarantine_records SET managed_genesis=?2,managed_generation=(SELECT generation FROM storage_state WHERE singleton=1) WHERE id=?1 AND adopted=1 AND managed_genesis IS NULL",
-            params![id.bytes, genesis.bytes],
-        )?;
-        if changed != 1 {
-            return Err(StorageError::Corrupt);
-        }
-        let used: u64 = sql_inspection::run(&tx, self.store.limits.sql_inspection, || {
-            Ok(tx.query_row(
-                "SELECT coalesce(sum(byte_length),0) FROM blobs WHERE id IN
-                (SELECT payload_id FROM quarantine_records WHERE managed_genesis=?1)",
-                [genesis.bytes],
-                |r| r.get(0),
-            )?)
-        })?;
-        if used > limit {
-            return Err(StorageError::Capacity);
-        }
-        tx.commit()?;
-        Ok(true)
     }
 }
 
@@ -135,6 +259,182 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn admission_checks_publisher_pin_and_payload_before_writing() {
+        let t = Temp::new();
+        let mut w = t.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let parent = rev(&[], 14, "missing parent");
+        let candidate = rev(&[parent.id()], 14, "admission");
+        let mismatch = rev(&[], 15, "mismatch");
+        // 公開試験鍵。実運用に使わない。
+        let key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+        let wrong = LocalRecord::sign(candidate.body().clone(), &key).unwrap();
+        let receipt = w.receive_record(&candidate).unwrap();
+        for record in [&mismatch, &wrong, &genesis] {
+            w.receive_record(record).unwrap();
+        }
+        w.insert(&genesis).unwrap();
+        assert_eq!(
+            w.admit_quarantined_revision(candidate.id(), None).unwrap(),
+            None
+        );
+        w.save_pin(knowledge, Some(genesis.id()), "pin").unwrap();
+        assert_eq!(
+            w.admit_quarantined_revision(candidate.id(), None).unwrap(),
+            None
+        );
+        w.stage_blob(
+            blob_id(&bytes()),
+            bytes().as_slice(),
+            60,
+            TemporaryLimits::default(),
+        )
+        .unwrap();
+        let before = logical_snapshot(&w.store.conn);
+        for record in [&mismatch, &wrong, &genesis] {
+            assert_eq!(
+                w.admit_quarantined_revision(record.id(), None).unwrap(),
+                None
+            );
+        }
+        assert!(matches!(
+            w.admit_quarantined_revision(candidate.id(), Some(13)),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(logical_snapshot(&w.store.conn), before);
+        assert_eq!(
+            w.admit_quarantined_revision(candidate.id(), Some(14))
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            w.admit_quarantined_revision(candidate.id(), Some(14))
+                .unwrap(),
+            Some(false)
+        );
+        let status = w
+            .receipt_status(&receipt.id, &receipt.secret)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.object_id, candidate.id());
+        assert!(status.persisted);
+        assert!(status.linked_retention.is_none());
+        let evaluated = w.revalidate(EvaluationLimits::default()).unwrap();
+        assert_eq!(
+            evaluation::tests::result(&evaluated, candidate.id()).validation,
+            Validation::Pending
+        );
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn admission_rolls_back_copy_and_charges_and_preserves_quota_across_pin_release() {
+        use crate::{
+            cbor::Value,
+            storage::evaluation::tests::{key, set},
+        };
+        let t = Temp::new();
+        let mut w = t.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        w.insert(&genesis).unwrap();
+        w.save_pin(knowledge, Some(genesis.id()), "pin").unwrap();
+        let first = rev(&[], 14, "first admission");
+        let shared = rev(&[], 14, "shared payload");
+        let mut body = rev(&[], 1, "new payload").body().clone();
+        let Value::Map(fields) = &mut body else {
+            panic!("Revision body map");
+        };
+        let payload = &mut fields
+            .iter_mut()
+            .find(|(name, _)| name == "payload")
+            .unwrap()
+            .1;
+        let other = blob_id(b"x");
+        set(payload, "blob_id", Value::Bytes(other.bytes.to_vec()));
+        let second = LocalRecord::sign(body, &key()).unwrap();
+        w.stage_blob(
+            blob_id(&bytes()),
+            bytes().as_slice(),
+            60,
+            TemporaryLimits::default(),
+        )
+        .unwrap();
+        w.stage_blob(other, b"x".as_slice(), 60, TemporaryLimits::default())
+            .unwrap();
+        for record in [&first, &shared, &second] {
+            w.receive_record(record).unwrap();
+        }
+        assert_eq!(
+            w.admit_quarantined_revision(first.id(), Some(14)).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            w.admit_quarantined_revision(shared.id(), Some(14)).unwrap(),
+            Some(true)
+        );
+        w.save_pin(knowledge, None, "release").unwrap();
+        w.finish().unwrap();
+        let mut w = RecordStore::open(&t.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        w.save_pin(knowledge, Some(genesis.id()), "repin").unwrap();
+        assert_eq!(usage(&w), 15);
+        let released = logical_snapshot(&w.store.conn);
+        assert!(matches!(
+            w.admit_quarantined_revision(second.id(), Some(14)),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(logical_snapshot(&w.store.conn), released);
+        assert_eq!(
+            w.admit_quarantined_revision(first.id(), Some(14)).unwrap(),
+            Some(false)
+        );
+        assert_eq!(usage(&w), 15); // 同じBlobを参照する隔離側のもう一件が残る。
+        assert_eq!(
+            w.admit_quarantined_revision(shared.id(), Some(14)).unwrap(),
+            Some(false)
+        );
+        assert_eq!(usage(&w), 1);
+        let admissions: u64 = w
+            .store
+            .conn
+            .query_row("SELECT count(*) FROM quarantine_admissions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(admissions, 2);
+        let before = logical_snapshot(&w.store.conn);
+        assert!(matches!(
+            w.admit_quarantined_revision(second.id(), Some(14)),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(logical_snapshot(&w.store.conn), before);
+        w.store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_admission BEFORE INSERT ON history
+             WHEN NEW.reason='admit_quarantined_revision'
+             BEGIN SELECT RAISE(ABORT,'test'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            w.admit_quarantined_revision(second.id(), Some(15)),
+            Err(StorageError::Sql(_))
+        ));
+        assert_eq!(logical_snapshot(&w.store.conn), before);
+        assert!(w.failed);
     }
 
     #[test]

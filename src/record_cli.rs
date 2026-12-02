@@ -1,10 +1,14 @@
-//! 完成署名Record一件を明示したローカル管理socketへ送る。署名/直接保存は行わない。
+//! 完成署名Recordのローカル管理要求と、停止中の隔離Revisionの受け入れ。
 use super::AppError;
 use lngnb::{
     authoring_input,
     id::{Id, Kind},
     record::LocalRecord,
-    storage::{ManualPublicationChange, admin_transport::client, management::Receipt},
+    storage::{
+        ManualPublicationChange,
+        admin_transport::client,
+        management::{Receipt, admit_quarantined_stopped},
+    },
 };
 use std::{ffi::OsString, fmt, io::Write, path::PathBuf, time::Duration};
 
@@ -16,6 +20,7 @@ pub struct Command {
 #[derive(Debug, PartialEq, Eq)]
 enum Operation {
     Submit(PathBuf),
+    AdmitQuarantined(Id),
     Pin {
         knowledge: Id,
         genesis: Option<Id>,
@@ -33,6 +38,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let [action, rest @ ..] = args else {
         return Err(usage());
     };
+    if action == "admit-quarantined" {
+        return parse_admission(rest);
+    }
     if action == "pin" || action == "unpin" {
         return parse_pin(rest, action == "pin");
     }
@@ -62,6 +70,36 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         operation: Operation::Submit(record.ok_or_else(usage)?),
     })
 }
+fn parse_admission(args: &[OsString]) -> Result<Command, AppError> {
+    let usage = || {
+        AppError::Usage(
+            "record admit-quarantined --data-dir PATH --record-id ID を指定してください",
+        )
+    };
+    if args.len() != 4 {
+        return Err(usage());
+    }
+    let (mut data, mut id) = (None, None);
+    for pair in args.chunks_exact(2) {
+        match pair[0].to_str() {
+            Some("--data-dir") if data.is_none() && !pair[1].is_empty() => {
+                data = Some(PathBuf::from(&pair[1]))
+            }
+            Some("--record-id") if id.is_none() => {
+                id = Some(
+                    Id::parse(Kind::Record, pair[1].to_str().ok_or_else(usage)?)
+                        .map_err(|_| usage())?,
+                );
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Ok(Command {
+        data: data.ok_or_else(usage)?,
+        operation: Operation::AdmitQuarantined(id.ok_or_else(usage)?),
+    })
+}
+
 fn parse_pin(args: &[OsString], set: bool) -> Result<Command, AppError> {
     let usage = || {
         AppError::Usage(if set {
@@ -167,6 +205,9 @@ fn parse_publication(args: &[OsString], approve: bool) -> Result<Command, AppErr
 #[derive(Debug)]
 pub enum Error {
     Input,
+    Admission(lngnb::storage::StorageError),
+    AdmissionIneligible,
+    AdmissionOutput,
     InvalidRecord,
     Pin(client::Error),
     PinTarget,
@@ -188,6 +229,7 @@ impl Error {
                 | Self::Revoke(client::Error::OutcomeUnknown)
                 | Self::Approval(client::Error::OutcomeUnknown)
                 | Self::Pin(client::Error::OutcomeUnknown)
+                | Self::Admission(_)
         ) {
             3
         } else {
@@ -198,6 +240,12 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Admission(error) => {
+                return write!(f, "隔離Revisionの受け入れを確認できません（{error}）。保存状態を確認してください。");
+            }
+            Self::AdmissionIneligible => "現在のpinと発行鍵、隔離Revisionおよび保持済み本文が受け入れ条件を満たしません。",
+            Self::AdmissionOutput => "隔離Revisionの受け入れ処理は正常終了しましたが、結果の出力に失敗しました。",
+
             Self::Input => "完成Record入力の読取りを完了できません。送信していません。",
             Self::InvalidRecord => "完成Recordの局所検査に失敗しました。送信していません。",
             Self::Client(client::Error::OutcomeUnknown) => "Recordの保存確定を確認できません。保存済みの可能性があります。入力と保存領域を保全して確認してください。自動再送・直接保存への切替は行っていません。",
@@ -222,6 +270,15 @@ impl std::error::Error for Error {}
 pub fn run(command: Command, output: &mut impl Write) -> Result<(), Error> {
     let path = match command.operation {
         Operation::Submit(path) => path,
+        Operation::AdmitQuarantined(id) => {
+            let inserted = admit_quarantined_stopped(&command.data, id)
+                .map_err(Error::Admission)?
+                .ok_or(Error::AdmissionIneligible)?;
+            return writeln!(output, "record_id: {id}\ninserted: {inserted}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::AdmissionOutput);
+        }
+
         Operation::Pin {
             knowledge,
             genesis,

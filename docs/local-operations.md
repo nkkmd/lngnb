@@ -202,7 +202,7 @@ lngnb key recover-cleanup-start --key-dir PATH --residue .lngnb-key-HEX \
 
 ## 保存領域
 
-試作DBはschema 35のみ対応します。schema 1〜34を自動移行・再初期化せず、旧DBは保持したまま別の新規領域で試験します。
+試作DBはschema 36のみ対応します。schema 1〜35を自動移行・再初期化せず、旧DBは保持したまま別の新規領域で試験します。
 
 保存領域の初期化と状態診断は、対象を明示します。
 
@@ -219,7 +219,7 @@ lngnb key recover-cleanup-start --key-dir PATH --residue .lngnb-key-HEX \
 
 ### 新規資料
 
-新規資料は、schema 35・正常停止状態のデータ領域と、残存物のない鍵領域を明示して作成します。保存領域は[保存領域節の`data init`](#保存領域)で作成できます。資料作成そのものは領域の新規作成・復旧を行いません。期待鍵IDは事前の`key check`等の控えと照合してください。metadata入力は仕様書A2の項目を持つ決定的CBOR mapです。言語ラベルの小文字化・型の既定値補完は署名前に行い、衝突は拒否します。
+新規資料は、schema 36・正常停止状態のデータ領域と、残存物のない鍵領域を明示して作成します。保存領域は[保存領域節の`data init`](#保存領域)で作成できます。資料作成そのものは領域の新規作成・復旧を行いません。期待鍵IDは事前の`key check`等の控えと照合してください。metadata入力は仕様書A2の項目を持つ決定的CBOR mapです。言語ラベルの小文字化・型の既定値補完は署名前に行い、衝突は拒否します。
 
 ```sh
 ./target/release/lngnb document create --data-dir /path/to/existing-data --key-dir /path/to/private-keys --name publisher --expect-key-id EXPECTED_KEY_ID --payload /path/to/body --metadata /path/to/metadata.cbor
@@ -315,6 +315,16 @@ lngnb record post --url https://relay.example --state-dir ./post-state \
 Restricted投稿では `--token-file PATH` に本人だけが読める投稿トークンファイルを指定します。LinuxのCA束を使い、追加のCAが必要なら `--ca-file PEM` を指定します。TLS 1.3と固定長のHTTP/1.1応答を使用します。
 
 再開時は同じ引数と状態ディレクトリを使います。CLIは所有者専用の状態ファイルへ受付票を確定し、Blob未送信、Revision未確定、保持確認のいずれからでも続行します。通信切断で受付票自体を受領できなかった場合は、同じバイト列を再送することがあります。Blobの受付票が照会可能で `expired` の場合は改めて仮保存を求め、404やその他のエラーでは状態を保持して停止します。標準出力には保持が確認できた場合だけRecord・Blob IDと `retention=retained` を表示します。状態ディレクトリには受付票の秘密が残るため、共有しないでください。
+
+### HTTPSで受け付けた隔離Revisionを通常保存へ受け入れる
+
+```sh
+lngnb record admit-quarantined --data-dir /path/to/data --record-id ID
+```
+
+停止中の正常な保存領域で、現在pinしているGenesisの発行鍵と、保持済み本文のID・実長を照合します。管理容量の範囲内で一件を通常保存へ受け入れ、同じ排他の下で共通評価を確定します。親が未着の場合は評価がpendingになります。同じ版が通常保存済みで受け入れ条件を満たす場合は `inserted: false` を返します。同じGenesisを再pinした後の再受け入れでは、本文の管理区分を復元します。公開は評価と版別許可に従います。初回受信の適用世代と受付票は維持します。
+
+対象外は終了1、引数不正は終了2、保存または確定評価を確認できない場合は終了3です。終了3の場合は保存状態を確認してください。
 
 ### 根拠復旧の確認記録
 
