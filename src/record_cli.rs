@@ -243,7 +243,7 @@ impl fmt::Display for Error {
             Self::Admission(error) => {
                 return write!(f, "隔離Revisionの受け入れを確認できません（{error}）。保存状態を確認してください。");
             }
-            Self::AdmissionIneligible => "現在のpinと発行鍵、隔離Revisionおよび保持済み本文が受け入れ条件を満たしません。",
+            Self::AdmissionIneligible => "対象の隔離Revisionが現在のpin、発行鍵、または本文の受け入れ条件を満たしません。",
             Self::AdmissionOutput => "隔離Revisionの受け入れ処理は正常終了しましたが、結果の出力に失敗しました。",
 
             Self::Input => "完成Record入力の読取りを完了できません。送信していません。",
