@@ -5,7 +5,7 @@ use super::{
 };
 use lngnb::storage::{
     admin_transport::client,
-    management::{SubmissionTokenChange, SubmissionTokenOutcome},
+    management::{SubmissionTokenChange, SubmissionTokenOutcome, prune_submission_receipts},
 };
 use std::{ffi::OsString, fmt, io::Write, path::PathBuf, time::Duration};
 
@@ -23,6 +23,7 @@ enum Action {
     EvaluationHistory(lngnb::storage::EvaluationReference, lngnb::id::Id),
     ShowConfig,
     SocketInventory,
+    PruneReceipts,
     SubmissionToken(SubmissionTokenChange),
     Serve(Overrides),
     SaveConfig(Config),
@@ -31,7 +32,7 @@ enum Action {
 pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let usage = || {
         AppError::Usage(
-            "admin probe/status/evaluate/evaluation-history/serve/config-save/config-show/config-change/socket-inventory の操作・明示領域・設定値を確認してください",
+            "admin probe/status/evaluate/evaluation-history/serve/config-save/config-show/config-change/socket-inventory/receipt-prune の操作・明示領域・設定値を確認してください",
         )
     };
     let [action, rest @ ..] = args else {
@@ -52,6 +53,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         && action != "config-show"
         && action != "config-change"
         && action != "socket-inventory"
+        && action != "receipt-prune"
     {
         return Err(usage());
     }
@@ -252,6 +254,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         Action::Evaluate
     } else if action == "status" {
         Action::Status
+    } else if action == "receipt-prune" {
+        Action::PruneReceipts
     } else if action == "socket-inventory" {
         Action::SocketInventory
     } else if action == "config-show" {
@@ -446,12 +450,20 @@ pub enum Error {
     TokenUnconfirmed,
     TokenOutput,
     TokenUnknown,
+    ReceiptPrune(lngnb::storage::StorageError),
+    ReceiptPruneOutput,
 }
 impl Error {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Server(e) => e.exit_code(),
             Self::ConfigUnconfirmed | Self::ChangeUnknown | Self::TokenUnconfirmed => 3,
+            Self::ReceiptPrune(
+                lngnb::storage::StorageError::Sql(_)
+                | lngnb::storage::StorageError::Io(_)
+                | lngnb::storage::StorageError::Corrupt
+                | lngnb::storage::StorageError::UnresolvedFailure,
+            ) => 3,
             _ => 1,
         }
     }
@@ -468,6 +480,10 @@ impl fmt::Display for Error {
             Self::ChangeUnknown => "設定変更の送信開始後、保存・適用を確認できません（確定不明）。保存済みの可能性があります。領域とsocketを保全し、再送・直接DB保存・socket削除・手動待ち解除をせず確認してください。",
             Self::TokenUnconfirmed => "投稿トークン操作の正常終了を確認できません。保存済みの可能性があります。領域を保全し、再実行の前に状態を確認してください。",
             Self::TokenOutput => "投稿トークンの変更は保存済みですが、結果出力に失敗しました。出力の取扱いと保存済みの変更を確認してください。",
+            Self::ReceiptPrune(error) => {
+                return write!(f, "期限切れ受付票の整理を確認できません（{error}）。保存状態を確認してください。");
+            }
+            Self::ReceiptPruneOutput => "期限切れ受付票の整理と正常終了は確認できましたが、結果の出力に失敗しました。",
             Self::TokenUnknown => "指定の投稿トークンは未知または失効済みです。",
             Self::ChangeOutput => "設定の保存・次操作への適用を確認後、結果出力に失敗しました。起動分割件数は次回起動用です。再送せず確認してください。正常停止・復旧完了の判定ではありません。",
             Self::ConfigRead => "保存設定を取得・照合できません。領域を保全して確認してください。設定の補完・修復・起動・IPC接続・手動待ち解除は行いません。",
@@ -502,6 +518,12 @@ pub fn run(command: Command, output: &mut impl Write) -> Result<(), Error> {
             .and_then(|()| output.flush())
             .map_err(|_| Error::HistoryOutput)?;
         return Ok(());
+    }
+    if command.action == Action::PruneReceipts {
+        let count = prune_submission_receipts(&command.data).map_err(Error::ReceiptPrune)?;
+        return writeln!(output, "pruned_receipts: {count}")
+            .and_then(|()| output.flush())
+            .map_err(|_| Error::ReceiptPruneOutput);
     }
     if command.action == Action::SocketInventory {
         return super::admin_socket_cli::run(&command.data, output);

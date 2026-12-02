@@ -307,15 +307,11 @@ impl RecordWriter {
             .store
             .conn
             .query_row(
-                "SELECT r.verifier, r.record_id, r.received_at, h.blob_id, h.expires_at,
-                    EXISTS(SELECT 1 FROM blob_cleanup_plans p
-                           WHERE p.blob_id=h.blob_id AND p.completed_generation>h.generation),
-                    (SELECT max(l.linked_blob_retention) FROM submission_receipts l
-                     WHERE l.linked_blob_hold_id=h.hold_id),
-                    (SELECT max(l.received_at) FROM submission_receipts l
-                     WHERE l.linked_blob_hold_id=h.hold_id AND l.linked_blob_retention IS NOT NULL)
-             FROM submission_receipts r LEFT JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
-             WHERE r.id=?1",
+                "SELECT verifier,record_id,received_at,NULL,NULL,0,NULL,NULL
+                 FROM submission_receipts WHERE id=?1 AND record_id IS NOT NULL
+                 UNION ALL
+                 SELECT verifier,NULL,0,blob_id,expires_at,removed,retention,retention_start
+                 FROM blob_receipt_facts WHERE id=?1",
                 [credentials.id],
                 |row| {
                     Ok((
@@ -331,8 +327,16 @@ impl RecordWriter {
                 },
             )
             .optional()?;
-        let Some((saved, record, received_at, blob, expires, removed, retention, checked_at)) =
-            receipt
+        let Some((
+            saved,
+            record,
+            received_at,
+            blob,
+            expires,
+            removed,
+            retention,
+            blob_retention_start,
+        )) = receipt
         else {
             return Ok(None);
         };
@@ -360,9 +364,7 @@ impl RecordWriter {
             ),
             _ => return Err(StorageError::Corrupt),
         };
-        let retention_start = expires_at
-            .unwrap_or(received_at)
-            .max(checked_at.unwrap_or(0));
+        let retention_start = blob_retention_start.unwrap_or(received_at);
         if now.saturating_sub(retention_start) >= RECEIPT_RETENTION_SECONDS {
             return Ok(None);
         }
@@ -376,6 +378,130 @@ impl RecordWriter {
             linked_retention,
         }))
     }
+}
+
+impl RecordWriter {
+    fn prune_expired_receipts_at(&mut self, now: i64, batch: u32) -> Result<u32> {
+        if self.failed {
+            return Err(StorageError::UnresolvedFailure);
+        }
+        let result = (|| {
+            let tx = self.store.conn.unchecked_transaction()?;
+            let budget = self.store.limits.sql_inspection;
+            let cutoff = now.saturating_sub(RECEIPT_RETENTION_SECONDS);
+            let expired_records = sql_inspection::run(&tx, budget, || {
+                let mut stmt = tx.prepare(
+                    "SELECT id,linked_blob_hold_id,linked_blob_retention,received_at
+                     FROM submission_receipts WHERE record_id IS NOT NULL AND received_at<=?1
+                     ORDER BY received_at,id LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![cutoff, batch], |r| {
+                    Ok((
+                        r.get::<_, [u8; 32]>(0)?,
+                        r.get::<_, Option<[u8; 32]>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+            for (id, hold, retention, received_at) in &expired_records {
+                if let (Some(hold), Some(retention)) = (hold, retention) {
+                    if tx.execute(
+                        "UPDATE submission_receipts
+                         SET retired_link_retention=max(coalesce(retired_link_retention,0),?2),
+                             retired_link_at=max(coalesce(retired_link_at,0),?3)
+                         WHERE hold_id=?1",
+                        params![hold, retention, received_at],
+                    )? != 1
+                    {
+                        return Err(StorageError::Corrupt);
+                    }
+                }
+                delete_receipt(&tx, id)?;
+            }
+
+            let record_count = expired_records.len() as u32;
+            let expired_blobs = sql_inspection::run(&tx, budget, || {
+                let mut stmt = tx.prepare(
+                    "SELECT b.id FROM blob_receipt_facts b
+                     WHERE b.expires_at<=?1 AND b.retention_start<=?1
+                     AND NOT EXISTS (SELECT 1 FROM submission_receipts l
+                                     WHERE l.linked_blob_hold_id=b.hold_id)
+                     ORDER BY b.expires_at,b.id LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![cutoff, batch - record_count], |r| {
+                    r.get::<_, [u8; 32]>(0)
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+            for id in &expired_blobs {
+                delete_receipt(&tx, id)?;
+            }
+            let count = record_count + expired_blobs.len() as u32;
+            if count > 0 {
+                advance(&tx)?;
+                audit(
+                    &tx,
+                    None,
+                    "submission_receipts",
+                    "submission_receipts_pruned_local_only",
+                    &format!("prune_expired_submission_receipts:{count}"),
+                )?;
+            }
+            tx.commit()?;
+            Ok(count)
+        })();
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error, StorageError::BudgetExceeded))
+        {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+fn delete_receipt(tx: &Transaction<'_>, id: &[u8; 32]) -> Result<()> {
+    if tx.execute("DELETE FROM submission_receipts WHERE id=?1", [id])? != 1 {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
+/// 正常停止中の領域で最大1,000件の期限切れ受付票を整理する。評価は開始しない。
+pub(super) fn prune_stopped(path: &Path, limits: Limits) -> Result<u32> {
+    let now = blobs::unix_now()?;
+    let store = RecordStore::open_locked(path, limits)?;
+    if state(&store.conn)? != StartupState::Clean {
+        return Err(StorageError::NeedsReview);
+    }
+    if cleanup::pending(&store.conn, store.limits.sql_inspection)? {
+        return Err(StorageError::CleanupPending);
+    }
+    let mut inspection = RecordInspection::from_store(store)?;
+    loop {
+        let progress = match inspection.step(InspectionBudget::default()) {
+            Ok(progress) => progress,
+            Err(error @ (StorageError::BudgetExceeded | StorageError::Capacity)) => {
+                inspection.pause()?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        if inspection.recovery_needs_review() {
+            return Err(StorageError::NeedsReview);
+        }
+        if progress.checks_complete {
+            break;
+        }
+    }
+    let mut writer = inspection.into_store()?.begin()?;
+    let result = writer.prune_expired_receipts_at(now, 1000);
+    if result.is_ok() || matches!(result, Err(StorageError::BudgetExceeded)) {
+        writer.finish()?;
+    }
+    result
 }
 
 impl ReceiptKey {
@@ -415,13 +541,8 @@ impl ReceiptKey {
     ) -> Result<LinkedBlobReceipt> {
         let found = tx
             .query_row(
-                "SELECT r.verifier,h.hold_id,h.blob_id,h.expires_at,
-                        EXISTS(SELECT 1 FROM blob_cleanup_plans p WHERE p.blob_id=h.blob_id
-                              AND p.completed_generation>h.generation),
-                        (SELECT max(l.received_at) FROM submission_receipts l
-                         WHERE l.linked_blob_hold_id=h.hold_id AND l.linked_blob_retention IS NOT NULL)
-                 FROM submission_receipts r JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
-                 WHERE r.id=?1",
+                "SELECT verifier,hold_id,blob_id,retention_start,removed
+                 FROM blob_receipt_facts WHERE id=?1",
                 [self.id],
                 |r| {
                     Ok((
@@ -430,18 +551,16 @@ impl ReceiptKey {
                         r.get::<_, [u8; 32]>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, bool>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((verifier, hold_id, target, expires_at, removed, checked_at)) = found else {
+        let Some((verifier, hold_id, target, retention_start, removed)) = found else {
             return Err(StorageError::InvalidBlobReceipt);
         };
         if !bool::from(self.verifier.ct_eq(&verifier))
             || blob != target
-            || now.saturating_sub(expires_at.max(checked_at.unwrap_or(0)))
-                >= RECEIPT_RETENTION_SECONDS
+            || now.saturating_sub(retention_start) >= RECEIPT_RETENTION_SECONDS
         {
             return Err(StorageError::InvalidBlobReceipt);
         }
@@ -712,6 +831,182 @@ mod tests {
         assert_eq!(logical_snapshot(&writer.store.conn), before);
         assert!(writer.record(record.id()).unwrap().is_none());
         writer.finish().unwrap();
+    }
+
+    #[test]
+    fn receipt_prune_preserves_live_linked_blob_and_reclaims_receipt_capacity() {
+        use super::*;
+        use crate::storage::evaluation::tests::{bytes, rev};
+        let tmp = Temp::new();
+        let mut writer = tmp.store().begin().unwrap();
+        let payload = bytes();
+        let blob = crate::id::blob_id(&payload);
+        let revision = rev(&[], 14, "pruned receipt");
+        let (hold, blob_receipt) = writer
+            .receive_blob_submission(
+                blob,
+                payload.as_slice(),
+                120,
+                TemporaryLimits::default(),
+                None,
+                2,
+            )
+            .unwrap();
+        let linked = writer
+            .receive_record_submission(&revision, Some((&blob_receipt.id, &blob_receipt.secret)))
+            .unwrap();
+        let receipt = ReceiptKey::decode(&linked.id, &linked.secret).unwrap();
+        let cutoff = hold.created_at + 1;
+        writer
+            .store
+            .conn
+            .execute(
+                "UPDATE submission_receipts SET received_at=?2 WHERE id=?1",
+                params![receipt.id, cutoff],
+            )
+            .unwrap();
+        let now = cutoff + RECEIPT_RETENTION_SECONDS;
+        assert_eq!(writer.prune_expired_receipts_at(now - 1, 1).unwrap(), 0);
+        assert!(matches!(
+            writer.receive_record_with_limits(&revision, 1024 * 1024, 2, None),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(writer.prune_expired_receipts_at(now, 1).unwrap(), 1);
+        assert!(
+            writer
+                .receipt_status_at(&linked.id, &linked.secret, now)
+                .unwrap()
+                .is_none()
+        );
+        writer.finish().unwrap();
+
+        let mut writer = RecordStore::open(&tmp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let status = writer
+            .receipt_status_at(&blob_receipt.id, &blob_receipt.secret, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.linked_retention, Some("retained"));
+        assert!(status.persisted);
+        assert_eq!(
+            writer.store.quarantine_payload(revision.id()).unwrap(),
+            Some(QuarantinePayload::Retained)
+        );
+        let blob_key = ReceiptKey::decode(&blob_receipt.id, &blob_receipt.secret).unwrap();
+        let later = writer
+            .receive_record_with_limits(&revision, 1024 * 1024, 2, Some(blob_key))
+            .unwrap();
+        let later_key = ReceiptKey::decode(&later.id, &later.secret).unwrap();
+        let late_check = hold.expires_at + 1;
+        writer
+            .store
+            .conn
+            .execute(
+                "UPDATE submission_receipts SET received_at=?2 WHERE id=?1",
+                params![later_key.id, late_check],
+            )
+            .unwrap();
+        let end = late_check + RECEIPT_RETENTION_SECONDS;
+        assert_eq!(writer.prune_expired_receipts_at(end - 1, 10).unwrap(), 0);
+        assert_eq!(writer.prune_expired_receipts_at(end, 1).unwrap(), 1);
+        let retention_start: i64 = writer
+            .store
+            .conn
+            .query_row(
+                "SELECT retention_start FROM blob_receipt_facts WHERE id=?1",
+                [blob_key.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retention_start, late_check);
+        assert_eq!(writer.prune_expired_receipts_at(end, 10).unwrap(), 1);
+        let retained: u64 = writer
+            .store
+            .conn
+            .query_row("SELECT count(*) FROM temporary_blob_holds", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(retained, 1);
+        assert_eq!(
+            writer.store.quarantine_payload(revision.id()).unwrap(),
+            Some(QuarantinePayload::Retained)
+        );
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn receipt_prune_inspects_more_than_one_step_of_blobs() {
+        use super::*;
+        let tmp = Temp::new();
+        let mut writer = tmp.store().begin().unwrap();
+        let record = fixture();
+        writer.insert(&record).unwrap();
+        writer.receive_record(&record).unwrap();
+        for payload in [b"first".as_slice(), b"other".as_slice()] {
+            writer
+                .put_blob(crate::id::blob_id(payload), payload)
+                .unwrap();
+        }
+        writer
+            .store
+            .conn
+            .execute("UPDATE submission_receipts SET received_at=0", [])
+            .unwrap();
+        writer.finish().unwrap();
+
+        let low_blob_budget = Limits {
+            scan_blob_bytes: 5,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            RecordStore::open(&tmp.data(), low_blob_budget),
+            Err(StorageError::BudgetExceeded)
+        ));
+        assert_eq!(prune_stopped(&tmp.data(), low_blob_budget).unwrap(), 1);
+        let store = RecordStore::open(&tmp.data(), Limits::default()).unwrap();
+        assert_eq!(store.startup_state().unwrap(), StartupState::Clean);
+        assert!(store.record(record.id()).unwrap().is_some());
+    }
+
+    #[test]
+    fn receipt_prune_rolls_back_link_summary_and_deletion_together() {
+        use super::*;
+        use crate::storage::evaluation::tests::{bytes, rev};
+        let tmp = Temp::new();
+        let mut writer = tmp.store().begin().unwrap();
+        let payload = bytes();
+        let (hold, blob_receipt) = writer
+            .receive_blob_submission(
+                crate::id::blob_id(&payload),
+                payload.as_slice(),
+                120,
+                TemporaryLimits::default(),
+                None,
+                2,
+            )
+            .unwrap();
+        let revision = rev(&[], 14, "rollback");
+        writer
+            .receive_record_submission(&revision, Some((&blob_receipt.id, &blob_receipt.secret)))
+            .unwrap();
+        let before = logical_snapshot(&writer.store.conn);
+        writer
+            .store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_receipt_prune BEFORE DELETE ON submission_receipts
+             BEGIN SELECT RAISE(ABORT,'test'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            writer.prune_expired_receipts_at(hold.expires_at + RECEIPT_RETENTION_SECONDS, 1),
+            Err(StorageError::Sql(_))
+        ));
+        assert_eq!(logical_snapshot(&writer.store.conn), before);
+        assert!(writer.failed);
     }
 
     #[test]

@@ -2401,6 +2401,59 @@ fn issued_submission_token(output: Output) -> (String, zeroize::Zeroizing<String
 }
 
 #[test]
+fn receipt_prune_cli_recovers_expired_slots_and_requires_stopped_area() {
+    let temp = Temp::new();
+    let data = temp.data();
+    let record = fixture();
+    let mut writer = RecordStore::initialize(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.receive_record(&record).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_lngnb"))
+            .args(["admin", "receipt-prune", "--data-dir"])
+            .arg(&data)
+            .output()
+            .unwrap()
+    };
+    assert!(!run().status.success());
+    writer.finish().unwrap();
+    {
+        let conn = rusqlite::Connection::open(data.join("database.sqlite")).unwrap();
+        conn.execute("UPDATE submission_receipts SET received_at=0", [])
+            .unwrap();
+    }
+    for count in [1, 0] {
+        let out = run();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            format!("pruned_receipts: {count}")
+        );
+    }
+    let conn = rusqlite::Connection::open(data.join("database.sqlite")).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM quarantine_records", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM history WHERE new_state='submission_receipts_pruned_local_only'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn submission_token_cli_manages_scoped_credentials_across_sessions() {
     use lngnb::{id::Id, submission_token::Denial};
 
