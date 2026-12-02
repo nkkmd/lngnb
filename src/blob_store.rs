@@ -948,6 +948,9 @@ impl RecordWriter {
                 })
                 .unwrap_or_else(|| "explicit_local_blob_retention".into()),
         )?;
+        if old.is_none() {
+            managed_payload::retain_arriving_payload(&tx, id, length, self.store.limits)?;
+        }
         cleanup::cancel(
             &tx,
             &id.bytes,

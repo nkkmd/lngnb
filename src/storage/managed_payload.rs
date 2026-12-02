@@ -4,24 +4,21 @@ use super::*;
 /// 同じGenesis IDは署名bytesで一つのKnowledgeに束縛される。
 const DEFAULT_MANAGED_BYTES: u64 = 1024 * 1024 * 1024;
 
-struct VerifiedQuarantine {
+struct QuarantineCandidate {
     record: LocalRecord,
     genesis: Id,
     payload: Id,
     managed: bool,
+    payload_present: bool,
 }
 
 impl RecordStore {
-    fn verify_quarantine_candidate(
-        &self,
-        id: Id,
-        allow_unadopted: bool,
-    ) -> Result<Option<VerifiedQuarantine>> {
+    fn quarantine_candidate(&self, id: Id, admitting: bool) -> Result<Option<QuarantineCandidate>> {
         let Some(previous) = self
             .conn
             .query_row(
                 "SELECT managed_genesis FROM quarantine_records WHERE id=?1 AND (adopted=1 OR ?2)",
-                params![id.bytes, allow_unadopted],
+                params![id.bytes, admitting],
                 |row| row.get::<_, Option<[u8; 32]>>(0),
             )
             .optional()?
@@ -52,27 +49,28 @@ impl RecordStore {
         if record.check_genesis(&anchor).is_err() {
             return Ok(None);
         }
-        let Some((_, actual)) =
+        let actual =
             Self::verified_blob(&self.conn, &self.dir, self.limits.scan_blob_bytes, payload)?
-        else {
-            return Ok(None);
-        };
-        if actual != declared {
-            return Ok(None);
+                .map(|(_, length)| length);
+        match actual {
+            Some(length) if length == declared => (),
+            None if admitting && declared <= self.limits.max_blob_bytes => (),
+            _ => return Ok(None),
         }
         if previous.is_some_and(|prior| prior != genesis.bytes) {
             return Err(StorageError::Corrupt);
         }
-        Ok(Some(VerifiedQuarantine {
+        Ok(Some(QuarantineCandidate {
             record,
             genesis,
             payload,
             managed: previous.is_some(),
+            payload_present: actual.is_some(),
         }))
     }
 }
 
-impl VerifiedQuarantine {
+impl QuarantineCandidate {
     fn register_admission(
         &self,
         tx: &Transaction<'_>,
@@ -89,7 +87,7 @@ impl VerifiedQuarantine {
             .optional()?;
         match previous {
             Some(genesis) if genesis != self.genesis.bytes => return Err(StorageError::Corrupt),
-            Some(_) if self.managed => return Ok(()),
+            Some(_) if self.managed || !self.payload_present => return Ok(()),
             Some(_) => (),
             None => {
                 tx.execute(
@@ -110,37 +108,28 @@ impl VerifiedQuarantine {
     }
 
     fn manage(&self, tx: &Transaction<'_>, budget: SqlInspectionBudget, limit: u64) -> Result<()> {
-        if !self.managed {
-            let id = self.record.id();
-            advance(tx)?;
-            audit(
+        if !self.managed && self.payload_present {
+            mark_managed(
                 tx,
-                Some(&id.bytes),
-                "quarantined_payload",
-                "payload_managed_local_only",
-                &format!(
-                    "manage_payload:{}:{}",
-                    blobs::hex(&self.genesis.bytes),
-                    blobs::hex(&self.payload.bytes)
-                ),
+                self.record.id().bytes,
+                self.genesis.bytes,
+                self.payload.bytes,
             )?;
-            if tx.execute(
-                "UPDATE quarantine_records SET adopted=1,managed_genesis=?2,
-                   managed_generation=(SELECT generation FROM storage_state WHERE singleton=1)
-                 WHERE id=?1 AND managed_genesis IS NULL",
-                params![id.bytes, self.genesis.bytes],
-            )? != 1
-            {
-                return Err(StorageError::Corrupt);
-            }
         }
         let used: u64 = sql_inspection::run(tx, budget, || {
             Ok(tx.query_row(
-                "SELECT coalesce(sum(byte_length),0) FROM blobs WHERE id IN
-                 (SELECT payload_id FROM quarantine_records WHERE managed_genesis=?1
-                  UNION
-                  SELECT q.payload_id FROM quarantine_admissions a
-                  JOIN quarantine_records q ON q.id=a.record_id WHERE a.genesis_id=?1)",
+                "WITH managed(payload_id,declared_length) AS (
+                   SELECT payload_id,declared_length FROM quarantine_records WHERE managed_genesis=?1
+                   UNION ALL
+                   SELECT q.payload_id,q.declared_length FROM quarantine_admissions a
+                   JOIN quarantine_records q ON q.id=a.record_id WHERE a.genesis_id=?1
+                 )
+                 SELECT coalesce(sum(charge),0) FROM (
+                   SELECT max(m.declared_length) AS charge FROM managed m
+                   LEFT JOIN blobs b ON b.id=m.payload_id
+                   WHERE b.id IS NULL OR b.byte_length=m.declared_length
+                   GROUP BY m.payload_id
+                 )",
                 [self.genesis.bytes],
                 |row| row.get(0),
             )?)
@@ -150,6 +139,78 @@ impl VerifiedQuarantine {
         }
         Ok(())
     }
+}
+
+fn mark_managed(
+    tx: &Transaction<'_>,
+    record: [u8; 32],
+    genesis: [u8; 32],
+    payload: [u8; 32],
+) -> Result<()> {
+    advance(tx)?;
+    audit(
+        tx,
+        Some(&record),
+        "quarantined_payload",
+        "payload_managed_local_only",
+        &format!(
+            "manage_payload:{}:{}",
+            blobs::hex(&genesis),
+            blobs::hex(&payload)
+        ),
+    )?;
+    if tx.execute(
+        "UPDATE quarantine_records SET adopted=1,managed_genesis=?2,
+           managed_generation=(SELECT generation FROM storage_state WHERE singleton=1)
+         WHERE id=?1 AND managed_genesis IS NULL",
+        params![record, genesis],
+    )? != 1
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
+/// 受け入れ時に予約した本文を、真正なbytesの確定と同時に現在の管理範囲へ移す。
+pub(super) fn retain_arriving_payload(
+    tx: &Transaction<'_>,
+    payload: Id,
+    length: u64,
+    limits: Limits,
+) -> Result<()> {
+    let start = std::time::Instant::now();
+    let candidates = sql_inspection::run(tx, limits.sql_inspection, || {
+        let mut stmt = tx.prepare(
+            "SELECT q.id,a.genesis_id FROM quarantine_records q
+             JOIN quarantine_admissions a ON a.record_id=q.id
+             WHERE q.payload_id=?1 AND q.declared_length=?2 AND q.managed_genesis IS NULL
+               AND EXISTS (
+                 SELECT 1 FROM pin_changes p JOIN history h ON h.generation=p.generation
+                 JOIN storage_state s ON s.singleton=1 AND h.namespace=s.namespace
+                 WHERE p.new_genesis=a.genesis_id AND h.new_state='pin_saved_local_only'
+                   AND h.generation<=s.generation AND NOT EXISTS (
+                     SELECT 1 FROM history newer WHERE newer.target=h.target
+                     AND newer.new_state='pin_saved_local_only' AND newer.generation>h.generation
+                   )
+               )",
+        )?;
+        let mut rows = stmt.query(params![payload.bytes, length])?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next()? {
+            if candidates.len() as u64 >= limits.scan_records {
+                return Err(StorageError::BudgetExceeded);
+            }
+            candidates.push((row.get::<_, [u8; 32]>(0)?, row.get::<_, [u8; 32]>(1)?));
+        }
+        Ok(candidates)
+    })?;
+    for (record, genesis) in candidates {
+        if start.elapsed() >= limits.sql_inspection.elapsed {
+            return Err(StorageError::BudgetExceeded);
+        }
+        mark_managed(tx, record, genesis, payload.bytes)?;
+    }
+    Ok(())
 }
 
 impl RecordWriter {
@@ -164,7 +225,7 @@ impl RecordWriter {
         }
         let result = (|| {
             let tx = self.store.conn.unchecked_transaction()?;
-            let Some(candidate) = self.store.verify_quarantine_candidate(id, false)? else {
+            let Some(candidate) = self.store.quarantine_candidate(id, false)? else {
                 return Ok(false);
             };
             // 既に確定した管理参照の再照合では容量を加算しない。
@@ -187,7 +248,7 @@ impl RecordWriter {
         result
     }
 
-    /// 現在pinしている発行元の、本文照合に成功した隔離Revisionを通常保存へ受け入れる。
+    /// 現在pinしている発行元の隔離Revisionを受け入れ、未着の本文には宣言長を予約する。
     /// Noneは対象外、Someは通常保存済みを示す。評価・公開は別に確定する。
     pub fn admit_quarantined_revision(
         &mut self,
@@ -205,7 +266,7 @@ impl RecordWriter {
         }
         let result = (|| {
             // writerの排他を保持したまま、同じpinの下で本文検査から保存へ進む。
-            let Some(candidate) = self.store.verify_quarantine_candidate(id, true)? else {
+            let Some(candidate) = self.store.quarantine_candidate(id, true)? else {
                 return Ok(None);
             };
             let budget = self.store.limits.sql_inspection;
@@ -286,10 +347,6 @@ mod tests {
             None
         );
         w.save_pin(knowledge, Some(genesis.id()), "pin").unwrap();
-        assert_eq!(
-            w.admit_quarantined_revision(candidate.id(), None).unwrap(),
-            None
-        );
         w.stage_blob(
             blob_id(&bytes()),
             bytes().as_slice(),
@@ -331,6 +388,169 @@ mod tests {
             evaluation::tests::result(&evaluated, candidate.id()).validation,
             Validation::Pending
         );
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn late_payload_uses_shared_reservation_and_retains_receipt_privacy() {
+        let t = Temp::new();
+        let mut w = t.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        w.insert(&genesis).unwrap();
+        w.save_pin(knowledge, Some(genesis.id()), "pin").unwrap();
+        let first = rev(&[], 14, "first waiting");
+        let shared = rev(&[], 14, "shared reservation");
+        let wrong = rev(&[], 15, "wrong length");
+        let ticket = w.receive_record(&first).unwrap();
+        for record in [&shared, &wrong] {
+            w.receive_record(record).unwrap();
+        }
+        let before = logical_snapshot(&w.store.conn);
+        assert!(matches!(
+            w.admit_quarantined_revision(first.id(), Some(13)),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(logical_snapshot(&w.store.conn), before);
+        for record in [&first, &shared] {
+            assert_eq!(
+                w.admit_quarantined_revision(record.id(), Some(14)).unwrap(),
+                Some(true)
+            );
+        }
+        assert!(matches!(
+            w.admit_quarantined_revision(wrong.id(), Some(14)),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(
+            w.admit_quarantined_revision(wrong.id(), Some(15)).unwrap(),
+            Some(true)
+        );
+        let snapshot = w.revalidate(EvaluationLimits::default()).unwrap();
+        let state = evaluation::tests::result(&snapshot, first.id());
+        assert_eq!(state.validation, Validation::Valid);
+        assert_eq!(state.payload_status, Some(PayloadStatus::Missing));
+        w.finish().unwrap();
+
+        let mut w = RecordStore::open(&t.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let payload = bytes();
+        let id = blob_id(&payload);
+        let (_, blob_ticket) = w
+            .receive_blob_submission(
+                id,
+                payload.as_slice(),
+                60,
+                TemporaryLimits::default(),
+                None,
+                DEFAULT_MAX_RECEIPTS,
+            )
+            .unwrap();
+        let managed: u64 = w
+            .store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM quarantine_records WHERE managed_genesis=?1",
+                [genesis.id().bytes],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(managed, 2);
+        let snapshot = w.revalidate(EvaluationLimits::default()).unwrap();
+        let state = evaluation::tests::result(&snapshot, first.id());
+        assert_eq!(state.validation, Validation::Valid);
+        assert_eq!(state.payload_status, Some(PayloadStatus::Verified));
+        let state = evaluation::tests::result(&snapshot, wrong.id());
+        assert_eq!(state.validation, Validation::Invalid);
+        assert_eq!(state.reason, Some(Reason::DeclaredLengthMismatch));
+        for ticket in [&ticket, &blob_ticket] {
+            let status = w
+                .receipt_status(&ticket.id, &ticket.secret)
+                .unwrap()
+                .unwrap();
+            assert!(status.persisted);
+            assert!(status.linked_retention.is_none());
+        }
+        w.finish().unwrap();
+        drop(RecordStore::open(&t.data(), Limits::default()).unwrap());
+    }
+
+    #[test]
+    fn late_payload_and_receipt_roll_back_if_managed_reference_cannot_be_saved() {
+        let t = Temp::new();
+        let mut w = t.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let revision = rev(&[], 14, "atomic late arrival");
+        w.insert(&genesis).unwrap();
+        w.save_pin(knowledge, Some(genesis.id()), "pin").unwrap();
+        w.receive_record(&revision).unwrap();
+        assert_eq!(
+            w.admit_quarantined_revision(revision.id(), Some(14))
+                .unwrap(),
+            Some(true)
+        );
+        w.store.conn.execute_batch(
+            "CREATE TEMP TRIGGER deny_managed_reference BEFORE UPDATE OF managed_genesis ON quarantine_records
+             WHEN NEW.managed_genesis IS NOT NULL BEGIN SELECT RAISE(ABORT,'test'); END;",
+        ).unwrap();
+        let before = logical_snapshot(&w.store.conn);
+        let data = bytes();
+        let result = w.receive_blob_submission(
+            blob_id(&data),
+            data.as_slice(),
+            60,
+            TemporaryLimits::default(),
+            None,
+            DEFAULT_MAX_RECEIPTS,
+        );
+        assert!(matches!(result, Err(StorageError::Sql(_))));
+        assert_eq!(logical_snapshot(&w.store.conn), before);
+        assert!(w.failed);
+    }
+
+    #[test]
+    fn pin_release_before_arrival_keeps_payload_out_of_managed_scope() {
+        let t = Temp::new();
+        let mut w = t.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let revision = rev(&[], 14, "waiting across release");
+        w.insert(&genesis).unwrap();
+        w.save_pin(knowledge, Some(genesis.id()), "pin").unwrap();
+        w.receive_record(&revision).unwrap();
+        assert_eq!(
+            w.admit_quarantined_revision(revision.id(), Some(14))
+                .unwrap(),
+            Some(true)
+        );
+        w.save_pin(knowledge, None, "release").unwrap();
+        w.stage_blob(
+            blob_id(&bytes()),
+            bytes().as_slice(),
+            60,
+            TemporaryLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(usage(&w), 14);
+        w.save_pin(knowledge, Some(genesis.id()), "re-pin").unwrap();
+        assert_eq!(
+            w.admit_quarantined_revision(revision.id(), Some(14))
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(usage(&w), 0);
         w.finish().unwrap();
     }
 
