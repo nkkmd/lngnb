@@ -3,11 +3,11 @@ use super::AppError;
 use lngnb::{
     authoring_input,
     id::{Id, Kind},
-    record::LocalRecord,
+    record::{LocalRecord, PROFILE},
     storage::{
-        ManualPublicationChange,
+        ManualPublicationChange, StorageError,
         admin_transport::client,
-        management::{Receipt, admit_quarantined_stopped},
+        management::{Receipt, admit_quarantined_stopped, set_auto_publication_stopped},
     },
 };
 use std::{ffi::OsString, fmt, io::Write, path::PathBuf, time::Duration};
@@ -21,6 +21,12 @@ pub struct Command {
 enum Operation {
     Submit(PathBuf),
     AdmitQuarantined(Id),
+    AutoPublication {
+        knowledge: Id,
+        genesis: Id,
+        enabled: bool,
+        reason: String,
+    },
     Pin {
         knowledge: Id,
         genesis: Option<Id>,
@@ -40,6 +46,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     };
     if action == "admit-quarantined" {
         return parse_admission(rest);
+    }
+    if action == "auto-publication" {
+        return parse_auto_publication(rest);
     }
     if action == "pin" || action == "unpin" {
         return parse_pin(rest, action == "pin");
@@ -97,6 +106,60 @@ fn parse_admission(args: &[OsString]) -> Result<Command, AppError> {
     Ok(Command {
         data: data.ok_or_else(usage)?,
         operation: Operation::AdmitQuarantined(id.ok_or_else(usage)?),
+    })
+}
+
+fn parse_auto_publication(args: &[OsString]) -> Result<Command, AppError> {
+    let usage = || {
+        AppError::Usage(
+            "record auto-publication --data-dir PATH --knowledge-id ID --genesis-id ID --mode enable|disable --reason TEXT を指定してください",
+        )
+    };
+    if args.len() != 10 {
+        return Err(usage());
+    }
+    let (mut data, mut knowledge, mut genesis, mut enabled, mut reason) =
+        (None, None, None, None, None);
+    for pair in args.chunks_exact(2) {
+        let parse_id =
+            |kind| Id::parse(kind, pair[1].to_str().ok_or_else(usage)?).map_err(|_| usage());
+        match pair[0].to_str() {
+            Some("--data-dir") if data.is_none() && !pair[1].is_empty() => {
+                data = Some(PathBuf::from(&pair[1]));
+            }
+            Some("--knowledge-id") if knowledge.is_none() => {
+                knowledge = Some(parse_id(Kind::Knowledge)?);
+            }
+            Some("--genesis-id") if genesis.is_none() => {
+                genesis = Some(parse_id(Kind::Record)?);
+            }
+            Some("--mode") if enabled.is_none() => {
+                enabled = Some(match pair[1].to_str() {
+                    Some("enable") => true,
+                    Some("disable") => false,
+                    _ => return Err(usage()),
+                });
+            }
+            Some("--reason") if reason.is_none() => {
+                reason = Some(
+                    pair[1]
+                        .to_str()
+                        .filter(|value| !value.trim().is_empty() && value.len() <= 1024)
+                        .ok_or_else(usage)?
+                        .to_owned(),
+                );
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Ok(Command {
+        data: data.ok_or_else(usage)?,
+        operation: Operation::AutoPublication {
+            knowledge: knowledge.ok_or_else(usage)?,
+            genesis: genesis.ok_or_else(usage)?,
+            enabled: enabled.ok_or_else(usage)?,
+            reason: reason.ok_or_else(usage)?,
+        },
     })
 }
 
@@ -208,6 +271,8 @@ pub enum Error {
     Admission(lngnb::storage::StorageError),
     AdmissionIneligible,
     AdmissionOutput,
+    AutoPublication(StorageError),
+    AutoPublicationOutput,
     InvalidRecord,
     Pin(client::Error),
     PinTarget,
@@ -230,6 +295,12 @@ impl Error {
                 | Self::Approval(client::Error::OutcomeUnknown)
                 | Self::Pin(client::Error::OutcomeUnknown)
                 | Self::Admission(_)
+                | Self::AutoPublication(
+                    StorageError::Io(_)
+                        | StorageError::Sql(_)
+                        | StorageError::Corrupt
+                        | StorageError::UnresolvedFailure
+                )
         ) {
             3
         } else {
@@ -240,6 +311,12 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::AutoPublication(StorageError::InvalidAutoPublicationTarget) => "自動公開規則の有効化には、対象Knowledgeの現在のpinと同じGenesis IDを指定してください。",
+            Self::AutoPublication(error) => {
+                return write!(f, "自動公開規則の変更を確認できません（{error}）。保存状態を確認してください。");
+            }
+            Self::AutoPublicationOutput => "自動公開規則の保存と正常終了は確認できましたが、結果の出力に失敗しました。",
+
             Self::Admission(error) => {
                 return write!(f, "隔離Revisionの受け入れを確認できません（{error}）。保存状態を確認してください。");
             }
@@ -270,6 +347,27 @@ impl std::error::Error for Error {}
 pub fn run(command: Command, output: &mut impl Write) -> Result<(), Error> {
     let path = match command.operation {
         Operation::Submit(path) => path,
+        Operation::AutoPublication {
+            knowledge,
+            genesis,
+            enabled,
+            reason,
+        } => {
+            let result =
+                set_auto_publication_stopped(&command.data, knowledge, genesis, enabled, &reason)
+                    .map_err(Error::AutoPublication)?;
+            let generation = result
+                .active_generation
+                .map_or_else(|| "none".to_owned(), |n| n.to_string());
+            return writeln!(
+                output,
+                "profile_id: {PROFILE}\nknowledge_id: {knowledge}\ngenesis_id: {genesis}\nenabled: {enabled}\nchanged: {}\nrule_generation: {generation}",
+                result.changed,
+            )
+            .and_then(|()| output.flush())
+            .map_err(|_| Error::AutoPublicationOutput);
+        }
+
         Operation::AdmitQuarantined(id) => {
             let inserted = admit_quarantined_stopped(&command.data, id)
                 .map_err(Error::Admission)?

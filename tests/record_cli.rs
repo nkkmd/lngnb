@@ -3253,6 +3253,164 @@ fn blob_revision(payload: &[u8]) -> LocalRecord {
         .1 = Value::Int(payload.len() as i64);
     fixture_sign(body)
 }
+fn auto_publication_cli(
+    data: &Path,
+    knowledge: lngnb::id::Id,
+    genesis: lngnb::id::Id,
+    mode: &str,
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lngnb"))
+        .args(["record", "auto-publication", "--data-dir"])
+        .arg(data)
+        .arg("--knowledge-id")
+        .arg(knowledge.to_string())
+        .arg("--genesis-id")
+        .arg(genesis.to_string())
+        .args(["--mode", mode, "--reason", "test policy"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn auto_publication_cli_disables_before_evaluation_and_preserves_prior_approval() {
+    use lngnb::{
+        record::PROFILE,
+        storage::{DistributionGate, EvaluationLimits, RecordPublication},
+    };
+    let temp = Temp::new();
+    let data = temp.data();
+    let genesis = fixture();
+    let approved = blob_revision(b"approved before disable");
+    let waiting = blob_revision(b"received under the old generation");
+    let new = blob_revision(b"received under the new generation");
+    let knowledge = approved.revision_references().unwrap().knowledge_id;
+    let mut writer = RecordStore::initialize(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.insert(&genesis).unwrap();
+    writer
+        .save_pin(knowledge, Some(genesis.id()), "pin")
+        .unwrap();
+    writer.finish().unwrap();
+
+    let rule = |mode, changed| {
+        let out = auto_publication_cli(&data, knowledge, genesis.id(), mode);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result = String::from_utf8(out.stdout).unwrap();
+        assert!(result.contains(&format!("changed: {changed}")));
+        result
+            .lines()
+            .find_map(|line| line.strip_prefix("rule_generation: "))
+            .unwrap()
+            .to_owned()
+    };
+    let first = rule("enable", true);
+    assert_eq!(rule("enable", false), first);
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.insert(&approved).unwrap();
+    writer.revalidate(EvaluationLimits::default()).unwrap();
+    writer.insert(&waiting).unwrap(); // 未評価だが有効だった規則の世代を受信時に保存。
+    writer.finish().unwrap();
+
+    assert_eq!(rule("disable", true), "none");
+    assert_eq!(rule("disable", false), "none");
+    let second = rule("enable", true);
+    assert!(first.parse::<i64>().unwrap() < second.parse::<i64>().unwrap());
+
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(
+        store
+            .received_auto_publication_generation(&waiting)
+            .unwrap(),
+        first.parse().ok()
+    );
+    let mut writer = store.begin().unwrap();
+    writer.insert(&new).unwrap();
+    writer.revalidate(EvaluationLimits::default()).unwrap();
+    writer.finish().unwrap();
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(
+        store
+            .auto_publication_generation(PROFILE, knowledge, genesis.id())
+            .unwrap(),
+        second.parse().ok()
+    );
+    for (record, expected) in [
+        (&approved, RecordPublication::Public),
+        (&waiting, RecordPublication::Private),
+        (&new, RecordPublication::Public),
+        (&genesis, RecordPublication::Private),
+    ] {
+        assert_eq!(
+            store
+                .record_publication(record.id(), DistributionGate::Open)
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn auto_publication_cli_requires_normal_stopped_area_and_matching_pin() {
+    use lngnb::{record::PROFILE, storage::StartupState};
+    let temp = Temp::new();
+    let data = temp.data();
+    let genesis = fixture();
+    let knowledge = named_fixture("revision")
+        .revision_references()
+        .unwrap()
+        .knowledge_id;
+    let mut writer = RecordStore::initialize(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.insert(&genesis).unwrap();
+    let exit = |mode| {
+        auto_publication_cli(&data, knowledge, genesis.id(), mode)
+            .status
+            .code()
+    };
+    assert_eq!(exit("enable"), Some(1)); // 排他中
+    writer.finish().unwrap();
+    assert_eq!(exit("other"), Some(2));
+    assert_eq!(exit("enable"), Some(1)); // pinなし
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(store.startup_state().unwrap(), StartupState::Clean);
+    let mut writer = store.begin().unwrap();
+    writer
+        .save_pin(knowledge, Some(genesis.id()), "pin")
+        .unwrap();
+    writer
+        .save_auto_publication_rule(PROFILE, knowledge, genesis.id(), true, "enable")
+        .unwrap();
+    drop(writer); // 正常停止印を残さない。
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    let generation = store.generation().unwrap();
+    let active = store
+        .auto_publication_generation(PROFILE, knowledge, genesis.id())
+        .unwrap();
+    assert!(active.is_some());
+    drop(store);
+    assert_eq!(exit("disable"), Some(1));
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(store.startup_state().unwrap(), StartupState::NeedsReview);
+    assert_eq!(store.generation().unwrap(), generation);
+    assert_eq!(
+        store
+            .auto_publication_generation(PROFILE, knowledge, genesis.id())
+            .unwrap(),
+        active
+    );
+}
+
 #[test]
 fn admit_quarantined_cli_preserves_first_generation() {
     use lngnb::{
