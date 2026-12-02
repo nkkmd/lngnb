@@ -1,7 +1,7 @@
 //! 後続Revisionの自動公開規則と初回永続受信の来歴。仕様 §7.2.1。
 
 use super::*;
-use crate::record::{PROFILE, RecordKind};
+use crate::record::{PROFILE, RecordIdentity, RecordKind};
 
 fn active_generation(
     conn: &Connection,
@@ -73,6 +73,50 @@ pub(super) fn capture_first_receipt(tx: &Transaction<'_>, record: &LocalRecord) 
     Ok(())
 }
 
+fn received_generation(
+    conn: &Connection,
+    identity: RecordIdentity,
+    genesis: [u8; 32],
+) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT c.generation FROM revision_first_receipts r
+             JOIN auto_publication_changes c ON c.generation=r.rule_generation
+             WHERE r.record_id=?1 AND c.profile_id=?2 AND c.knowledge_id=?3
+               AND c.genesis_id=?4 AND c.enabled=1",
+            params![identity.id.bytes, PROFILE, identity.knowledge, genesis],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// 正常な評価確定でvalidとなるRevisionの資格を同じDBスナップショットで照合する。
+pub(super) fn apply_for_valid_revision(
+    store: &RecordStore,
+    tx: &Transaction<'_>,
+    identity: RecordIdentity,
+    genesis: [u8; 32],
+) -> Result<()> {
+    let Some(received) = received_generation(tx, identity, genesis)? else {
+        return Ok(());
+    };
+    if active_generation(tx, PROFILE, identity.knowledge, genesis)? != Some(received) {
+        return Ok(());
+    }
+    let knowledge = Id {
+        kind: Kind::Knowledge,
+        bytes: identity.knowledge,
+    };
+    let genesis = Id {
+        kind: Kind::Record,
+        bytes: genesis,
+    };
+    if store.saved_pin(knowledge)? == Some(genesis) {
+        publication::save_automatic_approval(tx, identity.id, knowledge, genesis, received)?;
+    }
+    Ok(())
+}
+
 impl RecordStore {
     /// 有効な規則の適用世代。未設定・無効化済みは手動承認。
     pub fn auto_publication_generation(
@@ -95,17 +139,7 @@ impl RecordStore {
             return Ok(None);
         }
         let genesis = record.genesis().map_err(|_| StorageError::Corrupt)?;
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT c.generation FROM revision_first_receipts r
-                 JOIN auto_publication_changes c ON c.generation=r.rule_generation
-                 WHERE r.record_id=?1 AND c.profile_id=?2 AND c.knowledge_id=?3
-                   AND c.genesis_id=?4 AND c.enabled=1",
-                params![identity.id.bytes, PROFILE, identity.knowledge, genesis],
-                |row| row.get(0),
-            )
-            .optional()?)
+        received_generation(&self.conn, identity, genesis)
     }
 }
 
@@ -315,6 +349,30 @@ mod tests {
             store.saved_publication_permission(first.id()).unwrap(),
             Some(SavedPublicationPermission::default())
         );
+        assert_eq!(
+            store
+                .record_publication(first.id(), DistributionGate::Open)
+                .unwrap(),
+            RecordPublication::Private
+        );
+        assert_eq!(
+            store
+                .record_publication(stopped.id(), DistributionGate::Open)
+                .unwrap(),
+            RecordPublication::Private
+        );
+        assert_eq!(
+            store
+                .record_publication(second.id(), DistributionGate::Open)
+                .unwrap(),
+            RecordPublication::Public
+        );
+        let applied: i64 = store.conn.query_row(
+            "SELECT rule_generation FROM publication_changes WHERE record_id=?1 AND decision='auto_public'",
+            [second.id().bytes],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(applied, second_generation);
     }
 
     #[test]
@@ -380,6 +438,195 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn pending_waits_and_automatic_approval_preserves_other_publication_decisions() {
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let (knowledge, genesis) = pinned(&mut writer);
+        let parent = rev(&[], 14, "missing parent");
+        let child = rev(&[parent.id()], 14, "waiting for parent");
+        let restricted = rev(&[], 14, "unconfirmed approval");
+        let revoked = rev(&[], 14, "revoked in current generation");
+        writer
+            .save_auto_publication_rule(PROFILE, knowledge, genesis, true, "enable")
+            .unwrap();
+        for record in [&child, &restricted, &revoked] {
+            writer.insert(record).unwrap();
+        }
+        writer
+            .save_manual_publication_change(
+                restricted.id(),
+                ManualPublicationChange::ApproveUntrusted,
+                "unconfirmed only",
+            )
+            .unwrap();
+        writer
+            .save_manual_publication_change(revoked.id(), ManualPublicationChange::Revoke, "stop")
+            .unwrap();
+        let restricted_permission = writer
+            .store
+            .saved_publication_permission(restricted.id())
+            .unwrap();
+        let stopped_permission = writer
+            .store
+            .saved_publication_permission(revoked.id())
+            .unwrap();
+        let pending = writer.revalidate(EvaluationLimits::default()).unwrap();
+        assert_eq!(
+            evaluation::tests::result(&pending, child.id()).validation,
+            Validation::Pending
+        );
+        assert_eq!(
+            writer
+                .store
+                .saved_publication_permission(child.id())
+                .unwrap(),
+            Some(SavedPublicationPermission::default())
+        );
+
+        // 未着本文のほか、非公開の根拠Genesisや親があっても子の許可は独立して扱う。
+        // 規則を有効にしたまま親を初受信するが、親には管理者が停止を指定する。
+        writer.insert(&parent).unwrap();
+        writer
+            .save_manual_publication_change(
+                parent.id(),
+                ManualPublicationChange::Revoke,
+                "private parent",
+            )
+            .unwrap();
+        writer.receive_record(&revoked).unwrap();
+        let valid = writer.revalidate(EvaluationLimits::default()).unwrap();
+        let child_result = evaluation::tests::result(&valid, child.id());
+        assert_eq!(child_result.validation, Validation::Valid);
+        assert_eq!(child_result.payload_status, Some(PayloadStatus::Missing));
+        let approved = writer
+            .store
+            .saved_publication_permission(child.id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved.permission, PublicationPermission::Public);
+        assert_eq!(
+            writer
+                .store
+                .saved_publication_permission(restricted.id())
+                .unwrap(),
+            restricted_permission
+        );
+        assert_eq!(
+            writer
+                .store
+                .saved_publication_permission(revoked.id())
+                .unwrap(),
+            stopped_permission
+        );
+        assert_eq!(
+            writer.store.saved_publication_permission(genesis).unwrap(),
+            Some(SavedPublicationPermission::default())
+        );
+
+        let mut sent = Vec::new();
+        assert!(
+            writer
+                .send_record(
+                    child.id(),
+                    DistributionGate::Open,
+                    PublicationPermission::Public,
+                    |bytes| {
+                        sent.extend_from_slice(bytes);
+                        Ok(())
+                    }
+                )
+                .unwrap()
+        );
+        assert_eq!(sent, child.bytes());
+        assert!(
+            !writer
+                .send_record(
+                    parent.id(),
+                    DistributionGate::Open,
+                    PublicationPermission::Public,
+                    |_| { panic!("parent publication needs its own approval") }
+                )
+                .unwrap()
+        );
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer
+            .save_auto_publication_rule(PROFILE, knowledge, genesis, false, "disable")
+            .unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        assert_eq!(
+            writer
+                .store
+                .saved_publication_permission(child.id())
+                .unwrap(),
+            Some(approved)
+        );
+        assert!(
+            writer
+                .send_record(
+                    child.id(),
+                    DistributionGate::Open,
+                    PublicationPermission::Public,
+                    |_| Ok(())
+                )
+                .unwrap()
+        );
+
+        writer
+            .save_manual_publication_change(child.id(), ManualPublicationChange::Revoke, "withdraw")
+            .unwrap();
+        writer.receive_record(&child).unwrap();
+        writer
+            .save_auto_publication_rule(PROFILE, knowledge, genesis, true, "re-enable")
+            .unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        assert!(
+            writer
+                .store
+                .saved_publication_permission(child.id())
+                .unwrap()
+                .unwrap()
+                .explicitly_stopped
+        );
+        assert!(
+            !writer
+                .send_record(
+                    child.id(),
+                    DistributionGate::Open,
+                    PublicationPermission::Public,
+                    |_| panic!("revoked")
+                )
+                .unwrap()
+        );
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn automatic_approval_failure_rolls_back_evaluation_and_disclosure() {
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let (knowledge, genesis) = pinned(&mut writer);
+        writer
+            .save_auto_publication_rule(PROFILE, knowledge, genesis, true, "enable")
+            .unwrap();
+        writer.insert(&rev(&[], 14, "atomic publication")).unwrap();
+        writer
+            .store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER deny_automatic_disclosure BEFORE INSERT ON disclosure_records
+             BEGIN SELECT RAISE(ABORT,'test'); END;",
+            )
+            .unwrap();
+        let before = logical_snapshot(&writer.store.conn);
+        assert!(matches!(
+            writer.revalidate(EvaluationLimits::default()),
+            Err(StorageError::Sql(_))
+        ));
+        assert_eq!(logical_snapshot(&writer.store.conn), before);
+        assert!(writer.failed);
     }
 
     #[test]

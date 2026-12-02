@@ -56,7 +56,7 @@ pub(in crate::storage) fn rev(parents: &[Id], length: u64, tag: &str) -> LocalRe
 pub(in crate::storage) fn bytes() -> Vec<u8> {
     unhex(fixture_data()["blob_hex"].as_str().unwrap())
 }
-pub(super) fn result(s: &EvaluationSnapshot, id: Id) -> &Assessment {
+pub(in crate::storage) fn result(s: &EvaluationSnapshot, id: Id) -> &Assessment {
     s.records.iter().find(|r| r.record_id == id).unwrap()
 }
 pub(in crate::storage) fn assert_state(
