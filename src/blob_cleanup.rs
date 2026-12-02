@@ -238,7 +238,7 @@ impl RecordWriter {
         if now < floor {
             return Err(StorageError::BudgetExceeded);
         }
-        let snapshot = protection::collect(&tx, budget.protection, start)?;
+        let snapshot = protection::collect(&tx, budget.protection, start, Some(id))?;
         let Some(target) = snapshot.blobs.iter().find(|b| b.blob_id == id) else {
             check()?;
             return Ok(CleanupDecision::Unregistered);

@@ -359,7 +359,7 @@ fn quota_ttl_and_kind_reject_before_reading_or_changing_state() {
     w.finish().unwrap();
 }
 #[test]
-fn temporary_quota_counts_unique_bodies_but_each_promise_and_all_expired_rows() {
+fn temporary_quota_counts_unique_bodies_and_each_live_promise() {
     let t = Temp::new();
     let mut w = t.store().begin().unwrap();
     w.store.limits.max_blob_bytes = 14;
@@ -368,21 +368,130 @@ fn temporary_quota_counts_unique_bodies_but_each_promise_and_all_expired_rows() 
         holds: 2,
     };
     let id = id::blob_id(&bytes());
-    w.stage_blob(id, Cursor::new(bytes()), 1, limits).unwrap();
-    w.stage_blob(id, Cursor::new(bytes()), 1, limits).unwrap();
+    w.stage_blob(id, Cursor::new(bytes()), 60, limits).unwrap();
+    w.stage_blob(id, Cursor::new(bytes()), 60, limits).unwrap();
     assert!(matches!(
-        w.stage_blob(id, NeverRead, 1, limits),
+        w.stage_blob(id, NeverRead, 60, limits),
         Err(StorageError::BudgetExceeded)
     ));
     let adjusted = TemporaryLimits { holds: 3, ..limits };
     assert!(matches!(
-        w.stage_blob(id::blob_id(b"x"), NeverRead, 1, adjusted),
+        w.stage_blob(id::blob_id(b"x"), NeverRead, 60, adjusted),
         Err(StorageError::BudgetExceeded)
     ));
     assert_eq!(count(&w.store, "blobs"), 1);
     assert_eq!(count(&w.store, "temporary_blob_holds"), 2);
     w.finish().unwrap();
 }
+#[test]
+fn expired_promise_releases_only_its_slot_and_preserves_receipt_across_restart() {
+    use crate::storage::{CleanupBudget, CleanupDecision};
+
+    let temp = Temp::new();
+    let store_limits = Limits {
+        max_blob_bytes: 3,
+        ..Limits::default()
+    };
+    let limits = TemporaryLimits { bytes: 3, holds: 1 };
+    let bytes = b"abc";
+    let blob = id::blob_id(bytes);
+    let mut writer = RecordStore::initialize(&temp.data(), store_limits)
+        .unwrap()
+        .begin()
+        .unwrap();
+    let submit = |writer: &mut RecordWriter, ttl| {
+        writer
+            .receive_open_blob(
+                blob,
+                bytes.as_slice(),
+                ttl,
+                limits,
+                OpenBlobBudget::new([127, 0, 0, 1].into()),
+                DEFAULT_MAX_RECEIPTS,
+            )
+            .unwrap()
+    };
+    let (first, receipt) = submit(&mut writer, 1);
+    let quota_at = |writer: &RecordWriter, now| {
+        temporary_budget(
+            &writer.store.conn,
+            blob,
+            3,
+            limits,
+            now,
+            store_limits.sql_inspection,
+        )
+    };
+    assert!(matches!(
+        quota_at(&writer, first.expires_at - 1),
+        Err(StorageError::BudgetExceeded)
+    ));
+    quota_at(&writer, first.expires_at).unwrap();
+    assert!(matches!(
+        temporary_budget(
+            &writer.store.conn,
+            blob,
+            3,
+            TemporaryLimits { holds: 2, ..limits },
+            first.created_at - 1,
+            store_limits.sql_inspection
+        ),
+        Err(StorageError::BudgetExceeded)
+    ));
+    writer.finish().unwrap();
+
+    // 実運用経路の受付は実時計を使う。上の境界確認は固定時点で行う。
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let mut writer = RecordStore::open(&temp.data(), store_limits)
+        .unwrap()
+        .begin()
+        .unwrap();
+    let before = writer
+        .receipt_status(&receipt.id, &receipt.secret)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        writer.stage_blob(id::blob_id(b"new"), NeverRead, 60, limits),
+        Err(StorageError::BudgetExceeded)
+    ));
+    let (second, new_receipt) = submit(&mut writer, 60);
+    assert_ne!(first.hold_id, second.hold_id);
+    assert_ne!(receipt.id, new_receipt.id);
+    assert!(matches!(
+        quota_at(&writer, second.created_at),
+        Err(StorageError::BudgetExceeded)
+    ));
+    let after = writer
+        .receipt_status(&receipt.id, &receipt.secret)
+        .unwrap()
+        .unwrap();
+    assert!(before.expired && before.persisted);
+    assert_eq!(after.object_id, blob);
+    assert_eq!(after.expires_at, before.expires_at);
+    assert_eq!(after.expired, before.expired);
+    assert_eq!(after.persisted, before.persisted);
+    assert_eq!(after.linked_retention, before.linked_retention);
+    assert_eq!(count(&writer.store, "temporary_blob_holds"), 2);
+    assert_eq!(count(&writer.store, "open_blob_charges"), 2);
+    assert_eq!(count(&writer.store, "blobs"), 1);
+    assert_eq!(
+        writer
+            .plan_blob_cleanup(
+                blob,
+                CleanupBudget {
+                    protection: ProtectionBudget {
+                        temporary_holds: 1,
+                        ..ProtectionBudget::default()
+                    },
+                    ..CleanupBudget::default()
+                }
+            )
+            .unwrap(),
+        CleanupDecision::Protected
+    );
+    writer.finish().unwrap();
+}
+
 #[test]
 fn protected_collection_budget_cannot_return_a_partial_temporary_set() {
     let t = Temp::new();
@@ -483,11 +592,40 @@ fn clock_rollback_rejects_new_promise_and_keeps_old_one() {
     let mut w = t.store().begin().unwrap();
     let a = stage(&mut w, &bytes(), 1);
     w.store.conn.execute_batch("DROP TRIGGER temporary_no_update; UPDATE temporary_blob_holds SET created_at=253402300790,expires_at=253402300799; UPDATE history SET reason='temporary_local_blob_promise:'||(SELECT lower(hex(hold_id)) FROM temporary_blob_holds)||':253402300790:253402300799' WHERE new_state='blob_staged_local_only';").unwrap();
-    assert!(
-        w.stage_blob(a.id, Cursor::new(bytes()), 1, TemporaryLimits::default())
-            .is_err()
-    );
+    let generation = w.store.generation().unwrap();
+    assert!(matches!(
+        w.stage_blob(a.id, NeverRead, 1, TemporaryLimits::default()),
+        Err(StorageError::BudgetExceeded)
+    ));
+    assert_eq!(w.store.generation().unwrap(), generation);
+    w.finish().unwrap();
+
+    let mut w = RecordStore::open(&t.data(), Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    // 先行検査を通過した後に時計が巻き戻った場合も、確定境界で拒否する。
+    let payload = b"interrupted promise";
+    let target = id::blob_id(payload);
+    let generation = w.store.generation().unwrap();
+    assert!(matches!(
+        w.put_with_hold(
+            target,
+            payload.as_slice(),
+            Hold::Temporary {
+                open: None,
+                receipt: None,
+                ttl: 1,
+                limits: TemporaryLimits::default(),
+                id: [9; 32],
+            }
+        ),
+        Err(StorageError::BudgetExceeded)
+    ));
+    assert_eq!(w.store.generation().unwrap(), generation);
     assert_eq!(count(&w.store, "temporary_blob_holds"), 1);
+    assert!(w.store.blob(a.id).unwrap().is_some());
+    assert!(w.store.blob(target).unwrap().is_none());
     assert!(matches!(w.finish(), Err(StorageError::UnresolvedFailure)));
 }
 #[test]
@@ -638,6 +776,7 @@ fn temporary_capacity_sql_budget_is_not_a_capacity_or_corruption_result() {
             id::blob_id(b"new capacity"),
             12,
             TemporaryLimits::default(),
+            unix_now().unwrap(),
             budget
         ),
         Err(StorageError::BudgetExceeded)
@@ -648,6 +787,7 @@ fn temporary_capacity_sql_budget_is_not_a_capacity_or_corruption_result() {
         id::blob_id(b"new capacity"),
         12,
         TemporaryLimits::default(),
+        unix_now().unwrap(),
         SqlInspectionBudget::default(),
     )
     .unwrap();

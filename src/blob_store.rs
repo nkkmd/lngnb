@@ -30,7 +30,7 @@ pub struct BlobStored {
     pub newly_retained: bool,
 }
 
-/// 内部仮保存の集合上限。期限切れも整理されるまでは枠と保護を消費する。
+/// 内部仮保存の上限。件数は存続中の約束、容量は隔離本文の実長を計上する。
 #[derive(Debug, Clone, Copy)]
 pub struct TemporaryLimits {
     pub bytes: u64,
@@ -93,10 +93,11 @@ fn temporary_budget(
     id: Id,
     length: u64,
     limits: TemporaryLimits,
+    now: i64,
     budget: SqlInspectionBudget,
 ) -> Result<()> {
     sql_inspection::run(conn, budget, || {
-        temporary_budget_inner(conn, id, length, limits)
+        temporary_budget_inner(conn, id, length, limits, now)
     })
 }
 fn temporary_budget_inner(
@@ -104,12 +105,24 @@ fn temporary_budget_inner(
     id: Id,
     length: u64,
     limits: TemporaryLimits,
+    now: i64,
 ) -> Result<()> {
-    let (count, size, present): (i64,i64,bool) = conn.query_row(
-        "SELECT (SELECT count(*) FROM temporary_blob_holds),coalesce((SELECT sum(byte_length) FROM quarantine_blob_usage),0),(EXISTS(SELECT 1 FROM quarantine_blob_usage WHERE id=?1) OR EXISTS(SELECT 1 FROM quarantine_records q JOIN blobs b ON b.id=q.payload_id WHERE b.id=?1 AND q.managed_genesis IS NOT NULL))",
-        [&id.bytes], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-    if count < 0 || size < 0 {
+    let (count, size, present, previous): (i64, i64, bool, i64) = conn.query_row(
+        "SELECT (SELECT count(*) FROM temporary_blob_holds WHERE expires_at>?2),
+                coalesce((SELECT sum(byte_length) FROM quarantine_blob_usage),0),
+                (EXISTS(SELECT 1 FROM quarantine_blob_usage WHERE id=?1)
+                    OR EXISTS(SELECT 1 FROM quarantine_records q JOIN blobs b ON b.id=q.payload_id
+                              WHERE b.id=?1 AND q.managed_genesis IS NOT NULL)),
+                (SELECT coalesce(max(created_at),0) FROM temporary_blob_holds)",
+        params![&id.bytes, now],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if count < 0 || size < 0 || previous < 0 {
         return Err(StorageError::Corrupt);
+    }
+    // 時計の巻戻り中は、過去に確定した受付時刻へ追いつくまで新規の約束を作らない。
+    if now < previous {
+        return Err(StorageError::BudgetExceeded);
     }
     if count as u64 >= limits.holds
         || (size as u64)
@@ -458,7 +471,7 @@ impl RecordWriter {
             .map(|(stored, _)| stored)
     }
     /// 検査・配置・期限付き約束・履歴を確定する内部経路。既定TTLは呼出し側で86400秒。
-    /// 全存続約束を保守的に数え、期限終了だけでは解放/削除しない。
+    /// 存続中の約束だけを件数に計上し、期限切れの来歴と本文はそのまま保全する。
     pub fn stage_blob(
         &mut self,
         id: Id,
@@ -576,6 +589,7 @@ impl RecordWriter {
             id,
             self.store.limits.max_blob_bytes,
             limits,
+            unix_now()?,
             self.store.limits.sql_inspection,
         )?;
         let hold_id = Id::random_knowledge()
@@ -850,24 +864,19 @@ impl RecordWriter {
                 limits,
                 id: hold_id,
             } => {
-                temporary_budget(&tx, id, length, limits, self.store.limits.sql_inspection)?;
                 let now = unix_now()?;
-                let previous: i64 =
-                    sql_inspection::run(&tx, self.store.limits.sql_inspection, || {
-                        Ok(tx.query_row(
-                            "SELECT coalesce(max(created_at),0) FROM temporary_blob_holds",
-                            [],
-                            |r| r.get(0),
-                        )?)
-                    })?;
+                temporary_budget(
+                    &tx,
+                    id,
+                    length,
+                    limits,
+                    now,
+                    self.store.limits.sql_inspection,
+                )?;
                 let expires = now
                     .checked_add(i64::try_from(ttl).map_err(|_| StorageError::BudgetExceeded)?)
                     .filter(|n| *n <= 253402300799)
                     .ok_or(StorageError::BudgetExceeded)?;
-                // 時計巻戻りで新しい約束を短くせず、既存台帳も更新しない。
-                if now < previous {
-                    return Err(StorageError::BudgetExceeded);
-                }
                 Some(TemporaryBlob {
                     id,
                     byte_length: length,

@@ -43,6 +43,7 @@ cargo test --locked --offline --lib storage::managed_payload::tests:: -- --test-
 cargo test --locked --offline --test record_cli admit_quarantined_cli_preserves_first_generation -- --exact --test-threads=1
 cargo test --locked --offline --test record_cli -- auto_publication_cli receipt_prune_cli blob_cleanup_cli --test-threads=1
 cargo test --locked --offline --lib storage::receipt::tests:: -- --test-threads=1
+cargo test --locked --offline --lib -- expired_promise_releases_only_its_slot cleanup_plan_checks_current_protection --test-threads=1
 cargo test --locked --offline --lib storage::blobs::tests::file_io_fault_points_never_create_durable_success -- --exact --test-threads=1
 cargo test --locked --offline --lib storage::blobs::tests::process_kill_between_placement_and_database_commit -- --exact --test-threads=1
 
