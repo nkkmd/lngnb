@@ -73,6 +73,42 @@ impl RecordStore {
 }
 
 impl VerifiedQuarantine {
+    fn register_admission(
+        &self,
+        tx: &Transaction<'_>,
+        budget: SqlInspectionBudget,
+        limit: u64,
+    ) -> Result<()> {
+        let id = self.record.id();
+        let previous: Option<[u8; 32]> = tx
+            .query_row(
+                "SELECT genesis_id FROM quarantine_admissions WHERE record_id=?1",
+                [id.bytes],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match previous {
+            Some(genesis) if genesis != self.genesis.bytes => return Err(StorageError::Corrupt),
+            Some(_) if self.managed => return Ok(()),
+            Some(_) => (),
+            None => {
+                tx.execute(
+                    "INSERT INTO quarantine_admissions(record_id,genesis_id) VALUES(?1,?2)",
+                    params![id.bytes, self.genesis.bytes],
+                )?;
+                advance(tx)?;
+                audit(
+                    tx,
+                    Some(&id.bytes),
+                    "admission_unrecorded",
+                    "stored_local_only",
+                    "register_quarantine_admission",
+                )?;
+            }
+        }
+        self.manage(tx, budget, limit)
+    }
+
     fn manage(&self, tx: &Transaction<'_>, budget: SqlInspectionBudget, limit: u64) -> Result<()> {
         if !self.managed {
             let id = self.record.id();
@@ -173,12 +209,22 @@ impl RecordWriter {
                 return Ok(None);
             };
             let budget = self.store.limits.sql_inspection;
+            let limit = byte_limit.unwrap_or(DEFAULT_MANAGED_BYTES);
+            if let Some(stored) = self.store.record(id)? {
+                if stored.bytes() != candidate.record.bytes() {
+                    return Err(StorageError::Corrupt);
+                }
+                let capacity = self.store.capacity()?;
+                if capacity.available <= capacity.reserved_floor.saturating_add(65536) {
+                    return Err(StorageError::Capacity);
+                }
+                let tx = self.store.conn.unchecked_transaction()?;
+                candidate.register_admission(&tx, budget, limit)?;
+                tx.commit()?;
+                return Ok(Some(false));
+            }
             self.insert_inner(&candidate.record, "admit_quarantined_revision", |tx| {
-                tx.execute(
-                    "INSERT INTO quarantine_admissions(record_id,genesis_id) VALUES(?1,?2)",
-                    params![id.bytes, candidate.genesis.bytes],
-                )?;
-                candidate.manage(tx, budget, byte_limit.unwrap_or(DEFAULT_MANAGED_BYTES))
+                candidate.register_admission(tx, budget, limit)
             })
             .map(Some)
         })();
@@ -344,6 +390,31 @@ mod tests {
             .begin()
             .unwrap();
         w.save_pin(knowledge, Some(genesis.id()), "repin").unwrap();
+        assert_eq!(usage(&w), 15);
+        let released = logical_snapshot(&w.store.conn);
+        assert!(matches!(
+            w.admit_quarantined_revision(second.id(), Some(14)),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(logical_snapshot(&w.store.conn), released);
+        assert_eq!(
+            w.admit_quarantined_revision(first.id(), Some(14)).unwrap(),
+            Some(false)
+        );
+        assert_eq!(usage(&w), 15); // 同じBlobを参照する隔離側のもう一件が残る。
+        assert_eq!(
+            w.admit_quarantined_revision(shared.id(), Some(14)).unwrap(),
+            Some(false)
+        );
+        assert_eq!(usage(&w), 1);
+        let admissions: u64 = w
+            .store
+            .conn
+            .query_row("SELECT count(*) FROM quarantine_admissions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(admissions, 2);
         let before = logical_snapshot(&w.store.conn);
         assert!(matches!(
             w.admit_quarantined_revision(second.id(), Some(14)),
