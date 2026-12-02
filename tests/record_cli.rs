@@ -230,7 +230,7 @@ impl Server {
     fn start(temp: &Temp) -> Self {
         Self::configured(temp, &[])
     }
-    fn configured(temp: &Temp, options: &[&str]) -> Self {
+    fn spawn(temp: &Temp, options: &[&str]) -> Self {
         let log = temp.0.join("server-output");
         let errors = temp.0.join("server-errors");
         let child = Command::new(env!("CARGO_BIN_EXE_lngnb"))
@@ -241,7 +241,10 @@ impl Server {
             .stderr(fs::File::create(&errors).unwrap())
             .spawn()
             .unwrap();
-        let mut server = Self { child, log, errors };
+        Self { child, log, errors }
+    }
+    fn configured(temp: &Temp, options: &[&str]) -> Self {
+        let mut server = Self::spawn(temp, options);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             if fs::read_to_string(&server.log).unwrap().contains('\n') {
@@ -1398,15 +1401,31 @@ fn foreground_https_stops_after_publication_revoke_save_failure() {
     let key = temp.0.join("server.key");
     generate_https_certificate(&cert, &key);
 
-    let record = fixture();
-    let id = record.id();
+    let genesis = fixture();
+    let id = genesis.id();
+    let fixture = fixture_data();
+    let knowledge = fixture["knowledge_id"].as_str().unwrap();
+    let payload = b"shared test payload";
+    let blob = lngnb::id::blob_id(payload);
+    let revision = parent_revision(&[], payload);
+    let other = parent_revision(&[revision.id()], payload);
+    let target = revision.id();
     let store = RecordStore::initialize(&temp.data(), Limits::default()).unwrap();
     let mut writer = store.begin().unwrap();
-    writer.insert(&record).unwrap();
+    for record in [&genesis, &revision, &other] {
+        writer.insert(record).unwrap();
+    }
+    writer.put_blob(blob, payload.as_slice()).unwrap();
     writer.revalidate(EvaluationLimits::default()).unwrap();
-    writer
-        .save_manual_publication_change(id, ManualPublicationChange::ApproveUntrusted, "test")
-        .unwrap();
+    for record in [&genesis, &revision] {
+        writer
+            .save_manual_publication_change(
+                record.id(),
+                ManualPublicationChange::ApproveUntrusted,
+                "test",
+            )
+            .unwrap();
+    }
     writer.finish().unwrap();
 
     let options = [
@@ -1433,16 +1452,48 @@ fn foreground_https_stops_after_publication_revoke_save_failure() {
         thread::sleep(Duration::from_millis(10));
     };
 
-    let mut client = verified_https_client(&cert, address);
-    write!(
-        client,
-        "GET /v1/records/{id}?scope=untrusted&genesis_id={id} HTTP/1.1\r\nHost: localhost\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = Vec::new();
-    client.read_to_end(&mut response).unwrap();
-    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert!(response.ends_with(record.bytes()));
+    let scope = format!("scope=untrusted&genesis_id={id}");
+    let get = |path: &str, query: &str| {
+        let mut client = verified_https_client(&cert, address);
+        write!(
+            client,
+            "GET {path}?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let body = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        response.split_off(body)
+    };
+    assert_eq!(
+        get(&format!("/v1/records/{target}"), &scope),
+        revision.bytes()
+    );
+    assert_eq!(get(&format!("/v1/blobs/{blob}"), &scope), payload);
+    let verification: serde_json::Value =
+        serde_json::from_slice(&get(&format!("/v1/records/{target}/verification"), &scope))
+            .unwrap();
+    assert_eq!(verification["record_id"], target.to_string());
+    assert_eq!(verification["payload_status"], "verified");
+    let path = format!("/v1/knowledge/{knowledge}/records");
+    let listing = format!("{scope}&page_size=1");
+    let first: serde_json::Value = serde_json::from_slice(&get(&path, &listing)).unwrap();
+    let continuation = format!(
+        "{listing}&snapshot_id={}&cursor={}",
+        first["snapshot_id"].as_str().unwrap(),
+        first["next_cursor"].as_str().unwrap(),
+    );
+    let last: serde_json::Value = serde_json::from_slice(&get(&path, &continuation)).unwrap();
+    assert_eq!(last["listing_complete"], true);
+    let mut actual = [
+        first["record_ids"][0].as_str().unwrap(),
+        last["record_ids"][0].as_str().unwrap(),
+    ];
+    actual.sort_unstable();
+    let mut expected = [id.to_string(), target.to_string()];
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
 
     // 停止履歴の追加後、同じtransactionの取消し行だけを失敗させる。
     let conn = rusqlite::Connection::open(temp.data().join("database.sqlite")).unwrap();
@@ -1456,7 +1507,7 @@ fn foreground_https_stops_after_publication_revoke_save_failure() {
         .args(["record", "revoke-publication", "--data-dir"])
         .arg(temp.data())
         .arg("--record-id")
-        .arg(id.to_string())
+        .arg(target.to_string())
         .args(["--reason", "test revoke failure"])
         .output()
         .unwrap();
@@ -1470,10 +1521,20 @@ fn foreground_https_stops_after_publication_revoke_save_failure() {
         std::io::ErrorKind::ConnectionRefused
     );
     assert_review(&temp, true);
+
+    let mut restart = Server::spawn(&temp, &options);
+    assert_eq!(restart.wait().code(), Some(3));
+    assert!(fs::read(&restart.log).unwrap().is_empty());
+    assert_review(&temp, true);
+
     let store = RecordStore::open(&temp.data(), Limits::default()).unwrap();
-    let permission = store.saved_publication_permission(id).unwrap().unwrap();
+    let permission = store.saved_publication_permission(target).unwrap().unwrap();
     assert_eq!(permission.permission, PublicationPermission::Untrusted);
     assert!(!permission.explicitly_stopped);
+    assert_eq!(
+        store.record(other.id()).unwrap().unwrap().bytes(),
+        other.bytes()
+    );
 }
 
 #[test]
