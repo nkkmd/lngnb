@@ -121,6 +121,7 @@ fn readable_path(path: &str) -> bool {
             let id = id
                 .strip_suffix("/records")
                 .or_else(|| id.strip_suffix("/resolve"))
+                .or_else(|| id.strip_suffix("/genesis-candidates"))
                 .unwrap_or(id);
             Id::parse(Kind::Knowledge, id).is_ok()
         })

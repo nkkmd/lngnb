@@ -1066,6 +1066,27 @@ fn route_record(
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
     };
+    if let Some(raw) = path
+        .strip_prefix("/v1/knowledge/")
+        .and_then(|path| path.strip_suffix("/genesis-candidates"))
+    {
+        use crate::storage::listing::Page;
+        if method != "GET" {
+            send(405, JSON, METHOD_NOT_ALLOWED, None)?;
+        } else if let Some((listing, token, cursor)) = parse_candidate_listing(raw, query) {
+            match writer.candidate_page(listing, token, cursor, gate) {
+                Ok(Page::Available(body)) => send(200, JSON, body.as_bytes(), None)?,
+                Ok(Page::Invalid) => send(409, JSON, SNAPSHOT_INVALID, None)?,
+                Ok(Page::Hidden) => send(404, JSON, KNOWLEDGE_UNAVAILABLE, None)?,
+                Err(StorageError::BudgetExceeded) => send(503, JSON, POLICY_LIMIT, None)?,
+                Err(StorageError::RandomUnavailable) => send(503, JSON, STORAGE_UNAVAILABLE, None)?,
+                Err(error) => return Err(error),
+            }
+        } else {
+            send(400, JSON, INVALID, None)?;
+        }
+        return Ok(true);
+    }
     let listing_path = path
         .strip_prefix("/v1/knowledge/")
         .and_then(|p| p.strip_suffix("/records"));
@@ -1334,28 +1355,21 @@ type ListingRequest = (
     Option<[u8; 32]>,
 );
 
-fn parse_listing(path_id: Option<&str>, query: Option<&str>) -> Option<ListingRequest> {
-    use crate::storage::listing::{Listing, parse_token};
+type Pagination = (usize, Option<[u8; 32]>, Option<[u8; 32]>);
+
+fn listing_fields(query: &str) -> Option<std::collections::BTreeMap<&str, String>> {
     let mut fields = std::collections::BTreeMap::new();
-    for param in query?.split('&') {
+    for param in query.split('&') {
         let (key, raw) = param.split_once('=')?;
         if fields.insert(key, decode_value(raw)?).is_some() {
             return None;
         }
     }
-    let query_id = fields.remove("knowledge_id");
-    let knowledge = Id::parse(Kind::Knowledge, path_id.xor(query_id.as_deref())?).ok()?;
-    let genesis = Id::parse(Kind::Record, &fields.remove("genesis_id")?).ok()?;
-    let untrusted = match fields.remove("scope").as_deref().unwrap_or("public") {
-        "public" => false,
-        "untrusted" => true,
-        _ => return None,
-    };
-    let with_payloads = match fields.remove("mode").as_deref().unwrap_or("metadata") {
-        "metadata" => false,
-        "with_payloads" => true,
-        _ => return None,
-    };
+    Some(fields)
+}
+
+fn parse_pagination(mut fields: std::collections::BTreeMap<&str, String>) -> Option<Pagination> {
+    use crate::storage::listing::parse_token;
     let page_size = match fields.remove("page_size") {
         None => 100,
         Some(raw) => {
@@ -1377,6 +1391,50 @@ fn parse_listing(path_id: Option<&str>, query: Option<&str>) -> Option<ListingRe
     if !fields.is_empty() || cursor.is_some() && token.is_none() {
         return None;
     }
+    Some((page_size, token, cursor))
+}
+
+type CandidateRequest = (
+    crate::storage::listing::CandidateListing,
+    Option<[u8; 32]>,
+    Option<[u8; 32]>,
+);
+
+fn parse_candidate_listing(raw: &str, query: Option<&str>) -> Option<CandidateRequest> {
+    use crate::storage::listing::CandidateListing;
+    let knowledge = Id::parse(Kind::Knowledge, raw).ok()?;
+    let fields = match query {
+        Some(query) => listing_fields(query)?,
+        None => std::collections::BTreeMap::new(),
+    };
+    let (page_size, token, cursor) = parse_pagination(fields)?;
+    Some((
+        CandidateListing {
+            knowledge,
+            page_size,
+        },
+        token,
+        cursor,
+    ))
+}
+
+fn parse_listing(path_id: Option<&str>, query: Option<&str>) -> Option<ListingRequest> {
+    use crate::storage::listing::Listing;
+    let mut fields = listing_fields(query?)?;
+    let query_id = fields.remove("knowledge_id");
+    let knowledge = Id::parse(Kind::Knowledge, path_id.xor(query_id.as_deref())?).ok()?;
+    let genesis = Id::parse(Kind::Record, &fields.remove("genesis_id")?).ok()?;
+    let untrusted = match fields.remove("scope").as_deref().unwrap_or("public") {
+        "public" => false,
+        "untrusted" => true,
+        _ => return None,
+    };
+    let with_payloads = match fields.remove("mode").as_deref().unwrap_or("metadata") {
+        "metadata" => false,
+        "with_payloads" => true,
+        _ => return None,
+    };
+    let (page_size, token, cursor) = parse_pagination(fields)?;
     Some((
         Listing {
             knowledge,
