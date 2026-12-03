@@ -187,6 +187,8 @@ pub struct FixedRecordHttpsListener {
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
     host: Option<HttpsHost>,
+    interruptible_blob_send: bool,
+    pending_blob: Option<PendingHttpsBlob>,
 }
 
 impl FixedRecordHttpsListener {
@@ -212,6 +214,8 @@ impl FixedRecordHttpsListener {
             pending_payload_due: Instant::now(),
             config: Arc::new(config),
             host,
+            interruptible_blob_send: false,
+            pending_blob: None,
         })
     }
 
@@ -231,6 +235,19 @@ impl FixedRecordHttpsListener {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    /// 管理要求と交互に処理する前面サーバー向けの送信方式を選ぶ。
+    pub fn enable_interruptible_blob_send(&mut self) {
+        self.interruptible_blob_send = true;
+    }
+
+    pub fn blob_send_pending(&self) -> bool {
+        self.pending_blob.is_some()
+    }
+
+    pub fn interrupt_blob_send(&mut self) {
+        self.pending_blob = None;
     }
 
     /// 検証済みの設定を新しい接続に適用する。
@@ -304,6 +321,12 @@ impl FixedRecordHttpsListener {
         deadline: Instant,
         records: u64,
     ) -> Result<(), StorageError> {
+        if let Some(mut pending) = self.pending_blob.take() {
+            if !pending.advance()? {
+                self.pending_blob = Some(pending);
+            }
+            return Ok(());
+        }
         self.refresh_due(writer, records, deadline)?;
         let (socket, peer) = match self.listener.accept() {
             Ok(pair) => pair,
@@ -322,6 +345,7 @@ impl FixedRecordHttpsListener {
         }
 
         let mut stream = rustls::StreamOwned::new(connection, socket);
+        let mut deferred_blob = None;
         let response = serve_request(
             writer,
             gate,
@@ -331,17 +355,75 @@ impl FixedRecordHttpsListener {
             Some(HttpsRequest {
                 host: self.host.as_ref(),
                 record_put: self.record_put,
+                deferred_blob: self.interruptible_blob_send.then_some(&mut deferred_blob),
                 blob_put: self
                     .blob_put_mode
                     .map(|mode| (mode, peer.ip(), &mut self.refresh_after_put)),
             }),
         );
+        if let Some((file, length)) = deferred_blob {
+            response?;
+            stream.sock.socket.set_nonblocking(true)?;
+            stream
+                .conn
+                .writer()
+                .write_all(blob_response_head(length).as_bytes())?;
+            self.pending_blob = Some(PendingHttpsBlob {
+                stream,
+                file,
+                remaining_bytes: length,
+                closing: false,
+            });
+            return Ok(());
+        }
         stream.conn.send_close_notify();
         // 応答送信後の切断は保存セッションの失敗にしない。
         let _ = stream.flush();
         self.refresh_due(writer, records, deadline)?;
         self.adopt_pending_payload(writer, gate, deadline)?;
         response.map(|_| ())
+    }
+}
+
+struct PendingHttpsBlob {
+    stream: rustls::StreamOwned<rustls::ServerConnection, DeadlineTcp>,
+    file: std::fs::File,
+    remaining_bytes: u64,
+    closing: bool,
+}
+
+impl PendingHttpsBlob {
+    /// 一巡の処理量を制限し、次の管理要求を確認できるようにする。
+    fn advance(&mut self) -> io::Result<bool> {
+        let mut buffer = [0; 16 * 1024];
+        for _ in 0..16 {
+            remaining(self.stream.sock.deadline)?;
+            if self.stream.conn.wants_write() {
+                match self.stream.conn.write_tls(&mut self.stream.sock.socket) {
+                    Ok(0) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(connection_error(error)),
+                }
+                if self.stream.conn.wants_write() {
+                    continue;
+                }
+            }
+            if self.closing {
+                return Ok(true);
+            }
+            if self.remaining_bytes == 0 {
+                self.stream.conn.send_close_notify();
+                self.closing = true;
+                continue;
+            }
+            let count = self.remaining_bytes.min(buffer.len() as u64) as usize;
+            self.file.read_exact(&mut buffer[..count])?;
+            self.stream.conn.writer().write_all(&buffer[..count])?;
+            self.remaining_bytes -= count as u64;
+        }
+        Ok(false)
     }
 }
 
@@ -439,6 +521,7 @@ pub fn serve_fixed_record_connection(
 struct HttpsRequest<'a> {
     host: Option<&'a HttpsHost>,
     record_put: bool,
+    deferred_blob: Option<&'a mut Option<(std::fs::File, u64)>>,
     blob_put: Option<(BlobPutMode, std::net::IpAddr, &'a mut Option<Instant>)>,
 }
 
@@ -451,8 +534,15 @@ fn serve_request(
     https: Option<HttpsRequest<'_>>,
 ) -> Result<bool, StorageError> {
     let is_https = https.is_some();
-    let (expected_host, record_put, mut blob_put) = https
-        .map(|request| (request.host, request.record_put, request.blob_put))
+    let (expected_host, record_put, mut blob_put, deferred_blob) = https
+        .map(|request| {
+            (
+                request.host,
+                request.record_put,
+                request.blob_put,
+                request.deferred_blob,
+            )
+        })
         .unwrap_or_default();
     let mut reader = BufReader::new(stream);
     let head = read_request_head_from(&mut reader, read_deadline, |stream| {
@@ -579,6 +669,10 @@ fn serve_request(
                 let limit = std::num::NonZeroU32::new(100).unwrap();
                 match writer.prepare_public_blob(id, gate, scope, limit) {
                     Ok(Some((mut file, length))) => {
+                        if let Some(deferred) = deferred_blob {
+                            *deferred = Some((file, length));
+                            return Ok(true);
+                        }
                         write_blob(stream, write_deadline, &mut file, length)?;
                         return Ok(true);
                     }
@@ -936,18 +1030,21 @@ fn write_response_with_headers(
     stream.flush()
 }
 
+fn blob_response_head(length: u64) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment\r\nX-Content-Type-Options: nosniff\r\n\
+         Content-Length: {length}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    )
+}
+
 fn write_blob(
     stream: &mut impl RequestStream,
     deadline: Instant,
     file: &mut impl Read,
     mut length: u64,
 ) -> io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
-         Content-Disposition: attachment\r\nX-Content-Type-Options: nosniff\r\n\
-         Content-Length: {length}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
-    );
-    write_before(stream, deadline, head.as_bytes())?;
+    write_before(stream, deadline, blob_response_head(length).as_bytes())?;
     let mut buffer = [0; 16 * 1024];
     while length > 0 {
         remaining(deadline)?;

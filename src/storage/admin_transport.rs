@@ -371,13 +371,23 @@ impl Connection<'_> {
         reason: &str,
         change: ManualPublicationChange,
     ) -> std::result::Result<bool, RecordError> {
+        self.change_publication_with(id, reason, change, || {})
+    }
+
+    fn change_publication_with(
+        &mut self,
+        id: crate::id::Id,
+        reason: &str,
+        change: ManualPublicationChange,
+        interrupt_send: impl FnOnce(),
+    ) -> std::result::Result<bool, RecordError> {
         if !self.complete || self.sent || self.publication_handled {
             return Err(RecordError::Transport(Error::InvalidFrame));
         }
         self.publication_handled = true;
         match &mut self.listener.access {
             Access::Write(writer) => writer
-                .save_publication_change(id, change, reason, self.uid)
+                .save_publication_change_with(id, change, reason, self.uid, interrupt_send)
                 .map_err(RecordError::Storage),
             Access::Inspect(_) => Err(RecordError::ReadOnly),
         }
@@ -389,7 +399,7 @@ impl Connection<'_> {
             return Err(RecordError::ReadOnly);
         }
         let bytes = self.receive().map_err(RecordError::Transport)?;
-        self.commit_record(&bytes)
+        self.commit_record(&bytes, || {})
     }
     /// 要求の最初のbyte前に閉じた接続だけは診断用の無操作として区別する。
     /// 部分frame・不正Record・保存/応答失敗は成功へ読み替えない。
@@ -400,10 +410,17 @@ impl Connection<'_> {
         let Some(bytes) = self.receive_optional().map_err(RecordError::Transport)? else {
             return Ok(None);
         };
-        self.commit_record(&bytes).map(Some)
+        self.commit_record(&bytes, || {}).map(Some)
     }
     /// 認証済み管理接続で一件の要求を処理する。
     pub fn serve_request(&mut self) -> std::result::Result<(), RecordError> {
+        self.serve_request_with_interrupt(|| {})
+    }
+
+    pub fn serve_request_with_interrupt(
+        &mut self,
+        interrupt_send: impl FnOnce(),
+    ) -> std::result::Result<(), RecordError> {
         if !matches!(self.listener.access, Access::Write(_)) {
             return Err(RecordError::ReadOnly);
         }
@@ -411,7 +428,7 @@ impl Connection<'_> {
             return Ok(());
         };
         if let Some(request) = bytes.strip_prefix(PIN_TAG) {
-            return self.serve_pin(request);
+            return self.serve_pin(request, interrupt_send);
         }
         let Some((change, request)) = [
             ManualPublicationChange::Revoke,
@@ -424,7 +441,7 @@ impl Connection<'_> {
                 .strip_prefix(publication_wire(change).0)
                 .map(|request| (change, request))
         }) else {
-            return self.commit_record(&bytes).map(|_| ());
+            return self.commit_record(&bytes, interrupt_send).map(|_| ());
         };
         let invalid = RecordError::Transport(Error::InvalidFrame);
         let (id, reason) = request.split_at_checked(32).ok_or(invalid)?;
@@ -438,12 +455,16 @@ impl Connection<'_> {
                 .try_into()
                 .map_err(|_| RecordError::Transport(Error::InvalidFrame))?,
         };
-        let committed = self.change_publication(id, reason, change)?;
+        let committed = self.change_publication_with(id, reason, change, interrupt_send)?;
         self.send(&publication_reply(id, committed, change))
             .map_err(RecordError::Transport)
     }
 
-    fn serve_pin(&mut self, request: &[u8]) -> std::result::Result<(), RecordError> {
+    fn serve_pin(
+        &mut self,
+        request: &[u8],
+        interrupt_send: impl FnOnce(),
+    ) -> std::result::Result<(), RecordError> {
         use crate::id::{Id, Kind};
         let invalid = || RecordError::Transport(Error::InvalidFrame);
         let (target, reason) = request.split_at_checked(65).ok_or_else(invalid)?;
@@ -467,6 +488,7 @@ impl Connection<'_> {
         let Access::Write(writer) = &mut self.listener.access else {
             return Err(RecordError::ReadOnly);
         };
+        interrupt_send();
         let status = match writer.save_pin_change(knowledge, genesis, reason, Some(self.uid)) {
             Ok(changed) => u8::from(changed),
             Err(StorageError::InvalidPinTarget) => 2,
@@ -479,8 +501,13 @@ impl Connection<'_> {
         self.send(&reply).map_err(RecordError::Transport)
     }
 
-    fn commit_record(&mut self, bytes: &[u8]) -> std::result::Result<Receipt, RecordError> {
+    fn commit_record(
+        &mut self,
+        bytes: &[u8],
+        interrupt_send: impl FnOnce(),
+    ) -> std::result::Result<Receipt, RecordError> {
         let request = RecordRequest::check(bytes).map_err(RecordError::Invalid)?;
+        interrupt_send();
         let receipt = match &mut self.listener.access {
             Access::Write(writer) => request.submit(writer).map_err(RecordError::Storage)?,
             _ => return Err(RecordError::ReadOnly),

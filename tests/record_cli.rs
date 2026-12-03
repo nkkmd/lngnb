@@ -1402,7 +1402,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
 }
 
 #[test]
-fn foreground_https_revoke_waits_for_stalled_blob_send_deadline() {
+fn foreground_https_revoke_interrupts_stalled_blob_send() {
     use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::time::Instant;
@@ -1479,6 +1479,7 @@ fn foreground_https_revoke_waits_for_stalled_blob_send_deadline() {
     reader.read_exact(&mut received).unwrap();
 
     // Keep the receive window small and stop reading until the management request finishes.
+    let revoke_start = Instant::now();
     let revoke = Command::new(env!("CARGO_BIN_EXE_lngnb"))
         .args(["record", "revoke-publication", "--data-dir"])
         .arg(temp.data())
@@ -1493,7 +1494,12 @@ fn foreground_https_revoke_waits_for_stalled_blob_send_deadline() {
         String::from_utf8_lossy(&revoke.stderr)
     );
 
-    // The old connection can still contain bytes that were handed off before the timeout.
+    assert!(
+        revoke_start.elapsed() < Duration::from_millis(1500),
+        "revocation waited for the HTTPS send deadline"
+    );
+
+    // The old connection can still contain bytes handed off before revocation.
     if let Err(error) = reader.read_to_end(&mut received) {
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof, "{error}");
     }
