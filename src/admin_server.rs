@@ -372,11 +372,8 @@ fn serve(
     let mut https = https_options
         .map(|options| {
             let config = lngnb::server_tls::load_server_config(&options.cert, &options.key)?;
-            let mut listener = FixedRecordHttpsListener::bind(
-                options.address,
-                config,
-                options.host.clone(),
-            )?;
+            let mut listener =
+                FixedRecordHttpsListener::bind(options.address, config, options.host.clone())?;
             listener.enable_interruptible_blob_send();
             if let Some(mode) = options.blob_put_mode {
                 if options.record_put {
@@ -544,7 +541,8 @@ fn serve(
         }
         let ipc_wait = if https
             .as_ref()
-            .is_some_and(FixedRecordHttpsListener::blob_send_pending) {
+            .is_some_and(FixedRecordHttpsListener::blob_send_pending)
+        {
             Duration::from_millis(5)
         } else {
             Duration::from_millis(100)
