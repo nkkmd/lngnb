@@ -15,6 +15,9 @@ use std::{
     path::{Component, Path},
 };
 
+mod get_rate;
+
+pub const MAX_GET_RATE: u16 = 4096;
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
 pub const SCHEMA_VERSION: i64 = 37;
 const DB: &str = "database.sqlite";
@@ -552,6 +555,8 @@ pub struct Limits {
     pub scan_blob_files: u64,
     pub scan_blob_bytes: u64,
     pub max_blob_bytes: u64,
+    pub get_per_second: u16,
+    pub get_per_source_per_second: u16,
     pub session_blobs: u64,
     pub session_records: u64,
     pub session_bytes: u64,
@@ -570,6 +575,8 @@ impl Default for Limits {
             scan_blob_files: 10_000,
             scan_blob_bytes: 64 * 1024 * 1024,
             max_blob_bytes: 16 * 1024 * 1024,
+            get_per_second: 100,
+            get_per_source_per_second: 20,
             session_blobs: 10_000,
             session_records: 10_000,
             session_bytes: 64 * 1024 * 1024,
@@ -580,7 +587,9 @@ impl Default for Limits {
 }
 impl Limits {
     fn check(self) -> Result<Self> {
-        if self.sql_inspection.callbacks == 0
+        if !(1..=MAX_GET_RATE).contains(&self.get_per_second)
+            || !(1..=MAX_GET_RATE).contains(&self.get_per_source_per_second)
+            || self.sql_inspection.callbacks == 0
             || self.sql_inspection.elapsed.is_zero()
             || self.scan_records == 0
             || self.scan_bytes == 0
@@ -1102,6 +1111,7 @@ pub struct RecordWriter {
     candidate_listings: Vec<listing::CandidateSnapshot>,
     open_clock: (Option<i64>, std::time::Instant),
     rate_clock: submission_rate::RateClock,
+    get_rate: get_rate::GetRate,
     records: u64,
     bytes: u64,
     reserved: u64,
@@ -1114,6 +1124,15 @@ pub struct RecordWriter {
     cleanup_cancel_pause: Option<bool>,
 }
 impl RecordWriter {
+    pub(crate) fn admit_public_get(&mut self, source: std::net::IpAddr) -> bool {
+        self.get_rate.admit(
+            source,
+            std::time::Instant::now(),
+            self.store.limits.get_per_second as usize,
+            self.store.limits.get_per_source_per_second as usize,
+        )
+    }
+
     fn new(store: RecordStore) -> Self {
         Self {
             store,
@@ -1124,6 +1143,7 @@ impl RecordWriter {
             candidate_listings: Vec::new(),
             open_clock: (None, std::time::Instant::now()),
             rate_clock: submission_rate::RateClock::default(),
+            get_rate: get_rate::GetRate::default(),
             records: 0,
             bytes: 0,
             reserved: 0,

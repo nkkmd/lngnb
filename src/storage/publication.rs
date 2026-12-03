@@ -1650,6 +1650,61 @@ mod tests {
     }
 
     #[test]
+    fn public_get_limit_is_shared_between_listeners() {
+        use crate::fixed_record_http::FixedRecordLoopbackListener;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::{Duration, Instant};
+
+        let temp = Temp::new();
+        let store = RecordStore::initialize(
+            &temp.data(),
+            Limits {
+                get_per_source_per_second: 1,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        let mut writer = store.begin().unwrap();
+        let mut first = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let mut second = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let connect = |listener: &FixedRecordLoopbackListener, forwarded: &str| {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            write!(
+                client,
+                "GET /v1/info HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {forwarded}\r\n\r\n"
+            )
+            .unwrap();
+            client
+        };
+        let mut allowed = connect(&first, "192.0.2.1");
+        let mut refused = connect(&second, "192.0.2.2");
+        for listener in [&mut first, &mut second] {
+            assert_eq!(
+                listener
+                    .serve_ready(
+                        &mut writer,
+                        DistributionGate::Open,
+                        Instant::now() + Duration::from_secs(2),
+                    )
+                    .unwrap(),
+                Some(true)
+            );
+        }
+        let mut response = String::new();
+        allowed.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        response.clear();
+        refused.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 429 "));
+        assert!(response.contains("Retry-After: 1\r\n"));
+        writer.finish().unwrap();
+    }
+
+    #[test]
     fn fixed_http_connection_reads_and_sends_a_record() {
         use crate::fixed_record_http::FixedRecordLoopbackListener;
         use std::io::{Read, Write};

@@ -79,6 +79,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let mut reference = None;
     let mut record = None;
     let mut dev_http_listen = None;
+    let mut get_per_second = None;
+    let mut get_per_source_per_second = None;
     let mut https_listen = None;
     let mut https_cert = None;
     let mut https_key = None;
@@ -127,6 +129,14 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
                 );
             }
             Some("--data-dir") if data.is_none() => data = Some(PathBuf::from(value)),
+            Some("--get-per-second") if action == "serve" && get_per_second.is_none() => {
+                get_per_second = Some(get_rate(value).ok_or_else(usage)?);
+            }
+            Some("--get-per-source-per-second")
+                if action == "serve" && get_per_source_per_second.is_none() =>
+            {
+                get_per_source_per_second = Some(get_rate(value).ok_or_else(usage)?);
+            }
             Some("--dev-http-listen") if action == "serve" && dev_http_listen.is_none() => {
                 dev_http_listen = Some(
                     value
@@ -309,6 +319,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         } else {
             Action::Serve(Overrides {
                 dev_http_listen,
+                get_per_second,
+                get_per_source_per_second,
                 timeout_ms: timeout,
                 max_new_records: records,
                 max_diagnostic_records: diagnostic_records,
@@ -505,6 +517,13 @@ fn parse_submission_token(action: &OsString, rest: &[OsString]) -> Result<Comman
         action: Action::SubmissionToken(change),
         https: None,
     })
+}
+
+fn get_rate(value: &OsString) -> Option<u16> {
+    let rate = u16::try_from(number(value)?).ok()?;
+    (1..=lngnb::storage::MAX_GET_RATE)
+        .contains(&rate)
+        .then_some(rate)
 }
 
 fn number(value: &OsString) -> Option<u64> {
@@ -921,6 +940,45 @@ mod tests {
     }
 
     #[test]
+    fn public_get_limits_accept_only_bounded_serve_values() {
+        let parse_args =
+            |args: &[&str]| parse(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        let options = parse_args(&[
+            "serve",
+            "--data-dir",
+            "data",
+            "--get-per-second",
+            "200",
+            "--get-per-source-per-second",
+            "30",
+        ])
+        .unwrap();
+        let Action::Serve(options) = options.action else {
+            panic!("serve");
+        };
+        assert_eq!(options.get_per_second, Some(200));
+        assert_eq!(options.get_per_source_per_second, Some(30));
+        for setting in ["--get-per-second", "--get-per-source-per-second"] {
+            for value in ["0", "4097", "unlimited"] {
+                assert!(parse_args(&["serve", "--data-dir", "data", setting, value]).is_err());
+            }
+            assert!(parse_args(&["status", "--data-dir", "data", setting, "100"]).is_err());
+            assert!(
+                parse_args(&[
+                    "serve",
+                    "--data-dir",
+                    "data",
+                    setting,
+                    "100",
+                    setting,
+                    "200"
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn public_base_sets_https_host_and_rejects_inconsistent_options() {
         let args = [
             "serve",
@@ -1130,6 +1188,8 @@ mod tests {
             command.action,
             Action::Serve(Overrides {
                 dev_http_listen: None,
+                get_per_second: None,
+                get_per_source_per_second: None,
                 timeout_ms: Some(500),
                 max_new_records: Some(1),
                 max_diagnostic_records: Some(7),
