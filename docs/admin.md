@@ -141,7 +141,9 @@ lngnb admin receipt-prune --data-dir /path/to/data
 試験用のローカル待受けには `127.0.0.1:0` を指定でき、実際のアドレスは起動時の出力で確認できます。
 秘密鍵は実効UIDの所有とし、グループとその他の権限を外します。証明書と鍵の読込みや照合に失敗すると起動を拒否します。
 
-起動引数に `--https-blob-put open` を明示すると、そのHTTPS待受けで `PUT /v1/blobs/{blob_id}` を受け付けます。本文は `application/octet-stream`、Content-Length 必須です。Origin付き要求、分割転送、Expect、部分転送は受け付けません。TCP接続元ごとの回数と容量を計上し、仮保存と受付票の確定後に202を返します。受付票の秘密は最初の応答で受け取ってください。到着・転送失敗で公開判定が再評価待ちになった場合は稼働中の診断件数上限と処理期限内で再評価します。予算・空き容量不足時は5秒以上空けて再試行し、待機中の新規Blob投稿には503を返します。オプション省略時はHTTPSで投稿を受け付けません。
+HTTPS待受けは既定で閲覧専用です。投稿を受け付けるには、管理者が `--https-put restricted` を指定します。Blobだけを受け付ける場合は `--https-blob-put restricted` を指定します。匿名投稿を許可する場合は、同じオプションで `open` を指定します。
+
+起動引数に `--https-blob-put open` を明示すると、そのHTTPS待受けで `PUT /v1/blobs/{blob_id}` を受け付けます。本文は `application/octet-stream`、Content-Length 必須です。Origin付き要求、分割転送、Expect、部分転送は受け付けません。TCP接続元ごとの回数と容量を計上し、仮保存と受付票の確定後に202を返します。受付票の秘密は最初の応答で受け取ってください。到着・転送失敗で公開判定が再評価待ちになった場合は稼働中の診断件数上限と処理期限内で再評価します。予算・空き容量不足時は5秒以上空けて再試行し、待機中の新規Blob投稿には503を返します。
 
 RestrictedのBlob投稿は `--https-blob-put restricted` で有効にします。送信時に `Authorization: Bearer <submission_token>` を付けます。Knowledge範囲が指定されたトークンでは `LNGNB-Knowledge-ID` も必須です。トークンが欠落・不正・未知・失効済み・期限切れの場合は401、許可されたKnowledgeを指定しない場合は403を返します。有効な資格での投稿はトークンごとに毎分60回、全体で毎分300回に制限し、超過時は429を返します。本文の形式、仮保存、受付票はOpenと共通です。モードはHTTPS待受けごとに一つ指定します。
 
