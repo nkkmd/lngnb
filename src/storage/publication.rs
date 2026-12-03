@@ -1029,6 +1029,17 @@ impl RecordWriter {
         reason: &str,
         uid: u32,
     ) -> Result<bool> {
+        self.save_publication_change_with(id, change, reason, uid, || {})
+    }
+
+    pub(super) fn save_publication_change_with(
+        &mut self,
+        id: Id,
+        change: ManualPublicationChange,
+        reason: &str,
+        uid: u32,
+        interrupt_send: impl FnOnce(),
+    ) -> Result<bool> {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
         }
@@ -1052,6 +1063,7 @@ impl RecordWriter {
                 )
             {
                 self.publication_block = Some(id);
+                interrupt_send();
             }
             let capacity = self.store.capacity()?;
             if capacity.available <= capacity.reserved_floor.saturating_add(65536) {
