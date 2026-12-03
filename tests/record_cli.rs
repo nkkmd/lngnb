@@ -352,12 +352,32 @@ fn foreground_server_probes_submits_stops_and_restarts_without_losing_records() 
 
 #[test]
 fn foreground_server_serves_loopback_http_and_admin_ipc() {
+    use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Instant;
 
     let temp = Temp::new();
-    drop(RecordStore::initialize(&temp.data(), Limits::default()).unwrap());
+    let genesis = fixture();
+    let payload = vec![0x5a; 300 * 1024];
+    let blob = lngnb::id::blob_id(&payload);
+    let revision = parent_revision(&[], &payload);
+    let store = RecordStore::initialize(&temp.data(), Limits::default()).unwrap();
+    let mut writer = store.begin().unwrap();
+    writer.insert(&genesis).unwrap();
+    writer.insert(&revision).unwrap();
+    writer.put_blob(blob, payload.as_slice()).unwrap();
+    writer.revalidate(EvaluationLimits::default()).unwrap();
+    for record in [&genesis, &revision] {
+        writer
+            .save_manual_publication_change(
+                record.id(),
+                ManualPublicationChange::ApproveUntrusted,
+                "test",
+            )
+            .unwrap();
+    }
+    writer.finish().unwrap();
     let mut server = Server::configured(&temp, &["--dev-http-listen", "127.0.0.1:0"]);
     let deadline = Instant::now() + Duration::from_secs(5);
     let address: SocketAddr = loop {
@@ -384,6 +404,23 @@ fn foreground_server_serves_loopback_http_and_admin_ipc() {
     let mut response = Vec::new();
     http.read_to_end(&mut response).unwrap();
     assert!(response.starts_with(b"HTTP/1.1 404 "));
+    let mut http = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
+    http.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        http,
+        "GET /v1/blobs/{blob}?scope=untrusted&genesis_id={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        genesis.id(),
+    )
+    .unwrap();
+    response.clear();
+    http.read_to_end(&mut response).unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let header_end = response
+        .windows(4)
+        .position(|chunk| chunk == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    assert_eq!(&response[header_end..], payload.as_slice());
     assert!(probe_cli(&temp.data()).status.success());
 
     server.signal("-TERM");
@@ -1402,11 +1439,12 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
 }
 
 #[test]
-fn https_publication_revoke_discards_prepared_record_and_state_responses() {
-    use lngnb::fixed_record_http::FixedRecordHttpsListener;
+fn https_and_loopback_publication_revoke_discards_prepared_record_and_state_responses() {
+    use lngnb::fixed_record_http::{FixedRecordHttpsListener, FixedRecordLoopbackListener};
     use lngnb::storage::admin_transport::Listener;
     use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
     use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpStream;
     use std::time::Instant;
 
     let temp = Temp::new();
@@ -1431,6 +1469,9 @@ fn https_publication_revoke_discards_prepared_record_and_state_responses() {
     .unwrap();
     https.enable_interruptible_response_send();
     let address = https.local_addr().unwrap();
+    let mut http = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+    http.enable_interruptible_response_send();
+    let http_address = http.local_addr().unwrap();
     for (index, path) in paths.iter().enumerate() {
         let store = if index == 0 {
             RecordStore::initialize(&temp.data(), Limits::default()).unwrap()
@@ -1466,6 +1507,16 @@ fn https_publication_revoke_discards_prepared_record_and_state_responses() {
             .unwrap();
         assert!(https.response_send_pending(), "{path}");
 
+        let mut http_client = TcpStream::connect(http_address).unwrap();
+        http_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        http_client.write_all(request.as_bytes()).unwrap();
+        listener
+            .serve_loopback_http(&mut http, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(http.response_send_pending(), "{path}");
+
         let data_dir = temp.data();
         let revoke = thread::spawn(move || {
             Command::new(env!("CARGO_BIN_EXE_lngnb"))
@@ -1480,7 +1531,10 @@ fn https_publication_revoke_discards_prepared_record_and_state_responses() {
         listener
             .accept_for(Duration::from_secs(2))
             .unwrap()
-            .serve_request_with_interrupt(|| https.interrupt_response_send())
+            .serve_request_with_interrupt(|| {
+                https.interrupt_response_send();
+                http.interrupt_response_send();
+            })
             .unwrap();
         let revoked = revoke.join().unwrap();
         assert!(
@@ -1490,6 +1544,21 @@ fn https_publication_revoke_discards_prepared_record_and_state_responses() {
         );
         assert!(!https.response_send_pending());
         assert!(first.join().unwrap().is_empty(), "{path}");
+        assert!(!http.response_send_pending());
+        let mut response = Vec::new();
+        http_client.read_to_end(&mut response).unwrap();
+        assert!(response.is_empty(), "{path}");
+
+        let mut http_client = TcpStream::connect(http_address).unwrap();
+        http_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        http_client.write_all(request.as_bytes()).unwrap();
+        listener
+            .serve_loopback_http(&mut http, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        http_client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
 
         let mut client = verified_https_client(&cert, address);
         let next = thread::spawn(move || {
