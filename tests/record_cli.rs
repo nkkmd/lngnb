@@ -1402,6 +1402,115 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
 }
 
 #[test]
+fn https_publication_revoke_discards_prepared_record_and_state_responses() {
+    use lngnb::fixed_record_http::FixedRecordHttpsListener;
+    use lngnb::storage::admin_transport::Listener;
+    use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
+    use std::io::{ErrorKind, Read, Write};
+    use std::time::Instant;
+
+    let temp = Temp::new();
+    let cert = temp.0.join("server.crt");
+    let key = temp.0.join("server.key");
+    generate_https_certificate(&cert, &key);
+    let record = fixture();
+    let id = record.id();
+    let data = fixture_data();
+    let knowledge = data["knowledge_id"].as_str().unwrap();
+    let paths = [
+        format!("/v1/records/{id}"),
+        format!("/v1/records/{id}/verification"),
+        format!("/v1/knowledge/{knowledge}/resolve"),
+        format!("/v1/knowledge/{knowledge}/records"),
+    ];
+    let mut https = FixedRecordHttpsListener::bind(
+        ([127, 0, 0, 1], 0).into(),
+        lngnb::server_tls::load_server_config(&cert, &key).unwrap(),
+        None,
+    )
+    .unwrap();
+    https.enable_interruptible_response_send();
+    let address = https.local_addr().unwrap();
+    for (index, path) in paths.iter().enumerate() {
+        let store = if index == 0 {
+            RecordStore::initialize(&temp.data(), Limits::default()).unwrap()
+        } else {
+            RecordStore::open(&temp.data(), Limits::default()).unwrap()
+        };
+        let mut writer = store.begin().unwrap();
+        if index == 0 {
+            writer.insert(&record).unwrap();
+            writer.revalidate(EvaluationLimits::default()).unwrap();
+        }
+        writer
+            .save_manual_publication_change(id, ManualPublicationChange::ApproveUntrusted, "test")
+            .unwrap();
+        let mut listener =
+            Listener::bind_writer(writer, lngnb::cbor::MAX_RECORD, Duration::from_secs(3)).unwrap();
+
+        let request = format!(
+            "GET {path}?scope=untrusted&genesis_id={id} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        );
+        let mut client = verified_https_client(&cert, address);
+        let first_request = request.clone();
+        let first = thread::spawn(move || {
+            client.write_all(first_request.as_bytes()).unwrap();
+            let mut received = Vec::new();
+            if let Err(error) = client.read_to_end(&mut received) {
+                assert_eq!(error.kind(), ErrorKind::UnexpectedEof, "{error}");
+            }
+            received
+        });
+        listener
+            .serve_https(&mut https, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(https.response_send_pending(), "{path}");
+
+        let data_dir = temp.data();
+        let revoke = thread::spawn(move || {
+            Command::new(env!("CARGO_BIN_EXE_lngnb"))
+                .args(["record", "revoke-publication", "--data-dir"])
+                .arg(data_dir)
+                .arg("--record-id")
+                .arg(id.to_string())
+                .args(["--reason", "revoke prepared response"])
+                .output()
+                .unwrap()
+        });
+        listener
+            .accept_for(Duration::from_secs(2))
+            .unwrap()
+            .serve_request_with_interrupt(|| https.interrupt_response_send())
+            .unwrap();
+        let revoked = revoke.join().unwrap();
+        assert!(
+            revoked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&revoked.stderr)
+        );
+        assert!(!https.response_send_pending());
+        assert!(first.join().unwrap().is_empty(), "{path}");
+
+        let mut client = verified_https_client(&cert, address);
+        let next = thread::spawn(move || {
+            client.write_all(request.as_bytes()).unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).unwrap();
+            response
+        });
+        listener
+            .serve_https(&mut https, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            next.join()
+                .unwrap()
+                .starts_with(b"HTTP/1.1 404 Not Found\r\n")
+        );
+        listener.close_writer().unwrap().finish().unwrap();
+    }
+}
+
+#[test]
 fn foreground_https_revoke_interrupts_stalled_blob_send() {
     use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};

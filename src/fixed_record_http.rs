@@ -187,8 +187,8 @@ pub struct FixedRecordHttpsListener {
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
     host: Option<HttpsHost>,
-    interruptible_blob_send: bool,
-    pending_blob: Option<PendingHttpsBlob>,
+    interruptible_response_send: bool,
+    pending_response: Option<PendingHttpsResponse>,
 }
 
 impl FixedRecordHttpsListener {
@@ -214,8 +214,8 @@ impl FixedRecordHttpsListener {
             pending_payload_due: Instant::now(),
             config: Arc::new(config),
             host,
-            interruptible_blob_send: false,
-            pending_blob: None,
+            interruptible_response_send: false,
+            pending_response: None,
         })
     }
 
@@ -238,16 +238,16 @@ impl FixedRecordHttpsListener {
     }
 
     /// 管理要求と交互に処理する前面サーバー向けの送信方式を選ぶ。
-    pub fn enable_interruptible_blob_send(&mut self) {
-        self.interruptible_blob_send = true;
+    pub fn enable_interruptible_response_send(&mut self) {
+        self.interruptible_response_send = true;
     }
 
-    pub fn blob_send_pending(&self) -> bool {
-        self.pending_blob.is_some()
+    pub fn response_send_pending(&self) -> bool {
+        self.pending_response.is_some()
     }
 
-    pub fn interrupt_blob_send(&mut self) {
-        self.pending_blob = None;
+    pub fn interrupt_response_send(&mut self) {
+        self.pending_response = None;
     }
 
     /// 検証済みの設定を新しい接続に適用する。
@@ -321,9 +321,9 @@ impl FixedRecordHttpsListener {
         deadline: Instant,
         records: u64,
     ) -> Result<(), StorageError> {
-        if let Some(mut pending) = self.pending_blob.take() {
+        if let Some(mut pending) = self.pending_response.take() {
             if !pending.advance()? {
-                self.pending_blob = Some(pending);
+                self.pending_response = Some(pending);
             }
             return Ok(());
         }
@@ -345,7 +345,7 @@ impl FixedRecordHttpsListener {
         }
 
         let mut stream = rustls::StreamOwned::new(connection, socket);
-        let mut deferred_blob = None;
+        let mut deferred_response = None;
         let response = serve_request(
             writer,
             gate,
@@ -355,23 +355,21 @@ impl FixedRecordHttpsListener {
             Some(HttpsRequest {
                 host: self.host.as_ref(),
                 record_put: self.record_put,
-                deferred_blob: self.interruptible_blob_send.then_some(&mut deferred_blob),
+                deferred_response: self
+                    .interruptible_response_send
+                    .then_some(&mut deferred_response),
                 blob_put: self
                     .blob_put_mode
                     .map(|mode| (mode, peer.ip(), &mut self.refresh_after_put)),
             }),
         );
-        if let Some((file, length)) = deferred_blob {
+        if let Some(prepared) = deferred_response {
             response?;
             stream.sock.socket.set_nonblocking(true)?;
-            stream
-                .conn
-                .writer()
-                .write_all(blob_response_head(length).as_bytes())?;
-            self.pending_blob = Some(PendingHttpsBlob {
+            stream.conn.writer().write_all(prepared.head.as_bytes())?;
+            self.pending_response = Some(PendingHttpsResponse {
                 stream,
-                file,
-                remaining_bytes: length,
+                body: prepared.body,
                 closing: false,
             });
             return Ok(());
@@ -385,14 +383,37 @@ impl FixedRecordHttpsListener {
     }
 }
 
-struct PendingHttpsBlob {
+struct PreparedHttpsResponse {
+    head: String,
+    body: PreparedHttpsBody,
+}
+
+enum PreparedHttpsBody {
+    Bytes(io::Cursor<Vec<u8>>),
+    Blob { file: std::fs::File, remaining: u64 },
+}
+
+impl PreparedHttpsBody {
+    fn read_chunk(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Bytes(bytes) => bytes.read(buffer),
+            Self::Blob { file, remaining } => {
+                let count = (*remaining).min(buffer.len() as u64) as usize;
+                file.read_exact(&mut buffer[..count])?;
+                *remaining -= count as u64;
+                Ok(count)
+            }
+        }
+    }
+}
+
+struct PendingHttpsResponse {
     stream: rustls::StreamOwned<rustls::ServerConnection, DeadlineTcp>,
-    file: std::fs::File,
-    remaining_bytes: u64,
+    body: PreparedHttpsBody,
     closing: bool,
 }
 
-impl PendingHttpsBlob {
+impl PendingHttpsResponse {
     /// 一巡の処理量を制限し、次の管理要求を確認できるようにする。
     fn advance(&mut self) -> io::Result<bool> {
         let mut buffer = [0; 16 * 1024];
@@ -413,15 +434,13 @@ impl PendingHttpsBlob {
             if self.closing {
                 return Ok(true);
             }
-            if self.remaining_bytes == 0 {
+            let count = self.body.read_chunk(&mut buffer)?;
+            if count == 0 {
                 self.stream.conn.send_close_notify();
                 self.closing = true;
-                continue;
+            } else {
+                self.stream.conn.writer().write_all(&buffer[..count])?;
             }
-            let count = self.remaining_bytes.min(buffer.len() as u64) as usize;
-            self.file.read_exact(&mut buffer[..count])?;
-            self.stream.conn.writer().write_all(&buffer[..count])?;
-            self.remaining_bytes -= count as u64;
         }
         Ok(false)
     }
@@ -521,7 +540,7 @@ pub fn serve_fixed_record_connection(
 struct HttpsRequest<'a> {
     host: Option<&'a HttpsHost>,
     record_put: bool,
-    deferred_blob: Option<&'a mut Option<(std::fs::File, u64)>>,
+    deferred_response: Option<&'a mut Option<PreparedHttpsResponse>>,
     blob_put: Option<(BlobPutMode, std::net::IpAddr, &'a mut Option<Instant>)>,
 }
 
@@ -534,13 +553,13 @@ fn serve_request(
     https: Option<HttpsRequest<'_>>,
 ) -> Result<bool, StorageError> {
     let is_https = https.is_some();
-    let (expected_host, record_put, mut blob_put, deferred_blob) = https
+    let (expected_host, record_put, mut blob_put, deferred_response) = https
         .map(|request| {
             (
                 request.host,
                 request.record_put,
                 request.blob_put,
-                request.deferred_blob,
+                request.deferred_response,
             )
         })
         .unwrap_or_default();
@@ -669,8 +688,14 @@ fn serve_request(
                 let limit = std::num::NonZeroU32::new(100).unwrap();
                 match writer.prepare_public_blob(id, gate, scope, limit) {
                     Ok(Some((mut file, length))) => {
-                        if let Some(deferred) = deferred_blob {
-                            *deferred = Some((file, length));
+                        if let Some(deferred) = deferred_response {
+                            *deferred = Some(PreparedHttpsResponse {
+                                head: blob_response_head(length),
+                                body: PreparedHttpsBody::Blob {
+                                    file,
+                                    remaining: length,
+                                },
+                            });
                             return Ok(true);
                         }
                         write_blob(stream, write_deadline, &mut file, length)?;
@@ -705,6 +730,7 @@ fn serve_request(
         target,
         *reader.get_mut(),
         write_deadline,
+        deferred_response,
     )
 }
 
@@ -952,7 +978,7 @@ pub fn send_fixed_record_response(
     stream: &mut TcpStream,
     deadline: Instant,
 ) -> Result<bool, StorageError> {
-    send_record_http(writer, gate, method, target, stream, deadline)
+    send_record_http(writer, gate, method, target, stream, deadline, None)
 }
 
 fn send_record_http(
@@ -962,6 +988,7 @@ fn send_record_http(
     target: &str,
     stream: &mut impl RequestStream,
     deadline: Instant,
+    deferred_response: Option<&mut Option<PreparedHttpsResponse>>,
 ) -> Result<bool, StorageError> {
     route_record(
         writer,
@@ -973,7 +1000,16 @@ fn send_record_http(
             "LNGNB-State-Namespace: {}\r\nLNGNB-State-Generation: {}\r\nLNGNB-State-Scope: {}\r\nLNGNB-Knowledge-ID: {}\r\nLNGNB-Genesis-ID: {}\r\n",
             s.namespace, s.generation, s.scope, s.knowledge, s.genesis
         )).unwrap_or_default();
-            write_response_with_headers(stream, deadline, method, status, mime, bytes, &headers)
+            if let Some(deferred) = deferred_response.filter(|_| status == 200) {
+                remaining(deadline)?;
+                *deferred = Some(PreparedHttpsResponse {
+                    head: response_head(status, mime, bytes.len(), &headers)?,
+                    body: PreparedHttpsBody::Bytes(io::Cursor::new(bytes.to_vec())),
+                });
+                Ok(())
+            } else {
+                write_response_with_headers(stream, deadline, method, status, mime, bytes, &headers)
+            }
         },
     )
 }
@@ -998,6 +1034,20 @@ fn write_response_with_headers(
     bytes: &[u8],
     headers: &str,
 ) -> io::Result<()> {
+    let head = response_head(status, content_type, bytes.len(), headers)?;
+    write_before(stream, deadline, head.as_bytes())?;
+    if method != "HEAD" {
+        write_before(stream, deadline, bytes)?;
+    }
+    stream.flush()
+}
+
+fn response_head(
+    status: u16,
+    content_type: &str,
+    length: usize,
+    headers: &str,
+) -> io::Result<String> {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -1018,16 +1068,10 @@ fn write_response_with_headers(
     } else {
         ""
     };
-    let head = format!(
+    Ok(format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n\
-         Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{allow}{headers}\r\n",
-        bytes.len()
-    );
-    write_before(stream, deadline, head.as_bytes())?;
-    if method != "HEAD" {
-        write_before(stream, deadline, bytes)?;
-    }
-    stream.flush()
+         Content-Length: {length}\r\nConnection: close\r\nCache-Control: no-store\r\n{allow}{headers}\r\n"
+    ))
 }
 
 fn blob_response_head(length: u64) -> String {
