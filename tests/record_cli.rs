@@ -1343,6 +1343,18 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         );
         thread::sleep(Duration::from_millis(10));
     };
+    for path in ["/v1/records".to_owned(), format!("/v1/blobs/{put_id}")] {
+        let mut client = verified_https_client(&cert, restarted_address);
+        write!(
+            client,
+            "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(response.contains("\r\nAllow: GET\r\n"));
+    }
     assert_eq!(
         accepted_status,
         get_receipt(restarted_address, &target, Some(secret))
