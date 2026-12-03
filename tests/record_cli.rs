@@ -1445,12 +1445,8 @@ fn https_publication_revoke_discards_prepared_record_and_state_responses() {
         writer
             .save_manual_publication_change(id, ManualPublicationChange::ApproveUntrusted, "test")
             .unwrap();
-        let mut listener = Listener::bind_writer(
-            writer,
-            lngnb::cbor::MAX_RECORD,
-            Duration::from_secs(3),
-        )
-        .unwrap();
+        let mut listener =
+            Listener::bind_writer(writer, lngnb::cbor::MAX_RECORD, Duration::from_secs(3)).unwrap();
 
         let request = format!(
             "GET {path}?scope=untrusted&genesis_id={id} HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -1505,7 +1501,11 @@ fn https_publication_revoke_discards_prepared_record_and_state_responses() {
         listener
             .serve_https(&mut https, Instant::now() + Duration::from_secs(2))
             .unwrap();
-        assert!(next.join().unwrap().starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+        assert!(
+            next.join()
+                .unwrap()
+                .starts_with(b"HTTP/1.1 404 Not Found\r\n")
+        );
         listener.close_writer().unwrap().finish().unwrap();
     }
 }
