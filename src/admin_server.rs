@@ -222,6 +222,8 @@ impl Config {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Overrides {
     pub dev_http_listen: Option<std::net::SocketAddr>,
+    pub get_per_second: Option<u16>,
+    pub get_per_source_per_second: Option<u16>,
     pub timeout_ms: Option<u64>,
     pub max_new_records: Option<u64>,
     pub max_diagnostic_records: Option<u64>,
@@ -242,6 +244,10 @@ impl Overrides {
     // 設定読込み前から同じ接続/排他/保存sessionへ渡す。writer取得時に戻さない。
     fn storage_limits(self) -> Limits {
         let mut limits = Limits::default();
+        limits.get_per_second = self.get_per_second.unwrap_or(limits.get_per_second);
+        limits.get_per_source_per_second = self
+            .get_per_source_per_second
+            .unwrap_or(limits.get_per_source_per_second);
         limits.sql_inspection.callbacks = self
             .sql_inspection_callbacks
             .unwrap_or(limits.sql_inspection.callbacks);

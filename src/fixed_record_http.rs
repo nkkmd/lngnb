@@ -13,6 +13,7 @@ use crate::storage::{DistributionGate, FixedRecordScope, RecordWriter, StorageEr
 pub use cors::CorsOrigins;
 
 const JSON: &str = "application/json";
+const GET_RATE_EXCEEDED: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"rate_limited","message":"Too many requests","retry_after_seconds":1}}"#;
 const FORBIDDEN: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"forbidden","message":"Forbidden","retry_after_seconds":null}}"#;
 const INVALID: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"invalid_request","message":"Invalid request","retry_after_seconds":null}}"#;
 const UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"not_available","message":"This Record is unavailable on this relay","retry_after_seconds":null}}"#;
@@ -157,8 +158,8 @@ impl FixedRecordLoopbackListener {
             }
             return Ok(Some(true));
         }
-        let mut stream = match self.listener.accept() {
-            Ok((stream, _)) => stream,
+        let (mut stream, peer) = match self.listener.accept() {
+            Ok(pair) => pair,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(error) => return Err(error.into()),
         };
@@ -168,8 +169,8 @@ impl FixedRecordLoopbackListener {
             writer,
             gate,
             &mut stream,
-            deadline,
-            deadline,
+            (deadline, deadline),
+            peer.ip(),
             None,
             self.interruptible_response_send
                 .then_some(&mut deferred_response),
@@ -433,8 +434,8 @@ impl FixedRecordHttpsListener {
             writer,
             gate,
             &mut stream,
-            deadline,
-            deadline,
+            (deadline, deadline),
+            peer.ip(),
             Some(HttpsRequest {
                 host: self.host.as_ref(),
                 cors_origins: &self.cors_origins,
@@ -610,12 +611,13 @@ pub fn serve_fixed_record_connection(
     read_deadline: Instant,
     write_deadline: Instant,
 ) -> Result<bool, StorageError> {
+    let peer = stream.peer_addr()?.ip();
     serve_request(
         writer,
         gate,
         &mut stream,
-        read_deadline,
-        write_deadline,
+        (read_deadline, write_deadline),
+        peer,
         None,
         None,
     )
@@ -632,8 +634,8 @@ fn serve_request(
     writer: &mut RecordWriter,
     gate: DistributionGate,
     stream: &mut impl RequestStream,
-    read_deadline: Instant,
-    write_deadline: Instant,
+    (read_deadline, write_deadline): (Instant, Instant),
+    peer: std::net::IpAddr,
     https: Option<HttpsRequest<'_>>,
     deferred_response: Option<&mut Option<PreparedResponse>>,
 ) -> Result<bool, StorageError> {
@@ -684,6 +686,18 @@ fn serve_request(
             400,
             JSON,
             INVALID,
+        )?;
+        return Ok(true);
+    }
+    if method == "GET" && !writer.admit_public_get(peer) {
+        write_response_with_headers(
+            *reader.get_mut(),
+            write_deadline,
+            method,
+            429,
+            JSON,
+            GET_RATE_EXCEEDED,
+            &format!("Retry-After: 1\r\n{response_headers}"),
         )?;
         return Ok(true);
     }

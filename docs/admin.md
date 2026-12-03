@@ -145,6 +145,8 @@ HTTPS待受けは既定で閲覧専用です。投稿を受け付けるには、
 
 `GET /v1/info` で有効なAPI版・Recordプロファイル・検証規則・機能と、Record・Blob・一覧の公開上限を確認できます。 `staged_upload` は投稿を明示したHTTPSにだけ表示し、 `receipt_status` はHTTPSで表示します。
 
+一般GETは直近1秒につき既定で全体100件、TCP接続元ごとに20件を受け付けます。管理IPCと併用するHTTP(S)待受けで枠を共有し、超過時は429と `Retry-After: 1` を返します。 `--get-per-second N` と `--get-per-source-per-second N` で1〜4096の範囲を起動ごとに指定できます。
+
 HTTPSのCORSは既定で無効です。ブラウザの別Originから利用を許す場合は、`--https-allow-origin https://client.example` をOriginごとに指定します。Originはブラウザが送る表記に合わせ、パス・末尾のスラッシュ・既定ポートを含めません。ワイルドカードと `null` は指定できません。許可Originの事前確認には、対象経路で有効なGETまたはPUTと、対応する要求ヘッダーだけを許可します。PUTには投稿の明示有効化が引き続き必要で、RestrictedではBearerトークンとKnowledge範囲を検査します。受付票照会にも本人のBearerが必要です。Cookieによる認証は使いません。
 
 起動引数に `--https-blob-put open` を明示すると、そのHTTPS待受けで `PUT /v1/blobs/{blob_id}` を受け付けます。本文は `application/octet-stream`、Content-Length 必須です。許可Originに一致しないOrigin付き要求、分割転送、Expect、部分転送は受け付けません。TCP接続元ごとの回数と容量を計上し、仮保存と受付票の確定後に202を返します。受付票の秘密は最初の応答で受け取ってください。到着・転送失敗で公開判定が再評価待ちになった場合は稼働中の診断件数上限と処理期限内で再評価します。予算・空き容量不足時は5秒以上空けて再試行し、待機中の新規Blob投稿には503を返します。
