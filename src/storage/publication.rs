@@ -1894,6 +1894,115 @@ mod tests {
     }
 
     #[test]
+    fn revoke_save_failure_blocks_blob_state_and_issued_listing_on_the_same_writer() {
+        use crate::storage::{
+            evaluation::tests::{bytes, rev},
+            listing::{Listing, Page, parse_token},
+        };
+
+        let temp = Temp::new();
+        let genesis = fixture();
+        let revision = rev(&[], 14, "published");
+        let other = rev(&[revision.id()], 14, "private shared reference");
+        let payload = bytes();
+        let blob = crate::id::blob_id(&payload);
+        let mut writer = temp.store().begin().unwrap();
+        for record in [&genesis, &revision, &other] {
+            writer.insert(record).unwrap();
+        }
+        writer.put_blob(blob, payload.as_slice()).unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        for record in [&genesis, &revision] {
+            writer
+                .save_manual_publication_change(
+                    record.id(),
+                    ManualPublicationChange::ApproveUntrusted,
+                    "test",
+                )
+                .unwrap();
+        }
+
+        let scope = FixedRecordScope::Untrusted {
+            genesis_id: genesis.id(),
+        };
+        let open = DistributionGate::Open;
+        let listing = Listing {
+            knowledge: Id {
+                kind: Kind::Knowledge,
+                bytes: genesis.identity().knowledge,
+            },
+            genesis: genesis.id(),
+            untrusted: true,
+            with_payloads: false,
+            page_size: 1,
+        };
+        let Page::Available(first) = writer.record_page(listing, None, None, open).unwrap() else {
+            panic!("expected first page");
+        };
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let token = parse_token(first["snapshot_id"].as_str().unwrap(), "st1_").unwrap();
+        let cursor = parse_token(first["next_cursor"].as_str().unwrap(), "cu1_").unwrap();
+        assert!(matches!(
+            writer
+                .record_page(listing, Some(token), Some(cursor), open)
+                .unwrap(),
+            Page::Available(_)
+        ));
+
+        writer
+            .store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_revoke BEFORE INSERT ON publication_changes
+             WHEN NEW.decision='revoke' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            writer.revoke_authenticated_publication(revision.id(), "stop", 1234),
+            Err(StorageError::Sql(_))
+        ));
+
+        assert!(matches!(
+            writer
+                .record_page(listing, Some(token), Some(cursor), open)
+                .unwrap(),
+            Page::Invalid
+        ));
+        assert!(matches!(
+            writer.record_page(listing, None, None, open).unwrap(),
+            Page::Hidden
+        ));
+        for verify in [false, true] {
+            assert!(
+                !writer
+                    .send_fixed_representation(revision.id(), open, scope, verify, |_, _| {
+                        panic!("revoked scope returned a representation after the failed save")
+                    })
+                    .unwrap()
+            );
+        }
+        for resolve in [false, true] {
+            assert!(
+                writer
+                    .knowledge_response(listing.knowledge, scope, open, resolve)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            !writer
+                .send_public_blob(blob, open, scope, 2u32.try_into().unwrap(), |_, _| {
+                    panic!("shared payload was sent after the failed save")
+                })
+                .unwrap()
+        );
+        assert!(matches!(
+            writer.finish(),
+            Err(StorageError::UnresolvedFailure)
+        ));
+    }
+
+    #[test]
     fn live_send_rechecks_route_gate_and_revocation() {
         let temp = Temp::new();
         let record = fixture();

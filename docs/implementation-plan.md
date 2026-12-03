@@ -2609,7 +2609,9 @@ HTTPS公開基底URLと併せて個別のIPv4/IPv6を登録し、TCP対向アド
 
 ### 5.146 工程⑥：公開取消し保存失敗後の固定Record HTTPS遮断試験
 
-固定RecordのHTTPS取得を確認した後、認証済みCLIで公開を取り消す際にSQLiteの決定行の追加を拒否する。取消しの成功応答がなく、以前の公開許可が保存上残っていても、管理受理側が異常終了してHTTPS待受けを閉じ、保存領域を手動確認待ちとして扱うことを確認する。X05の固定Record経路を対象とし、Blobと一覧tokenは各配信経路への接続時に確認する。
+X05／R29に対応する。`foreground_https_stops_after_publication_revoke_save_failure` では固定Record・検証状態・共有BlobをHTTPSで取得し、発行済みtokenで一覧の後続ページを取得できることを確認する。対象版の公開取消しを認証済みCLIから要求し、SQLiteの決定行の追加を拒否する。CLIが成功を返さず、旧許可が保存上残ったままでもHTTPS待受けを閉じることを確認する。同じ設定で再起動を試みても開始を拒否し、保存領域は手動確認待ちを維持する。
+
+`revoke_save_failure_blocks_blob_state_and_issued_listing_on_the_same_writer` では失敗直後の同じwriterで、旧tokenの失効、新規一覧の非開示、固定Record・verification・Knowledge状態・resolve・共有Blobの遮断を確認する。ここで用いる共有Blobの別参照は非公開とする。
 
 ### 5.147 工程⑥：共有Blobの配信根拠を一件ずつ照合
 
