@@ -86,6 +86,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let mut blob_put_mode = None;
     let mut record_put = false;
     let mut public_base_url = None;
+    let mut cors_origins = lngnb::fixed_record_http::CorsOrigins::default();
     let mut trusted_proxies = lngnb::fixed_record_http::TrustedProxySources::default();
     let mut timeout = None;
     let mut records = None;
@@ -145,6 +146,14 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
             }
             Some("--https-cert") if action == "serve" && https_cert.is_none() => {
                 https_cert = Some(PathBuf::from(value));
+            }
+            Some("--https-allow-origin") if action == "serve" => {
+                if !value
+                    .to_str()
+                    .is_some_and(|origin| cors_origins.insert(origin))
+                {
+                    return Err(usage());
+                }
             }
             Some("--trusted-proxy-ip") if action == "serve" => {
                 let ip = value
@@ -333,7 +342,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         https_host = Some(host);
     }
     let https = match (https_listen, https_cert, https_key, https_host) {
-        (None, None, None, None) if blob_put_mode.is_none() => None,
+        (None, None, None, None) if blob_put_mode.is_none() && cors_origins.is_empty() => None,
         (Some(address), Some(cert), Some(key), host)
             if address.ip().is_loopback() || host.is_some() =>
         {
@@ -346,6 +355,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
                 host,
                 public_base_url,
                 trusted_proxies,
+                cors_origins,
             })
         }
         _ => return Err(usage()),
@@ -950,6 +960,40 @@ mod tests {
         );
         assert!(parse_args(&["--https-put", "open", "--https-blob-put", "restricted"]).is_err());
         assert!(parse_args(&["--https-blob-put", "unknown"]).is_err());
+        let options = parse_args(&[
+            "--https-allow-origin",
+            "https://client.example",
+            "--https-allow-origin",
+            "http://localhost:8080",
+        ])
+        .unwrap()
+        .https
+        .unwrap();
+        assert!(!options.cors_origins.is_empty());
+        assert_eq!(options.blob_put_mode, None);
+        assert!(parse_args(&["--https-allow-origin", "https://*.example"]).is_err());
+        assert!(
+            parse_args(&[
+                "--https-allow-origin",
+                "https://client.example",
+                "--https-allow-origin",
+                "https://client.example",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(
+                &[
+                    "serve",
+                    "--data-dir",
+                    "data",
+                    "--https-allow-origin",
+                    "https://client.example",
+                ]
+                .map(OsString::from)
+            )
+            .is_err()
+        );
         let options = parse_args(&[]).unwrap().https.unwrap();
         assert_eq!(options.blob_put_mode, None);
         assert_eq!(

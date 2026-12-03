@@ -342,6 +342,7 @@ pub struct HttpsOptions {
     pub key: PathBuf,
     pub host: Option<lngnb::fixed_record_http::HttpsHost>,
     pub public_base_url: Option<lngnb::citation::PublicBaseUrl>,
+    pub cors_origins: lngnb::fixed_record_http::CorsOrigins,
     pub trusted_proxies: lngnb::fixed_record_http::TrustedProxySources,
 }
 
@@ -375,6 +376,7 @@ fn serve(
             let mut listener =
                 FixedRecordHttpsListener::bind(options.address, config, options.host.clone())?;
             listener.enable_interruptible_response_send();
+            listener.set_cors_origins(options.cors_origins.clone());
             if let Some(mode) = options.blob_put_mode {
                 if options.record_put {
                     listener.enable_submission_put(mode);
