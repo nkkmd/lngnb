@@ -374,7 +374,7 @@ fn serve(
             let config = lngnb::server_tls::load_server_config(&options.cert, &options.key)?;
             let mut listener =
                 FixedRecordHttpsListener::bind(options.address, config, options.host.clone())?;
-            listener.enable_interruptible_blob_send();
+            listener.enable_interruptible_response_send();
             if let Some(mode) = options.blob_put_mode {
                 if options.record_put {
                     listener.enable_submission_put(mode);
@@ -482,10 +482,10 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let blob_pending = https
+        let response_pending = https
             .as_ref()
-            .is_some_and(FixedRecordHttpsListener::blob_send_pending);
-        if !blob_pending {
+            .is_some_and(FixedRecordHttpsListener::response_send_pending);
+        if !response_pending {
             listener
                 .serve_evaluation_if_pending()
                 .map_err(|_| Error::Unconfirmed)?;
@@ -502,7 +502,7 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        if let Some(http) = http.as_mut().filter(|_| !blob_pending) {
+        if let Some(http) = http.as_mut().filter(|_| !response_pending) {
             listener
                 .serve_loopback_http(http, Instant::now() + Duration::from_secs(2))
                 .map_err(|_| Error::Unconfirmed)?;
@@ -541,7 +541,7 @@ fn serve(
         }
         let ipc_wait = if https
             .as_ref()
-            .is_some_and(FixedRecordHttpsListener::blob_send_pending)
+            .is_some_and(FixedRecordHttpsListener::response_send_pending)
         {
             Duration::from_millis(5)
         } else {
@@ -559,7 +559,7 @@ fn serve(
         connection
             .serve_request_with_interrupt(|| {
                 if let Some(https) = &mut https {
-                    https.interrupt_blob_send();
+                    https.interrupt_response_send();
                 }
             })
             .map_err(|_| Error::Unconfirmed)?;
