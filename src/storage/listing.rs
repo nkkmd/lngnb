@@ -4,7 +4,8 @@ use data_encoding::BASE32_NOPAD;
 use std::time::{Duration, Instant};
 
 type Token = [u8; 32];
-const TTL: Duration = Duration::from_secs(600);
+pub(crate) const MAX_PAGE_SIZE: usize = 500;
+pub(crate) const TTL: Duration = Duration::from_secs(600);
 // 固定欄、Vec台帳の空き枠、期限文字列を含む一一覧あたりの予約。
 const SNAPSHOT_OVERHEAD: usize = 1024;
 
@@ -86,7 +87,9 @@ impl RecordWriter {
             self.listings.clear();
             return Ok(hidden());
         }
-        if !(1..=500).contains(&listing.page_size) || (cursor.is_some() && token.is_none()) {
+        if !(1..=MAX_PAGE_SIZE).contains(&listing.page_size)
+            || (cursor.is_some() && token.is_none())
+        {
             return Ok(Page::Invalid);
         }
         let now = Instant::now();
