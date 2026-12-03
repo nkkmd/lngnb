@@ -21,6 +21,7 @@ fn parse<'a>(
     head: &'a [u8],
     host: Option<&HttpsHost>,
     mode: BlobPutMode,
+    origin_allowed: bool,
 ) -> Result<PutHead<'a>, Failure> {
     let invalid = (400, "invalid_request");
     let text = std::str::from_utf8(head)
@@ -98,7 +99,7 @@ fn parse<'a>(
                     return Err((403, "forbidden"));
                 }
             }
-            "origin" => return Err((403, "forbidden")),
+            "origin" if !origin_allowed => return Err((403, "forbidden")),
             "transfer-encoding" | "expect" | "content-range" => return Err(invalid),
             _ => (),
         }
@@ -146,12 +147,17 @@ impl<R: Read> Read for Body<'_, R> {
     }
 }
 
+pub(super) struct RequestHead<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) host: Option<&'a HttpsHost>,
+    pub(super) cors_headers: Option<&'a str>,
+}
+
 pub(super) fn serve<S: RequestStream>(
     writer: &mut RecordWriter,
     gate: DistributionGate,
     reader: &mut BufReader<&mut S>,
-    head: &[u8],
-    host: Option<&HttpsHost>,
+    head: RequestHead<'_>,
     (mode, source, refresh): (BlobPutMode, IpAddr, &mut Option<Instant>),
     deadline: Instant,
 ) -> Result<bool, StorageError> {
@@ -175,7 +181,7 @@ pub(super) fn serve<S: RequestStream>(
             authorization,
             knowledge,
             blob_receipt,
-        } = parse(head, host, mode)?;
+        } = parse(head.bytes, head.host, mode, head.cors_headers.is_some())?;
         let bearer = match mode {
             BlobPutMode::Open => None,
             BlobPutMode::Restricted => {
@@ -249,11 +255,10 @@ pub(super) fn serve<S: RequestStream>(
             serde_json::json!({"api_version":"lngnb-http-1","error":{"code":code,"message":code,"retry_after_seconds":null}}),
         ),
     };
-    let headers = if status == 401 {
-        "WWW-Authenticate: Bearer\r\n"
-    } else {
-        ""
-    };
+    let mut headers = head.cors_headers.unwrap_or_default().to_owned();
+    if status == 401 {
+        headers.push_str("WWW-Authenticate: Bearer\r\n");
+    }
     write_response_with_headers(
         *reader.get_mut(),
         deadline,
@@ -261,7 +266,7 @@ pub(super) fn serve<S: RequestStream>(
         status,
         JSON,
         json.to_string().as_bytes(),
-        headers,
+        &headers,
     )?;
     Ok(true)
 }
@@ -361,6 +366,7 @@ mod tests {
                 format!("{head}{extra}\r\n").as_bytes(),
                 host.as_ref(),
                 BlobPutMode::Open,
+                false,
             )
             .map(|parsed| (parsed.blob, parsed.length))
         };
@@ -380,7 +386,8 @@ mod tests {
             parse(
                 format!("{head}\r\n").as_bytes(),
                 HttpsHost::parse("other").as_ref(),
-                BlobPutMode::Open
+                BlobPutMode::Open,
+                false,
             )
             .err()
             .unwrap()

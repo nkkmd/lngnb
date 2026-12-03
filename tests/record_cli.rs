@@ -658,6 +658,9 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
     }
     writer.finish().unwrap();
 
+    let origin = "https://client.example";
+    let origin_header = format!("Origin: {origin}\r\n");
+    let allow_origin = format!("Access-Control-Allow-Origin: {origin}\r\n");
     let start = |mode: &str| {
         let opts = [
             "--https-listen",
@@ -668,6 +671,8 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
             key.to_str().unwrap(),
             "--https-put",
             mode,
+            "--https-allow-origin",
+            origin,
         ];
         let server = Server::configured(&temp, &opts);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -733,6 +738,39 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
         (id.to_owned(), secret.to_owned())
     };
     let (mut server, address) = start("restricted");
+    let preflight = |origin: &str, method: &str, headers: &str| {
+        request(
+            address,
+            &format!(
+                "OPTIONS /v1/records HTTP/1.1\r\nHost: localhost\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: {method}\r\nAccess-Control-Request-Headers: {headers}\r\n\r\n"
+            ),
+            &[],
+        )
+    };
+    let permitted = preflight(
+        origin,
+        "PUT",
+        "authorization, content-type, lngnb-blob-receipt",
+    );
+    assert!(permitted.starts_with("HTTP/1.1 200 "));
+    assert!(permitted.contains(&allow_origin));
+    assert!(permitted.contains("Access-Control-Allow-Methods: PUT\r\n"));
+    assert!(
+        permitted.contains("authorization, content-type, lngnb-knowledge-id, lngnb-blob-receipt")
+    );
+    assert!(!permitted.contains("Access-Control-Allow-Credentials"));
+    for denied in [
+        preflight("null", "PUT", "content-type"),
+        preflight("https://other.example", "PUT", "content-type"),
+        preflight(origin, "DELETE", "content-type"),
+        preflight(origin, "PUT", "x-unknown"),
+    ] {
+        assert!(denied.starts_with("HTTP/1.1 403 "));
+        assert!(!denied.contains("Access-Control-Allow-Origin"));
+    }
+    let no_bearer = put(address, &origin_header, genesis.bytes().len(), &[]);
+    assert!(no_bearer.starts_with("HTTP/1.1 401 "));
+    assert!(no_bearer.contains(&allow_origin));
     assert!(put(address, "", genesis.bytes().len(), &[]).starts_with("HTTP/1.1 401 "));
     assert!(
         put(
@@ -758,11 +796,33 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
         put(address, &credential, lngnb::cbor::MAX_RECORD + 1, &[]).starts_with("HTTP/1.1 413 ")
     );
     assert!(put(address, &credential, 1, &[0xff]).starts_with("HTTP/1.1 400 "));
-    let ticket = check_receipt(
+    let accepted = put(
         address,
-        &put(address, &credential, genesis.bytes().len(), genesis.bytes()),
-        &genesis,
+        &format!("{credential}{origin_header}"),
+        genesis.bytes().len(),
+        genesis.bytes(),
     );
+    assert!(accepted.contains(&allow_origin));
+    let ticket = check_receipt(address, &accepted, &genesis);
+    let receipt = request(
+        address,
+        &format!(
+            "GET /v1/receipts/{} HTTP/1.1\r\nHost: localhost\r\n{origin_header}{}\r\n",
+            ticket.0,
+            authorization(&ticket.1)
+        ),
+        &[],
+    );
+    assert!(receipt.starts_with("HTTP/1.1 200 "));
+    assert!(receipt.contains(&allow_origin));
+    let denied = put(
+        address,
+        &format!("{origin_header}{origin_header}{credential}"),
+        genesis.bytes().len(),
+        &[],
+    );
+    assert!(denied.starts_with("HTTP/1.1 403 "));
+    assert!(!denied.contains("Access-Control-Allow-Origin"));
     assert!(
         request(
             address,
@@ -802,12 +862,13 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
     let blob_put = request(
         address,
         &format!(
-            "PUT /v1/blobs/{blob} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            "PUT /v1/blobs/{blob} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{origin_header}\r\n",
             bytes.len()
         ),
         &bytes,
     );
     assert!(blob_put.starts_with("HTTP/1.1 202 "));
+    assert!(blob_put.contains(&allow_origin));
     let (_, json) = blob_put.split_once("\r\n\r\n").unwrap();
     let blob_ticket: serde_json::Value = serde_json::from_str(json).unwrap();
     let blob_receipt = blob_ticket["receipt_id"].as_str().unwrap();
@@ -971,6 +1032,16 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         response
     };
     assert!(put("Origin: null\r\n", put_body).starts_with("HTTP/1.1 403 "));
+    let mut default_cors = verified_https_client(&cert, address);
+    default_cors.write_all(
+        b"OPTIONS /v1/records HTTP/1.1\r\nHost: localhost\r\nOrigin: https://client.example\r\nAccess-Control-Request-Method: GET\r\n\r\n",
+    ).unwrap();
+    let mut default_cors_response = String::new();
+    default_cors
+        .read_to_string(&mut default_cors_response)
+        .unwrap();
+    assert!(default_cors_response.starts_with("HTTP/1.1 405 "));
+    assert!(!default_cors_response.contains("Access-Control-Allow-Origin"));
     assert!(put("", b"wrong").starts_with("HTTP/1.1 400 "));
     let accepted = put("", put_body);
     assert!(accepted.starts_with("HTTP/1.1 202 "));
@@ -1364,7 +1435,8 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         assert!(!log.contains(record_ticket.secret.as_str()));
     }
     generate_https_certificate(&cert, &key);
-    let mut restarted = Server::configured(&temp, &https_args);
+    let origin_options = ["--https-allow-origin", "https://client.example"];
+    let mut restarted = Server::configured(&temp, &[&https_args[..], &origin_options].concat());
     let deadline = Instant::now() + Duration::from_secs(5);
     let restarted_address = loop {
         let log = fs::read_to_string(&restarted.log).unwrap();
@@ -1380,6 +1452,35 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         );
         thread::sleep(Duration::from_millis(10));
     };
+    let mut read_only_cors = verified_https_client(&cert, restarted_address);
+    read_only_cors.write_all(
+        b"OPTIONS /v1/records HTTP/1.1\r\nHost: localhost\r\nOrigin: https://client.example\r\nAccess-Control-Request-Method: PUT\r\n\r\n",
+    ).unwrap();
+    let mut read_only_cors_response = String::new();
+    read_only_cors
+        .read_to_string(&mut read_only_cors_response)
+        .unwrap();
+    assert!(read_only_cors_response.starts_with("HTTP/1.1 403 "));
+    assert!(!read_only_cors_response.contains("Access-Control-Allow-Origin"));
+
+    let mut get_cors = verified_https_client(&cert, restarted_address);
+    let get_cors_request = request.strip_suffix("\r\n").unwrap();
+    write!(
+        get_cors,
+        "{get_cors_request}Origin: https://client.example\r\n\r\n"
+    )
+    .unwrap();
+    let mut cors_response = Vec::new();
+    get_cors.read_to_end(&mut cors_response).unwrap();
+    let header_end = cors_response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap();
+    let cors_headers = std::str::from_utf8(&cors_response[..header_end]).unwrap();
+    assert!(cors_headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(cors_headers.contains("Access-Control-Allow-Origin: https://client.example"));
+    assert_eq!(&cors_response[header_end + 4..], record.bytes());
+
     for path in ["/v1/records".to_owned(), format!("/v1/blobs/{put_id}")] {
         let mut client = verified_https_client(&cert, restarted_address);
         write!(

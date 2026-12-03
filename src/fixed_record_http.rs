@@ -9,7 +9,10 @@ use crate::id::{Id, Kind};
 use crate::storage::FixedRecordState;
 use crate::storage::{DistributionGate, FixedRecordScope, RecordWriter, StorageError};
 
+pub use cors::CorsOrigins;
+
 const JSON: &str = "application/json";
+const FORBIDDEN: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"forbidden","message":"Forbidden","retry_after_seconds":null}}"#;
 const INVALID: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"invalid_request","message":"Invalid request","retry_after_seconds":null}}"#;
 const UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"not_available","message":"This Record is unavailable on this relay","retry_after_seconds":null}}"#;
 
@@ -260,6 +263,7 @@ pub struct FixedRecordHttpsListener {
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
     host: Option<HttpsHost>,
+    cors_origins: CorsOrigins,
     interruptible_response_send: bool,
     pending_response: Option<PendingHttpsResponse>,
 }
@@ -287,9 +291,14 @@ impl FixedRecordHttpsListener {
             pending_payload_due: Instant::now(),
             config: Arc::new(config),
             host,
+            cors_origins: CorsOrigins::default(),
             interruptible_response_send: false,
             pending_response: None,
         })
+    }
+
+    pub fn set_cors_origins(&mut self, origins: CorsOrigins) {
+        self.cors_origins = origins;
     }
 
     pub fn enable_blob_put(&mut self, mode: BlobPutMode) {
@@ -427,6 +436,7 @@ impl FixedRecordHttpsListener {
             deadline,
             Some(HttpsRequest {
                 host: self.host.as_ref(),
+                cors_origins: &self.cors_origins,
                 record_put: self.record_put,
                 blob_put: self
                     .blob_put_mode
@@ -612,6 +622,7 @@ pub fn serve_fixed_record_connection(
 
 struct HttpsRequest<'a> {
     host: Option<&'a HttpsHost>,
+    cors_origins: &'a CorsOrigins,
     record_put: bool,
     blob_put: Option<(BlobPutMode, std::net::IpAddr, &'a mut Option<Instant>)>,
 }
@@ -626,13 +637,23 @@ fn serve_request(
     deferred_response: Option<&mut Option<PreparedResponse>>,
 ) -> Result<bool, StorageError> {
     let is_https = https.is_some();
-    let (expected_host, record_put, mut blob_put) = https
-        .map(|request| (request.host, request.record_put, request.blob_put))
+    let (expected_host, cors_origins, record_put, mut blob_put) = https
+        .map(|request| {
+            (
+                request.host,
+                (!request.cors_origins.is_empty()).then_some(request.cors_origins),
+                request.record_put,
+                request.blob_put,
+            )
+        })
         .unwrap_or_default();
     let mut reader = BufReader::new(stream);
     let head = read_request_head_from(&mut reader, read_deadline, |stream| {
         stream.read_until_deadline(read_deadline)
     })?;
+    let allowed_origin = cors_origins.and_then(|origins| origins.allowed_origin(&head));
+    let cors_headers = allowed_origin.map(cors::response_headers);
+    let response_headers = cors_headers.as_deref().unwrap_or_default();
     if head.starts_with(b"PUT /v1/blobs/")
         || record_put
             && (head.starts_with(b"PUT /v1/records ") || head.starts_with(b"PUT /v1/records?"))
@@ -642,8 +663,11 @@ fn serve_request(
                 writer,
                 gate,
                 &mut reader,
-                &head,
-                expected_host,
+                blob_put::RequestHead {
+                    bytes: &head,
+                    host: expected_host,
+                    cors_headers: cors_headers.as_deref(),
+                },
                 options,
                 write_deadline,
             );
@@ -660,6 +684,31 @@ fn serve_request(
             JSON,
             INVALID,
         )?;
+        return Ok(true);
+    }
+    if method == "OPTIONS" && cors_origins.is_some() {
+        if let Some(headers) = allowed_origin.and_then(|origin| {
+            cors::preflight_headers(&head, origin, target, record_put, blob_put.is_some())
+        }) {
+            write_response_with_headers(
+                *reader.get_mut(),
+                write_deadline,
+                method,
+                200,
+                JSON,
+                b"",
+                &headers,
+            )?;
+        } else {
+            write_response(
+                *reader.get_mut(),
+                write_deadline,
+                method,
+                403,
+                JSON,
+                FORBIDDEN,
+            )?;
+        }
         return Ok(true);
     }
     if target.len() <= REQUEST_TARGET_LIMIT {
@@ -705,13 +754,14 @@ fn serve_request(
                             "publication": null,
                             "reasons": [],
                         });
-                        write_response(
+                        write_response_with_headers(
                             *reader.get_mut(),
                             write_deadline,
                             method,
                             200,
                             JSON,
                             body.to_string().as_bytes(),
+                            response_headers,
                         )?;
                         return Ok(true);
                     }
@@ -721,13 +771,14 @@ fn serve_request(
             } else {
                 (404, RECEIPT_UNAVAILABLE)
             };
-            write_response(
+            write_response_with_headers(
                 *reader.get_mut(),
                 write_deadline,
                 method,
                 status,
                 JSON,
                 body,
+                response_headers,
             )?;
             return Ok(true);
         }
@@ -739,7 +790,7 @@ fn serve_request(
                 405,
                 JSON,
                 METHOD_NOT_ALLOWED,
-                "Allow: GET, PUT\r\n",
+                &format!("Allow: GET, PUT\r\n{response_headers}"),
             )?;
             return Ok(true);
         }
@@ -756,7 +807,7 @@ fn serve_request(
                     Ok(Some((mut file, length))) => {
                         if let Some(deferred) = deferred_response {
                             *deferred = Some(PreparedResponse {
-                                head: blob_response_head(length),
+                                head: blob_response_head(length, response_headers),
                                 body: PreparedBody::Blob {
                                     file,
                                     remaining: length,
@@ -764,7 +815,7 @@ fn serve_request(
                             });
                             return Ok(true);
                         }
-                        write_blob(stream, write_deadline, &mut file, length)?;
+                        write_blob(stream, write_deadline, &mut file, length, response_headers)?;
                         return Ok(true);
                     }
                     Ok(None) | Err(StorageError::BudgetExceeded) => (404, BLOB_UNAVAILABLE),
@@ -781,10 +832,18 @@ fn serve_request(
                     status,
                     JSON,
                     body,
-                    "Allow: GET, PUT\r\n",
+                    &format!("Allow: GET, PUT\r\n{response_headers}"),
                 )?;
             } else {
-                write_response(stream, write_deadline, method, status, JSON, body)?;
+                write_response_with_headers(
+                    stream,
+                    write_deadline,
+                    method,
+                    status,
+                    JSON,
+                    body,
+                    response_headers,
+                )?;
             }
             return Ok(true);
         }
@@ -796,7 +855,7 @@ fn serve_request(
         target,
         *reader.get_mut(),
         write_deadline,
-        deferred_response,
+        (deferred_response, response_headers),
     )
 }
 
@@ -1044,7 +1103,7 @@ pub fn send_fixed_record_response(
     stream: &mut TcpStream,
     deadline: Instant,
 ) -> Result<bool, StorageError> {
-    send_record_http(writer, gate, method, target, stream, deadline, None)
+    send_record_http(writer, gate, method, target, stream, deadline, (None, ""))
 }
 
 fn send_record_http(
@@ -1054,7 +1113,7 @@ fn send_record_http(
     target: &str,
     stream: &mut impl RequestStream,
     deadline: Instant,
-    deferred_response: Option<&mut Option<PreparedResponse>>,
+    (deferred_response, cors_headers): (Option<&mut Option<PreparedResponse>>, &str),
 ) -> Result<bool, StorageError> {
     route_record(
         writer,
@@ -1062,10 +1121,11 @@ fn send_record_http(
         method,
         target,
         |status, mime, bytes, state| {
-            let headers = state.map(|s| format!(
+            let mut headers = state.map(|s| format!(
             "LNGNB-State-Namespace: {}\r\nLNGNB-State-Generation: {}\r\nLNGNB-State-Scope: {}\r\nLNGNB-Knowledge-ID: {}\r\nLNGNB-Genesis-ID: {}\r\n",
             s.namespace, s.generation, s.scope, s.knowledge, s.genesis
         )).unwrap_or_default();
+            headers.push_str(cors_headers);
             if let Some(deferred) = deferred_response.filter(|_| status == 200) {
                 remaining(deadline)?;
                 *deferred = Some(PreparedResponse {
@@ -1129,7 +1189,7 @@ fn response_head(
         503 => "Service Unavailable",
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    let allow = if status == 405 && headers.is_empty() {
+    let allow = if status == 405 && !headers.lines().any(|line| line.starts_with("Allow: ")) {
         "Allow: GET\r\n"
     } else {
         ""
@@ -1140,11 +1200,11 @@ fn response_head(
     ))
 }
 
-fn blob_response_head(length: u64) -> String {
+fn blob_response_head(length: u64, headers: &str) -> String {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
          Content-Disposition: attachment\r\nX-Content-Type-Options: nosniff\r\n\
-         Content-Length: {length}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+         Content-Length: {length}\r\nConnection: close\r\nCache-Control: no-store\r\n{headers}\r\n"
     )
 }
 
@@ -1153,8 +1213,13 @@ fn write_blob(
     deadline: Instant,
     file: &mut impl Read,
     mut length: u64,
+    headers: &str,
 ) -> io::Result<()> {
-    write_before(stream, deadline, blob_response_head(length).as_bytes())?;
+    write_before(
+        stream,
+        deadline,
+        blob_response_head(length, headers).as_bytes(),
+    )?;
     let mut buffer = [0; 16 * 1024];
     while length > 0 {
         remaining(deadline)?;
@@ -1471,3 +1536,4 @@ mod tests {
 }
 
 mod blob_put;
+mod cors;
