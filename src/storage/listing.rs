@@ -3,6 +3,10 @@ use super::*;
 use data_encoding::BASE32_NOPAD;
 use std::time::{Duration, Instant};
 
+mod candidates;
+pub(crate) use candidates::CandidateListing;
+pub(super) use candidates::CandidateSnapshot;
+
 type Token = [u8; 32];
 pub(crate) const MAX_PAGE_SIZE: usize = 500;
 pub(crate) const TTL: Duration = Duration::from_secs(600);
@@ -64,6 +68,28 @@ pub(crate) enum Page {
 }
 
 impl RecordWriter {
+    fn expire_listings(&mut self) {
+        let now = Instant::now();
+        self.listings.retain(|snapshot| now < snapshot.deadline);
+        self.candidate_listings
+            .retain(|snapshot| snapshot.is_live(now));
+    }
+
+    fn remaining_listing_budget(&self) -> Result<usize> {
+        if self.listings.len() + self.candidate_listings.len()
+            >= self.store.limits.listing_snapshots as usize
+        {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let used = self.listings.iter().map(Snapshot::bytes).sum::<usize>()
+            + self
+                .candidate_listings
+                .iter()
+                .map(CandidateSnapshot::bytes)
+                .sum::<usize>();
+        Ok((self.store.limits.listing_bytes as usize).saturating_sub(used))
+    }
+
     pub(crate) fn record_page(
         &mut self,
         listing: Listing,
@@ -85,6 +111,7 @@ impl RecordWriter {
             || self.store.blob_recovery.needs_review()
         {
             self.listings.clear();
+            self.candidate_listings.clear();
             return Ok(hidden());
         }
         if !(1..=MAX_PAGE_SIZE).contains(&listing.page_size)
@@ -92,8 +119,7 @@ impl RecordWriter {
         {
             return Ok(Page::Invalid);
         }
-        let now = Instant::now();
-        self.listings.retain(|s| now < s.deadline);
+        self.expire_listings();
         let existing = match token {
             Some(t) => match self
                 .listings
@@ -135,11 +161,7 @@ impl RecordWriter {
                     |r| r.get(0),
                 )?;
                 let snapshot = if existing.is_none() {
-                    if self.listings.len() >= self.store.limits.listing_snapshots as usize {
-                        return Err(StorageError::BudgetExceeded);
-                    }
-                    let used: usize = self.listings.iter().map(Snapshot::bytes).sum();
-                    let available = (self.store.limits.listing_bytes as usize).saturating_sub(used);
+                    let available = self.remaining_listing_budget()?;
                     let max_ids = (self.store.limits.listing_ids as usize)
                         .min(available.saturating_sub(SNAPSHOT_OVERHEAD) / 32);
                     let mut stmt = tx.prepare(
@@ -270,6 +292,114 @@ mod tests {
             .unwrap()
         );
         out.unwrap()
+    }
+
+    #[test]
+    fn candidate_pages_exclude_private_scopes_and_invalidate_after_shrink() {
+        use crate::cbor::Value;
+        use crate::storage::evaluation::tests::set;
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let alternative = |seed| {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            let mut body = genesis.body().clone();
+            set(
+                &mut body,
+                "publisher_public_key",
+                Value::Bytes(key.verifying_key().to_bytes().to_vec()),
+            );
+            LocalRecord::sign(body, &key).unwrap()
+        };
+        let second = alternative(1);
+        let private = alternative(2);
+        let revision = rev(&[], 14, "candidate revision");
+        for record in [&genesis, &second, &private, &revision] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+
+        let path = format!("/v1/knowledge/{knowledge}/genesis-candidates");
+        let missing = Id {
+            kind: Kind::Knowledge,
+            bytes: [0; 32],
+        };
+        assert_eq!(
+            get(&mut writer, &path),
+            get(
+                &mut writer,
+                &format!("/v1/knowledge/{missing}/genesis-candidates")
+            )
+        );
+        assert_eq!(get(&mut writer, &path).0, 404);
+        for id in [genesis.id(), second.id(), revision.id()] {
+            writer
+                .save_manual_publication_change(
+                    id,
+                    ManualPublicationChange::ApproveUntrusted,
+                    "test",
+                )
+                .unwrap();
+        }
+        let (status, page) = get(&mut writer, &format!("{path}?page_size=1"));
+        assert_eq!(status, 200);
+        let token = page["snapshot_id"].as_str().unwrap();
+        let cursor = page["next_cursor"].as_str().unwrap();
+        let first = format!("{path}?page_size=1&snapshot_id={token}");
+        let next = format!("{first}&cursor={cursor}");
+        let (status, last) = get(&mut writer, &next);
+        assert_eq!(status, 200);
+        assert!(last["next_cursor"].is_null());
+
+        let mut expected = [genesis.id(), second.id()];
+        expected.sort_by_key(|id| id.bytes);
+        for (page, id) in [(&page, expected[0]), (&last, expected[1])] {
+            let item = &page["items"][0];
+            assert_eq!(item["genesis_record_id"], id.to_string());
+            assert_eq!(item["trust_anchor"], "untrusted");
+            assert_eq!(item["local_state"]["candidate_genesis_id"], id.to_string());
+            assert_eq!(item["local_state"]["scope"], "untrusted");
+            assert_eq!(item["revision_ids_truncated"], false);
+            if id == genesis.id() {
+                assert_eq!(
+                    item["revision_ids"],
+                    serde_json::json!([revision.id().to_string()])
+                );
+            } else {
+                assert_eq!(item["revision_ids"], serde_json::json!([]));
+            }
+        }
+        assert_eq!(get(&mut writer, &first).1, page);
+        assert_eq!(
+            get(&mut writer, &next.replace("page_size=1", "page_size=2")).0,
+            409
+        );
+        assert_eq!(get(&mut writer, &format!("{path}?scope=public")).0, 400);
+        let record_route = format!(
+            "/v1/knowledge/{knowledge}/records?genesis_id={}&scope=untrusted&page_size=1&snapshot_id={token}",
+            genesis.id()
+        );
+        assert_eq!(get(&mut writer, &record_route).0, 409);
+
+        writer
+            .save_manual_publication_change(revision.id(), ManualPublicationChange::Revoke, "hide")
+            .unwrap();
+        assert_eq!(get(&mut writer, &next).0, 409);
+        assert_eq!(get(&mut writer, &first).0, 409);
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "pin one")
+            .unwrap();
+        let (_, fresh) = get(&mut writer, &path);
+        assert_eq!(fresh["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fresh["items"][0]["genesis_record_id"],
+            second.id().to_string()
+        );
     }
 
     #[test]
