@@ -1,5 +1,5 @@
 //! 前面の管理受理側と、明示された固定RecordのHTTP(S)待受け。
-use lngnb::fixed_record_http::FixedRecordHttpsListener;
+use lngnb::fixed_record_http::{FixedRecordHttpsListener, FixedRecordLoopbackListener};
 use lngnb::storage::{
     EvaluationLimits, Limits, LocalStartup, LocalStartupBudget,
     admin_transport::{ConfigError, Error as TransportError, Listener},
@@ -388,7 +388,11 @@ fn serve(
         .map_err(|_| Error::Unconfirmed)?;
     let mut http = overrides
         .dev_http_listen
-        .map(lngnb::fixed_record_http::FixedRecordLoopbackListener::bind)
+        .map(|address| {
+            let mut listener = FixedRecordLoopbackListener::bind(address)?;
+            listener.enable_interruptible_response_send();
+            Ok::<_, std::io::Error>(listener)
+        })
         .transpose()
         .map_err(|_| Error::Unconfirmed)?;
     let (mut startup, saved) = LocalStartup::open_with_admin_config(
@@ -482,10 +486,13 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let response_pending = https
+        let https_pending = https
             .as_ref()
             .is_some_and(FixedRecordHttpsListener::response_send_pending);
-        if !response_pending {
+        let http_pending = http
+            .as_ref()
+            .is_some_and(FixedRecordLoopbackListener::response_send_pending);
+        if !https_pending && !http_pending {
             listener
                 .serve_evaluation_if_pending()
                 .map_err(|_| Error::Unconfirmed)?;
@@ -502,7 +509,7 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        if let Some(http) = http.as_mut().filter(|_| !response_pending) {
+        if let Some(http) = http.as_mut().filter(|_| !https_pending) {
             listener
                 .serve_loopback_http(http, Instant::now() + Duration::from_secs(2))
                 .map_err(|_| Error::Unconfirmed)?;
@@ -531,7 +538,10 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        if let Some(https) = &mut https {
+        let http_pending = http
+            .as_ref()
+            .is_some_and(FixedRecordLoopbackListener::response_send_pending);
+        if let Some(https) = https.as_mut().filter(|_| !http_pending) {
             listener
                 .serve_https(https, Instant::now() + Duration::from_secs(2))
                 .map_err(|_| Error::Unconfirmed)?;
@@ -539,9 +549,10 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let ipc_wait = if https
-            .as_ref()
-            .is_some_and(FixedRecordHttpsListener::response_send_pending)
+        let ipc_wait = if http_pending
+            || https
+                .as_ref()
+                .is_some_and(FixedRecordHttpsListener::response_send_pending)
         {
             Duration::from_millis(5)
         } else {
@@ -558,6 +569,9 @@ fn serve(
         // 途中frame・不正Record・保存失敗・応答喪失のどれでもfinishへ進めない。
         connection
             .serve_request_with_interrupt(|| {
+                if let Some(http) = &mut http {
+                    http.interrupt_response_send();
+                }
                 if let Some(https) = &mut https {
                     https.interrupt_response_send();
                 }

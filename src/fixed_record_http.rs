@@ -102,6 +102,8 @@ fn read_request_head_from<R: Read>(
 /// 明示的に起動する開発用の平文HTTP待受け。ループバックだけにbindする。
 pub struct FixedRecordLoopbackListener {
     listener: TcpListener,
+    interruptible_response_send: bool,
+    pending_response: Option<PendingLoopbackResponse>,
 }
 
 impl FixedRecordLoopbackListener {
@@ -114,11 +116,27 @@ impl FixedRecordLoopbackListener {
         }
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener })
+        Ok(Self {
+            listener,
+            interruptible_response_send: false,
+            pending_response: None,
+        })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    pub fn enable_interruptible_response_send(&mut self) {
+        self.interruptible_response_send = true;
+    }
+
+    pub fn response_send_pending(&self) -> bool {
+        self.pending_response.is_some()
+    }
+
+    pub fn interrupt_response_send(&mut self) {
+        self.pending_response = None;
     }
 
     /// 待機中の接続を最大一件処理する。接続がなければNoneを返す。
@@ -129,13 +147,68 @@ impl FixedRecordLoopbackListener {
         gate: DistributionGate,
         deadline: Instant,
     ) -> Result<Option<bool>, StorageError> {
-        let stream = match self.listener.accept() {
+        if let Some(mut pending) = self.pending_response.take() {
+            if !pending.advance()? {
+                self.pending_response = Some(pending);
+            }
+            return Ok(Some(true));
+        }
+        let mut stream = match self.listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         stream.set_nonblocking(false)?;
-        serve_fixed_record_connection(writer, gate, stream, deadline, deadline).map(Some)
+        let mut deferred_response = None;
+        let handled = serve_request(
+            writer,
+            gate,
+            &mut stream,
+            deadline,
+            deadline,
+            None,
+            self.interruptible_response_send
+                .then_some(&mut deferred_response),
+        )?;
+        if let Some(prepared) = deferred_response {
+            stream.set_nonblocking(true)?;
+            self.pending_response = Some(PendingLoopbackResponse {
+                stream,
+                bytes: BufReader::with_capacity(
+                    16 * 1024,
+                    io::Cursor::new(prepared.head.into_bytes()).chain(prepared.body),
+                ),
+                deadline,
+            });
+        }
+        Ok(Some(handled))
+    }
+}
+
+struct PendingLoopbackResponse {
+    stream: TcpStream,
+    bytes: BufReader<io::Chain<io::Cursor<Vec<u8>>, PreparedBody>>,
+    deadline: Instant,
+}
+
+impl PendingLoopbackResponse {
+    fn advance(&mut self) -> io::Result<bool> {
+        for _ in 0..16 {
+            remaining(self.deadline)?;
+            let chunk = self.bytes.fill_buf()?;
+            if chunk.is_empty() {
+                return Ok(true);
+            }
+            remaining(self.deadline)?;
+            match self.stream.write(chunk) {
+                Ok(0) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                Ok(count) => self.bytes.consume(count),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(connection_error(error)),
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -355,13 +428,12 @@ impl FixedRecordHttpsListener {
             Some(HttpsRequest {
                 host: self.host.as_ref(),
                 record_put: self.record_put,
-                deferred_response: self
-                    .interruptible_response_send
-                    .then_some(&mut deferred_response),
                 blob_put: self
                     .blob_put_mode
                     .map(|mode| (mode, peer.ip(), &mut self.refresh_after_put)),
             }),
+            self.interruptible_response_send
+                .then_some(&mut deferred_response),
         );
         if let Some(prepared) = deferred_response {
             response?;
@@ -383,18 +455,18 @@ impl FixedRecordHttpsListener {
     }
 }
 
-struct PreparedHttpsResponse {
+struct PreparedResponse {
     head: String,
-    body: PreparedHttpsBody,
+    body: PreparedBody,
 }
 
-enum PreparedHttpsBody {
+enum PreparedBody {
     Bytes(io::Cursor<Vec<u8>>),
     Blob { file: std::fs::File, remaining: u64 },
 }
 
-impl PreparedHttpsBody {
-    fn read_chunk(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+impl Read for PreparedBody {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Bytes(bytes) => bytes.read(buffer),
             Self::Blob { file, remaining } => {
@@ -409,7 +481,7 @@ impl PreparedHttpsBody {
 
 struct PendingHttpsResponse {
     stream: rustls::StreamOwned<rustls::ServerConnection, DeadlineTcp>,
-    body: PreparedHttpsBody,
+    body: PreparedBody,
     closing: bool,
 }
 
@@ -434,7 +506,7 @@ impl PendingHttpsResponse {
             if self.closing {
                 return Ok(true);
             }
-            let count = self.body.read_chunk(&mut buffer)?;
+            let count = self.body.read(&mut buffer)?;
             if count == 0 {
                 self.stream.conn.send_close_notify();
                 self.closing = true;
@@ -534,13 +606,13 @@ pub fn serve_fixed_record_connection(
         read_deadline,
         write_deadline,
         None,
+        None,
     )
 }
 
 struct HttpsRequest<'a> {
     host: Option<&'a HttpsHost>,
     record_put: bool,
-    deferred_response: Option<&'a mut Option<PreparedHttpsResponse>>,
     blob_put: Option<(BlobPutMode, std::net::IpAddr, &'a mut Option<Instant>)>,
 }
 
@@ -551,17 +623,11 @@ fn serve_request(
     read_deadline: Instant,
     write_deadline: Instant,
     https: Option<HttpsRequest<'_>>,
+    deferred_response: Option<&mut Option<PreparedResponse>>,
 ) -> Result<bool, StorageError> {
     let is_https = https.is_some();
-    let (expected_host, record_put, mut blob_put, deferred_response) = https
-        .map(|request| {
-            (
-                request.host,
-                request.record_put,
-                request.blob_put,
-                request.deferred_response,
-            )
-        })
+    let (expected_host, record_put, mut blob_put) = https
+        .map(|request| (request.host, request.record_put, request.blob_put))
         .unwrap_or_default();
     let mut reader = BufReader::new(stream);
     let head = read_request_head_from(&mut reader, read_deadline, |stream| {
@@ -689,9 +755,9 @@ fn serve_request(
                 match writer.prepare_public_blob(id, gate, scope, limit) {
                     Ok(Some((mut file, length))) => {
                         if let Some(deferred) = deferred_response {
-                            *deferred = Some(PreparedHttpsResponse {
+                            *deferred = Some(PreparedResponse {
                                 head: blob_response_head(length),
-                                body: PreparedHttpsBody::Blob {
+                                body: PreparedBody::Blob {
                                     file,
                                     remaining: length,
                                 },
@@ -988,7 +1054,7 @@ fn send_record_http(
     target: &str,
     stream: &mut impl RequestStream,
     deadline: Instant,
-    deferred_response: Option<&mut Option<PreparedHttpsResponse>>,
+    deferred_response: Option<&mut Option<PreparedResponse>>,
 ) -> Result<bool, StorageError> {
     route_record(
         writer,
@@ -1002,9 +1068,9 @@ fn send_record_http(
         )).unwrap_or_default();
             if let Some(deferred) = deferred_response.filter(|_| status == 200) {
                 remaining(deadline)?;
-                *deferred = Some(PreparedHttpsResponse {
+                *deferred = Some(PreparedResponse {
                     head: response_head(status, mime, bytes.len(), &headers)?,
-                    body: PreparedHttpsBody::Bytes(io::Cursor::new(bytes.to_vec())),
+                    body: PreparedBody::Bytes(io::Cursor::new(bytes.to_vec())),
                 });
                 Ok(())
             } else {
