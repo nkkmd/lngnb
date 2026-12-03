@@ -1402,6 +1402,114 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
 }
 
 #[test]
+fn foreground_https_revoke_waits_for_stalled_blob_send_deadline() {
+    use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::time::Instant;
+
+    let temp = Temp::new();
+    let cert = temp.0.join("server.crt");
+    let key = temp.0.join("server.key");
+    generate_https_certificate(&cert, &key);
+
+    let genesis = fixture();
+    let payload = vec![0x5a; 16 * 1024 * 1024];
+    let blob = lngnb::id::blob_id(&payload);
+    let revision = parent_revision(&[], &payload);
+    let store = RecordStore::initialize(&temp.data(), Limits::default()).unwrap();
+    let mut writer = store.begin().unwrap();
+    for record in [&genesis, &revision] {
+        writer.insert(record).unwrap();
+    }
+    writer.put_blob(blob, payload.as_slice()).unwrap();
+    writer.revalidate(EvaluationLimits::default()).unwrap();
+    for record in [&genesis, &revision] {
+        writer
+            .save_manual_publication_change(
+                record.id(),
+                ManualPublicationChange::ApproveUntrusted,
+                "test",
+            )
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    let mut server = Server::configured(
+        &temp,
+        &[
+            "--https-listen",
+            "127.0.0.1:0",
+            "--https-cert",
+            cert.to_str().unwrap(),
+            "--https-key",
+            key.to_str().unwrap(),
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let address = loop {
+        let log = fs::read_to_string(&server.log).unwrap();
+        if let Some(address) = log
+            .lines()
+            .find_map(|line| line.strip_prefix("HTTPS待受け https://"))
+        {
+            break address.parse().unwrap();
+        }
+        assert!(Instant::now() < deadline, "HTTPS did not become ready");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let request = format!(
+        "GET /v1/blobs/{blob}?scope=untrusted&genesis_id={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        genesis.id(),
+    );
+    let mut slow = verified_https_client(&cert, address);
+    rustix::net::sockopt::set_socket_recv_buffer_size(&slow.sock, 64 * 1024).unwrap();
+    slow.write_all(request.as_bytes()).unwrap();
+    let mut reader = BufReader::new(slow);
+    let mut headers = String::new();
+    loop {
+        let before = headers.len();
+        assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+        if &headers[before..] == "\r\n" {
+            break;
+        }
+    }
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains(&format!("\r\nContent-Length: {}\r\n", payload.len())));
+    let mut received = vec![0; 16 * 1024];
+    reader.read_exact(&mut received).unwrap();
+
+    // Keep the receive window small and stop reading until the management request finishes.
+    let revoke = Command::new(env!("CARGO_BIN_EXE_lngnb"))
+        .args(["record", "revoke-publication", "--data-dir"])
+        .arg(temp.data())
+        .arg("--record-id")
+        .arg(revision.id().to_string())
+        .args(["--reason", "revoke during a slow download"])
+        .output()
+        .unwrap();
+    assert!(
+        revoke.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoke.stderr)
+    );
+
+    // The old connection can still contain bytes that were handed off before the timeout.
+    if let Err(error) = reader.read_to_end(&mut received) {
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof, "{error}");
+    }
+    assert!(received.len() < payload.len());
+    assert!(payload.starts_with(&received));
+
+    let mut next = verified_https_client(&cert, address);
+    next.write_all(request.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    next.read_to_end(&mut response).unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+    server.signal("-TERM");
+    assert!(server.wait().success());
+}
+
+#[test]
 fn foreground_https_stops_after_publication_revoke_save_failure() {
     use lngnb::storage::{EvaluationLimits, ManualPublicationChange, PublicationPermission};
     use std::io::{Read, Write};
