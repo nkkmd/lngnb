@@ -112,7 +112,7 @@ fn blob_path(path: &str) -> bool {
 }
 
 fn readable_path(path: &str) -> bool {
-    path == "/v1/records"
+    matches!(path, "/v1/info" | "/v1/records")
         || blob_path(path)
         || path.strip_prefix("/v1/records/").is_some_and(|id| {
             Id::parse(Kind::Record, id.strip_suffix("/verification").unwrap_or(id)).is_ok()

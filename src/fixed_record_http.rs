@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::id::{Id, Kind};
 use crate::storage::FixedRecordState;
+use crate::storage::listing::MAX_PAGE_SIZE;
 use crate::storage::{DistributionGate, FixedRecordScope, RecordWriter, StorageError};
 
 pub use cors::CorsOrigins;
@@ -711,6 +712,27 @@ fn serve_request(
         }
         return Ok(true);
     }
+    if target.split('?').next() == Some("/v1/info") {
+        let info;
+        let (status, bytes) = if method != "GET" {
+            (405, METHOD_NOT_ALLOWED)
+        } else if target != "/v1/info" {
+            (400, INVALID)
+        } else {
+            info = relay_info(writer.blob_input_limit(), is_https, blob_put.is_some());
+            (200, info.as_bytes())
+        };
+        write_response_with_headers(
+            *reader.get_mut(),
+            write_deadline,
+            method,
+            status,
+            JSON,
+            bytes,
+            response_headers,
+        )?;
+        return Ok(true);
+    }
     if target.len() <= REQUEST_TARGET_LIMIT {
         let (path, query) = target
             .split_once('?')
@@ -857,6 +879,29 @@ fn serve_request(
         write_deadline,
         (deferred_response, response_headers),
     )
+}
+
+fn relay_info(max_blob_bytes: u64, receipts: bool, staged_upload: bool) -> String {
+    let mut features = vec!["fixed_reference", "pull_listing"];
+    if staged_upload {
+        features.push("staged_upload");
+    }
+    if receipts {
+        features.push("receipt_status");
+    }
+    serde_json::json!({
+        "api_version": "lngnb-http-1",
+        "record_profiles": [crate::record::PROFILE],
+        "validation_rules": "lngnb-validation-1",
+        "features": features,
+        "limits": {
+            "max_record_bytes": crate::cbor::MAX_RECORD.to_string(),
+            "max_blob_bytes": max_blob_bytes.to_string(),
+            "max_page_size": MAX_PAGE_SIZE,
+            "snapshot_ttl_seconds": crate::storage::listing::TTL.as_secs(),
+        }
+    })
+    .to_string()
 }
 
 fn bearer_secret(authorization: Option<&str>) -> Option<&str> {
@@ -1315,7 +1360,7 @@ fn parse_listing(path_id: Option<&str>, query: Option<&str>) -> Option<ListingRe
         None => 100,
         Some(raw) => {
             let n = raw.parse::<usize>().ok()?;
-            if !(1..=500).contains(&n) || n.to_string() != raw {
+            if !(1..=MAX_PAGE_SIZE).contains(&n) || n.to_string() != raw {
                 return None;
             }
             n
