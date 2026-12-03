@@ -1466,6 +1466,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
     }
     generate_https_certificate(&cert, &key);
     let origin_options = ["--https-allow-origin", "https://client.example"];
+    let restart_started = Instant::now();
     let mut restarted = Server::configured(&temp, &[&https_args[..], &origin_options].concat());
     let deadline = Instant::now() + Duration::from_secs(5);
     let restarted_address = loop {
@@ -1482,6 +1483,10 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
         );
         thread::sleep(Duration::from_millis(10));
     };
+    assert!(
+        restart_started.elapsed() >= Duration::from_secs(1),
+        "HTTPS became ready before the previous GET window expired",
+    );
     let read_only_info = info(restarted_address, "GET", "/v1/info");
     assert!(read_only_info.starts_with("HTTP/1.1 200 "));
     let (_, json) = read_only_info.split_once("\r\n\r\n").unwrap();

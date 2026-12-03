@@ -18,6 +18,7 @@ use std::{
 mod get_rate;
 
 pub const MAX_GET_RATE: u16 = 4096;
+pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
 pub const SCHEMA_VERSION: i64 = 37;
 const DB: &str = "database.sqlite";

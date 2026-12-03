@@ -1,8 +1,9 @@
 //! 一般GET用の短時間受付枠。同じwriterを使うHTTP(S)入口で共有する。
+use super::PUBLIC_GET_WINDOW;
 use std::{
     collections::{HashMap, VecDeque},
     net::IpAddr,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Default)]
@@ -22,7 +23,7 @@ impl GetRate {
         while self
             .events
             .front()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_secs(1))
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= PUBLIC_GET_WINDOW)
         {
             let (_, expired) = self.events.pop_front().expect("remaining event");
             let count = self.sources.get_mut(&expired).expect("admitted source");
@@ -46,6 +47,7 @@ impl GetRate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn public_get_rate_bounds_total_sources_and_window() {

@@ -1,7 +1,7 @@
 //! 前面の管理受理側と、明示された固定RecordのHTTP(S)待受け。
 use lngnb::fixed_record_http::{FixedRecordHttpsListener, FixedRecordLoopbackListener};
 use lngnb::storage::{
-    EvaluationLimits, Limits, LocalStartup, LocalStartupBudget,
+    EvaluationLimits, Limits, LocalStartup, LocalStartupBudget, PUBLIC_GET_WINDOW,
     admin_transport::{ConfigError, Error as TransportError, Listener},
 };
 use std::{
@@ -368,6 +368,11 @@ pub fn run(
     serve(path, config, https.as_ref(), &signals.stop, &reload, output)
 }
 
+/// 保存領域の排他取得後に以前の受付が頻度枠から外れるまで待つ。
+pub(crate) fn wait_for_public_get_window(locked_at: Instant) {
+    std::thread::sleep(PUBLIC_GET_WINDOW.saturating_sub(locked_at.elapsed()));
+}
+
 fn serve(
     path: &Path,
     overrides: Overrides,
@@ -409,6 +414,7 @@ fn serve(
         overrides.max_new_records,
     )
     .map_err(|_| Error::Unconfirmed)?;
+    let locked_at = Instant::now();
     let config = overrides.resolve(saved).ok_or(Error::Unconfirmed)?;
     if startup.needs_review() {
         return Err(Error::Unconfirmed);
@@ -423,6 +429,14 @@ fn serve(
             .checks_complete()
         {
             break;
+        }
+    }
+    if http.is_some() || https.is_some() {
+        wait_for_public_get_window(locked_at);
+        if stop.load(Ordering::SeqCst) {
+            drop(https);
+            drop(http);
+            return startup.pause().map_err(|_| Error::Unconfirmed);
         }
     }
     let writer = startup.into_writer().map_err(|_| Error::Unconfirmed)?;

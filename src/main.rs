@@ -493,7 +493,12 @@ fn serve_http_dev(
         .and_then(RecordStore::begin)
         .map_err(|_| AppError::Http("保存領域の正常起動を確認できませんでした"))?;
 
+    let locked_at = Instant::now();
     let result = (|| {
+        admin_server::wait_for_public_get_window(locked_at);
+        if signals.stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         writeln!(output, "開発用HTTP待受け http://{local_addr}")
             .and_then(|()| output.flush())
             .map_err(AppError::Output)?;
