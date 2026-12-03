@@ -893,6 +893,24 @@ impl RecordWriter {
         max_candidates: std::num::NonZeroU32,
         send: impl FnOnce(&mut std::fs::File, u64) -> std::io::Result<()>,
     ) -> Result<bool> {
+        let Some((mut file, length)) =
+            self.prepare_public_blob(blob_id, gate, scope, max_candidates)?
+        else {
+            return Ok(false);
+        };
+        send(&mut file, length).map_err(StorageError::Io)?;
+        Ok(true)
+    }
+
+    /// 公開根拠の照合を完了してから本文を返す。呼出し側は送信完了まで
+    /// 公開状態を同じ排他区間に保つ。
+    pub(crate) fn prepare_public_blob(
+        &mut self,
+        blob_id: Id,
+        gate: DistributionGate,
+        scope: FixedRecordScope,
+        max_candidates: std::num::NonZeroU32,
+    ) -> Result<Option<(std::fs::File, u64)>> {
         let (expected, genesis) = scope.publication_target();
         if blob_id.kind != Kind::Blob
             || genesis.is_some_and(|id| id.kind != Kind::Record)
@@ -901,7 +919,7 @@ impl RecordWriter {
             || self.failed
             || self.store.blob_recovery.needs_review()
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         let result: Result<_> = (|| {
@@ -945,11 +963,7 @@ impl RecordWriter {
         {
             self.failed = true;
         }
-        let Some((mut file, length)) = result? else {
-            return Ok(false);
-        };
-        send(&mut file, length).map_err(StorageError::Io)?;
-        Ok(true)
+        result
     }
 
     fn verified_public_blob(

@@ -577,11 +577,12 @@ fn serve_request(
                 (405, METHOD_NOT_ALLOWED)
             } else if let (Ok(id), Some(scope)) = (Id::parse(Kind::Blob, raw), parse_scope(query)) {
                 let limit = std::num::NonZeroU32::new(100).unwrap();
-                match writer.send_public_blob(id, gate, scope, limit, |file, length| {
-                    write_blob(stream, write_deadline, file, length)
-                }) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) | Err(StorageError::BudgetExceeded) => (404, BLOB_UNAVAILABLE),
+                match writer.prepare_public_blob(id, gate, scope, limit) {
+                    Ok(Some((mut file, length))) => {
+                        write_blob(stream, write_deadline, &mut file, length)?;
+                        return Ok(true);
+                    }
+                    Ok(None) | Err(StorageError::BudgetExceeded) => (404, BLOB_UNAVAILABLE),
                     Err(error) => return Err(error),
                 }
             } else {
