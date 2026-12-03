@@ -1,4 +1,5 @@
 //! 前面の管理受理側と、明示された固定RecordのHTTP(S)待受け。
+use lngnb::fixed_record_http::FixedRecordHttpsListener;
 use lngnb::storage::{
     EvaluationLimits, Limits, LocalStartup, LocalStartupBudget,
     admin_transport::{ConfigError, Error as TransportError, Listener},
@@ -371,11 +372,12 @@ fn serve(
     let mut https = https_options
         .map(|options| {
             let config = lngnb::server_tls::load_server_config(&options.cert, &options.key)?;
-            let mut listener = lngnb::fixed_record_http::FixedRecordHttpsListener::bind(
+            let mut listener = FixedRecordHttpsListener::bind(
                 options.address,
                 config,
                 options.host.clone(),
             )?;
+            listener.enable_interruptible_blob_send();
             if let Some(mode) = options.blob_put_mode {
                 if options.record_put {
                     listener.enable_submission_put(mode);
@@ -483,9 +485,14 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        listener
-            .serve_evaluation_if_pending()
-            .map_err(|_| Error::Unconfirmed)?;
+        let blob_pending = https
+            .as_ref()
+            .is_some_and(FixedRecordHttpsListener::blob_send_pending);
+        if !blob_pending {
+            listener
+                .serve_evaluation_if_pending()
+                .map_err(|_| Error::Unconfirmed)?;
+        }
         if stop.load(Ordering::SeqCst) {
             break;
         }
@@ -498,7 +505,7 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        if let Some(http) = &mut http {
+        if let Some(http) = http.as_mut().filter(|_| !blob_pending) {
             listener
                 .serve_loopback_http(http, Instant::now() + Duration::from_secs(2))
                 .map_err(|_| Error::Unconfirmed)?;
@@ -535,7 +542,14 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let mut connection = match listener.accept_for(Duration::from_millis(100)) {
+        let ipc_wait = if https
+            .as_ref()
+            .is_some_and(FixedRecordHttpsListener::blob_send_pending) {
+            Duration::from_millis(5)
+        } else {
+            Duration::from_millis(100)
+        };
+        let mut connection = match listener.accept_for(ipc_wait) {
             Ok(connection) => connection,
             Err(TransportError::Timeout) => continue,
             Err(_) => return Err(Error::Unconfirmed),
@@ -544,7 +558,13 @@ fn serve(
             break;
         }
         // 途中frame・不正Record・保存失敗・応答喪失のどれでもfinishへ進めない。
-        connection.serve_request().map_err(|_| Error::Unconfirmed)?;
+        connection
+            .serve_request_with_interrupt(|| {
+                if let Some(https) = &mut https {
+                    https.interrupt_blob_send();
+                }
+            })
+            .map_err(|_| Error::Unconfirmed)?;
     }
     // Connectionは全て終結済み。socket整理の失敗でもfinishしない。
     drop(https);
