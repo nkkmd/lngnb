@@ -12,6 +12,7 @@ use std::{
 
 pub const DEFAULT_WAITING_LIMIT: usize = 128;
 const ACCEPT_PER_TICK: usize = 16;
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const BUSY_BODY: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"policy_limit","message":"Request queue is full","retry_after_seconds":1}}"#;
 
@@ -91,7 +92,7 @@ impl HttpIntake {
                     Transport::Https => https.map(|https| &https.listener),
                 };
                 match listener {
-                    Some(listener) => accept_http(listener, Instant::now() + REQUEST_TIMEOUT),
+                    Some(listener) => accept_http(listener, Instant::now() + QUEUE_TIMEOUT),
                     None => Ok(None),
                 }
             };
@@ -109,6 +110,8 @@ impl HttpIntake {
             self.next = transport.other();
             if full {
                 self.start_overload_worker()?;
+                let mut connection = connection;
+                connection.deadline = Instant::now() + REQUEST_TIMEOUT;
                 let tls = match transport {
                     Transport::Http => None,
                     Transport::Https => {
@@ -135,6 +138,10 @@ impl HttpIntake {
 
     fn expire_waiting(&mut self) {
         let now = Instant::now();
+        self.expire_at(now);
+    }
+
+    fn expire_at(&mut self, now: Instant) {
         while self
             .waiting
             .front()
@@ -145,13 +152,17 @@ impl HttpIntake {
     }
 
     fn next_for(&mut self, transport: Transport) -> Option<AcceptedHttp> {
-        self.expire_waiting();
+        let now = Instant::now();
+        self.expire_at(now);
         if self
             .waiting
             .front()
             .is_some_and(|(kind, _)| *kind == transport)
         {
-            return self.waiting.pop_front().map(|(_, connection)| connection);
+            return self.waiting.pop_front().map(|(_, mut connection)| {
+                connection.deadline = now + REQUEST_TIMEOUT;
+                connection
+            });
         }
         None
     }
@@ -250,5 +261,21 @@ mod tests {
         assert_ne!(accepted.peer, first.local_addr().unwrap());
         assert!(intake.next_http().is_none());
         assert!(intake.worker.is_none());
+    }
+
+    #[test]
+    fn queued_connection_gets_a_separate_io_deadline_when_dispatched() {
+        let http = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let client = TcpStream::connect(http.local_addr().unwrap()).unwrap();
+        let mut intake = HttpIntake::new(1);
+        intake.accept(Some(&http), None).unwrap();
+
+        let dispatch = Instant::now();
+        let queue_deadline = intake.waiting.front().unwrap().1.deadline;
+        let accepted = intake.next_http().unwrap();
+        assert_eq!(accepted.peer, client.local_addr().unwrap());
+        assert!(accepted.deadline >= dispatch + REQUEST_TIMEOUT);
+        assert!(accepted.deadline <= Instant::now() + REQUEST_TIMEOUT);
+        assert_ne!(accepted.deadline, queue_deadline);
     }
 }
