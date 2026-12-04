@@ -106,6 +106,7 @@ impl RecordWriter {
             || self.store.blob_recovery.needs_review()
         {
             self.candidate_listings.clear();
+            self.catalog_listings.clear();
             return Ok(if token.is_some() {
                 Page::Invalid
             } else {

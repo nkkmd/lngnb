@@ -20,7 +20,7 @@ mod get_rate;
 pub const MAX_GET_RATE: u16 = 4096;
 pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 37;
+pub const SCHEMA_VERSION: i64 = 38;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -362,6 +362,8 @@ CREATE TABLE disclosure_records (
 ) STRICT;
 CREATE INDEX disclosure_records_by_knowledge ON disclosure_records(knowledge_id,record_id);
 CREATE INDEX disclosure_records_by_scope ON disclosure_records(knowledge_id,visible_scope,genesis,record_id)
+ WHERE visible_scope IS NOT NULL;
+CREATE INDEX disclosure_catalog_scopes ON disclosure_records(visible_scope,knowledge_id,genesis)
  WHERE visible_scope IS NOT NULL;
 CREATE TABLE disclosure_generations (
  knowledge_id BLOB NOT NULL CHECK(length(knowledge_id)=32),
@@ -1117,6 +1119,7 @@ pub struct RecordWriter {
     publication_block: Option<Id>,
     listings: Vec<listing::Snapshot>,
     candidate_listings: Vec<listing::CandidateSnapshot>,
+    catalog_listings: Vec<listing::CatalogSnapshot>,
     open_clock: (Option<i64>, std::time::Instant),
     rate_clock: submission_rate::RateClock,
     get_rate: get_rate::GetRate,
@@ -1149,6 +1152,7 @@ impl RecordWriter {
             publication_block: None,
             listings: Vec::new(),
             candidate_listings: Vec::new(),
+            catalog_listings: Vec::new(),
             open_clock: (None, std::time::Instant::now()),
             rate_clock: submission_rate::RateClock::default(),
             get_rate: get_rate::GetRate::default(),
@@ -1322,6 +1326,7 @@ mod filesystem_tests;
 mod evaluation_reference;
 pub use evaluation_reference::EvaluationReference;
 pub(crate) mod listing;
+pub use listing::{CatalogIdPage, CatalogRowId};
 mod publication;
 pub(crate) use publication::FixedRecordState;
 pub use publication::{
