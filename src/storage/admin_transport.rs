@@ -234,7 +234,7 @@ impl Listener {
     pub fn serve_admitted_http(
         &mut self,
         http: &mut crate::fixed_record_http::FixedRecordLoopbackListener,
-        accepted: Option<crate::fixed_record_http::AcceptedHttp>,
+        accepted: Option<crate::fixed_record_http::PreparedHttp>,
     ) -> Result<()> {
         self.serve_fixed_record(|writer| {
             http.serve_admitted(writer, super::DistributionGate::Open, accepted)
@@ -246,7 +246,7 @@ impl Listener {
         &mut self,
         https: &mut crate::fixed_record_http::FixedRecordHttpsListener,
         deadline: Instant,
-        accepted: Option<crate::fixed_record_http::AcceptedHttp>,
+        accepted: Option<crate::fixed_record_http::PreparedHttps>,
     ) -> Result<()> {
         let records = self.evaluation_records;
         self.serve_fixed_record(|writer| {

@@ -104,13 +104,56 @@ fn read_request_head_from<R: Read>(
     }
 }
 
-pub use intake::{DEFAULT_WAITING_LIMIT, HttpIntake};
+pub use intake::{DEFAULT_ACTIVE_LIMIT, DEFAULT_WAITING_LIMIT, HttpIntake};
 
 /// 受理からの絶対期限と接続元を保持する。受付枠だけでは公開判断を行わない。
 pub struct AcceptedHttp {
     socket: TcpStream,
     peer: SocketAddr,
     deadline: Instant,
+}
+
+pub struct PreparedHttp(PreparedRequest<TcpStream>);
+pub struct PreparedHttps(PreparedRequest<TlsStream>);
+
+type TlsStream = rustls::StreamOwned<rustls::ServerConnection, DeadlineTcp>;
+
+struct PreparedRequest<S> {
+    reader: BufReader<S>,
+    head: Vec<u8>,
+    peer: SocketAddr,
+    deadline: Instant,
+}
+
+impl<S: RequestStream> PreparedRequest<S> {
+    fn read(stream: S, peer: SocketAddr, deadline: Instant) -> io::Result<Self> {
+        let mut reader = BufReader::new(stream);
+        let head = read_request_head_from(&mut reader, deadline, |stream| {
+            stream.read_until_deadline(deadline)
+        })?;
+        Ok(Self {
+            reader,
+            head,
+            peer,
+            deadline,
+        })
+    }
+}
+
+fn prepare_http(accepted: AcceptedHttp) -> io::Result<PreparedHttp> {
+    accepted.socket.set_nonblocking(false)?;
+    PreparedRequest::read(accepted.socket, accepted.peer, accepted.deadline).map(PreparedHttp)
+}
+
+fn prepare_https(
+    accepted: AcceptedHttp,
+    config: &Arc<rustls::ServerConfig>,
+) -> io::Result<Option<PreparedHttps>> {
+    let peer = accepted.peer;
+    let deadline = accepted.deadline;
+    https_stream(accepted, config)?
+        .map(|stream| PreparedRequest::read(stream, peer, deadline).map(PreparedHttps))
+        .transpose()
 }
 
 fn accept_http(listener: &TcpListener, deadline: Instant) -> io::Result<Option<AcceptedHttp>> {
@@ -177,6 +220,8 @@ impl FixedRecordLoopbackListener {
             None
         } else {
             accept_http(&self.listener, deadline)?
+                .map(prepare_http)
+                .transpose()?
         };
         self.serve_admitted(writer, gate, accepted)
     }
@@ -185,7 +230,7 @@ impl FixedRecordLoopbackListener {
         &mut self,
         writer: &mut RecordWriter,
         gate: DistributionGate,
-        accepted: Option<AcceptedHttp>,
+        accepted: Option<PreparedHttp>,
     ) -> Result<Option<bool>, StorageError> {
         if let Some(mut pending) = self.pending_response.take() {
             if !pending.advance()? {
@@ -193,27 +238,24 @@ impl FixedRecordLoopbackListener {
             }
             return Ok(Some(true));
         }
-        let Some(AcceptedHttp {
-            socket: mut stream,
-            peer,
-            deadline,
-        }) = accepted
-        else {
+        let Some(PreparedHttp(mut request)) = accepted else {
             return Ok(None);
         };
-        stream.set_nonblocking(false)?;
+        let (deadline, peer) = (request.deadline, request.peer);
+        remaining(deadline)?;
         let mut deferred_response = None;
-        let handled = serve_request(
+        let handled = serve_request_head(
             writer,
             gate,
-            &mut stream,
-            (deadline, deadline),
+            (&mut request.reader, &request.head),
+            deadline,
             peer.ip(),
             None,
             self.interruptible_response_send
                 .then_some(&mut deferred_response),
         )?;
         if let Some(prepared) = deferred_response {
+            let stream = request.reader.into_inner();
             stream.set_nonblocking(true)?;
             self.pending_response = Some(PendingLoopbackResponse {
                 stream,
@@ -445,8 +487,10 @@ impl FixedRecordHttpsListener {
     ) -> Result<(), StorageError> {
         let accepted = if self.response_send_pending() {
             None
+        } else if let Some(accepted) = accept_http(&self.listener, deadline)? {
+            prepare_https(accepted, &self.config)?
         } else {
-            accept_http(&self.listener, deadline)?
+            None
         };
         self.serve_admitted(writer, gate, deadline, records, accepted)
     }
@@ -457,7 +501,7 @@ impl FixedRecordHttpsListener {
         gate: DistributionGate,
         deadline: Instant,
         records: u64,
-        accepted: Option<AcceptedHttp>,
+        accepted: Option<PreparedHttps>,
     ) -> Result<(), StorageError> {
         if let Some(mut pending) = self.pending_response.take() {
             if !pending.advance()? {
@@ -466,20 +510,17 @@ impl FixedRecordHttpsListener {
             return Ok(());
         }
         self.refresh_due(writer, records, deadline)?;
-        let Some(accepted) = accepted else {
+        let Some(PreparedHttps(mut request)) = accepted else {
             return self.adopt_pending_payload(writer, gate, deadline);
         };
-        let peer = accepted.peer;
-        let deadline = accepted.deadline;
-        let Some(mut stream) = https_stream(accepted, &self.config)? else {
-            return Ok(());
-        };
+        let (deadline, peer) = (request.deadline, request.peer);
+        remaining(deadline)?;
         let mut deferred_response = None;
-        let response = serve_request(
+        let response = serve_request_head(
             writer,
             gate,
-            &mut stream,
-            (deadline, deadline),
+            (&mut request.reader, &request.head),
+            deadline,
             peer.ip(),
             Some(HttpsRequest {
                 host: self.host.as_ref(),
@@ -492,6 +533,7 @@ impl FixedRecordHttpsListener {
             self.interruptible_response_send
                 .then_some(&mut deferred_response),
         );
+        let mut stream = request.reader.into_inner();
         if let Some(prepared) = deferred_response {
             response?;
             stream.sock.socket.set_nonblocking(true)?;
@@ -515,7 +557,7 @@ impl FixedRecordHttpsListener {
 fn https_stream(
     accepted: AcceptedHttp,
     config: &Arc<rustls::ServerConfig>,
-) -> io::Result<Option<rustls::StreamOwned<rustls::ServerConnection, DeadlineTcp>>> {
+) -> io::Result<Option<TlsStream>> {
     let AcceptedHttp {
         socket, deadline, ..
     } = accepted;
@@ -669,17 +711,18 @@ impl RequestStream for rustls::StreamOwned<rustls::ServerConnection, DeadlineTcp
 pub fn serve_fixed_record_connection(
     writer: &mut RecordWriter,
     gate: DistributionGate,
-    mut stream: TcpStream,
+    stream: TcpStream,
     read_deadline: Instant,
     write_deadline: Instant,
 ) -> Result<bool, StorageError> {
-    let peer = stream.peer_addr()?.ip();
-    serve_request(
+    let peer = stream.peer_addr()?;
+    let mut request = PreparedRequest::read(stream, peer, read_deadline)?;
+    serve_request_head(
         writer,
         gate,
-        &mut stream,
-        (read_deadline, write_deadline),
-        peer,
+        (&mut request.reader, &request.head),
+        write_deadline,
+        peer.ip(),
         None,
         None,
     )
@@ -692,11 +735,11 @@ struct HttpsRequest<'a> {
     blob_put: Option<(BlobPutMode, std::net::IpAddr, &'a mut Option<Instant>)>,
 }
 
-fn serve_request(
+fn serve_request_head(
     writer: &mut RecordWriter,
     gate: DistributionGate,
-    stream: &mut impl RequestStream,
-    (read_deadline, write_deadline): (Instant, Instant),
+    (reader, head): (&mut BufReader<impl RequestStream>, &[u8]),
+    write_deadline: Instant,
     peer: std::net::IpAddr,
     https: Option<HttpsRequest<'_>>,
     deferred_response: Option<&mut Option<PreparedResponse>>,
@@ -712,11 +755,7 @@ fn serve_request(
             )
         })
         .unwrap_or_default();
-    let mut reader = BufReader::new(stream);
-    let head = read_request_head_from(&mut reader, read_deadline, |stream| {
-        stream.read_until_deadline(read_deadline)
-    })?;
-    let allowed_origin = cors_origins.and_then(|origins| origins.allowed_origin(&head));
+    let allowed_origin = cors_origins.and_then(|origins| origins.allowed_origin(head));
     let cors_headers = allowed_origin.map(cors::response_headers);
     let response_headers = cors_headers.as_deref().unwrap_or_default();
     if head.starts_with(b"PUT /v1/blobs/")
@@ -727,9 +766,9 @@ fn serve_request(
             return blob_put::serve(
                 writer,
                 gate,
-                &mut reader,
+                reader,
                 blob_put::RequestHead {
-                    bytes: &head,
+                    bytes: head,
                     host: expected_host,
                     cors_headers: cors_headers.as_deref(),
                 },
@@ -739,21 +778,14 @@ fn serve_request(
         }
     }
     let (method, target, host, authorization) =
-        parse_bodyless_request(&head).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        parse_bodyless_request(head).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     if expected_host.is_some_and(|expected| HttpsHost::parse(host).as_ref() != Some(expected)) {
-        write_response(
-            *reader.get_mut(),
-            write_deadline,
-            method,
-            400,
-            JSON,
-            INVALID,
-        )?;
+        write_response(reader.get_mut(), write_deadline, method, 400, JSON, INVALID)?;
         return Ok(true);
     }
     if method == "GET" && !writer.admit_public_get(peer) {
         write_response_with_headers(
-            *reader.get_mut(),
+            reader.get_mut(),
             write_deadline,
             method,
             429,
@@ -765,10 +797,10 @@ fn serve_request(
     }
     if method == "OPTIONS" && cors_origins.is_some() {
         if let Some(headers) = allowed_origin.and_then(|origin| {
-            cors::preflight_headers(&head, origin, target, record_put, blob_put.is_some())
+            cors::preflight_headers(head, origin, target, record_put, blob_put.is_some())
         }) {
             write_response_with_headers(
-                *reader.get_mut(),
+                reader.get_mut(),
                 write_deadline,
                 method,
                 200,
@@ -778,7 +810,7 @@ fn serve_request(
             )?;
         } else {
             write_response(
-                *reader.get_mut(),
+                reader.get_mut(),
                 write_deadline,
                 method,
                 403,
@@ -799,7 +831,7 @@ fn serve_request(
             (200, info.as_bytes())
         };
         write_response_with_headers(
-            *reader.get_mut(),
+            reader.get_mut(),
             write_deadline,
             method,
             status,
@@ -853,7 +885,7 @@ fn serve_request(
                             "reasons": [],
                         });
                         write_response_with_headers(
-                            *reader.get_mut(),
+                            reader.get_mut(),
                             write_deadline,
                             method,
                             200,
@@ -870,7 +902,7 @@ fn serve_request(
                 (404, RECEIPT_UNAVAILABLE)
             };
             write_response_with_headers(
-                *reader.get_mut(),
+                reader.get_mut(),
                 write_deadline,
                 method,
                 status,
@@ -882,7 +914,7 @@ fn serve_request(
         }
         if path == "/v1/records" && method != "GET" && record_put {
             write_response_with_headers(
-                *reader.get_mut(),
+                reader.get_mut(),
                 write_deadline,
                 method,
                 405,
@@ -896,7 +928,7 @@ fn serve_request(
             if raw.is_empty() || raw.contains('/') {
                 return Ok(false);
             }
-            let stream = &mut **reader.get_mut();
+            let stream = reader.get_mut();
             let (status, body) = if method != "GET" {
                 (405, METHOD_NOT_ALLOWED)
             } else if let (Ok(id), Some(scope)) = (Id::parse(Kind::Blob, raw), parse_scope(query)) {
@@ -951,7 +983,7 @@ fn serve_request(
         gate,
         method,
         target,
-        *reader.get_mut(),
+        reader.get_mut(),
         write_deadline,
         (deferred_response, response_headers),
     )

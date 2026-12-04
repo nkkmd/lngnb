@@ -264,12 +264,77 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_tls_handshake_does_not_hold_the_shared_writer() {
+        use crate::fixed_record_http::{
+            FixedRecordHttpsListener, FixedRecordLoopbackListener, HttpIntake,
+        };
+        use crate::storage::{DistributionGate, Limits, RecordStore};
+        use std::{
+            io::Write,
+            net::TcpStream,
+            time::{Duration, Instant},
+        };
+
+        let temp = TempDir::new();
+        let (cert, key) = temp.certificate("concurrent");
+        let https = FixedRecordHttpsListener::bind(
+            ([127, 0, 0, 1], 0).into(),
+            load_server_config(&cert, &key).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut http = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let mut writer = RecordStore::initialize(&temp.0.join("data"), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let mut intake = HttpIntake::new(2, 1);
+
+        let stalled = TcpStream::connect(https.local_addr().unwrap()).unwrap();
+        stalled.set_nonblocking(true).unwrap();
+        intake.accept(Some(&http), Some(&https)).unwrap();
+
+        let mut client = TcpStream::connect(http.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client
+            .write_all(b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let limit = Instant::now() + Duration::from_secs(3);
+        let request = loop {
+            intake.accept(Some(&http), Some(&https)).unwrap();
+            if let Some(request) = intake.next_http() {
+                break request;
+            }
+            assert!(Instant::now() < limit, "HTTP did not become ready");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        http.serve_admitted(&mut writer, DistributionGate::Open, Some(request))
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert!(intake.has_pending());
+
+        // A failed reload can stop the unfinished HTTPS handshake immediately.
+        intake.drop_https();
+        assert_eq!((&stalled).read(&mut [0_u8]).unwrap(), 0);
+        assert!(!intake.has_pending());
+        writer.finish().unwrap();
+    }
+
+    #[test]
     fn https_overflow_returns_503_when_http_already_fills_the_shared_queue() {
         use crate::fixed_record_http::{
             FixedRecordHttpsListener, FixedRecordLoopbackListener, HttpIntake,
         };
         use crate::storage::{DistributionGate, Limits, RecordStore};
-        use std::{io::Write, net::TcpStream, time::Duration};
+        use std::{
+            io::Write,
+            net::TcpStream,
+            time::{Duration, Instant},
+        };
 
         let temp = TempDir::new();
         let (cert, key) = temp.certificate("overload");
@@ -284,8 +349,11 @@ mod tests {
             .unwrap()
             .begin()
             .unwrap();
-        let mut intake = HttpIntake::new(1);
+        let mut intake = HttpIntake::new(1, 1);
         let request = b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+        let stalled = TcpStream::connect(http.local_addr().unwrap()).unwrap();
+        intake.accept(Some(&http), Some(&https)).unwrap();
 
         let mut queued = TcpStream::connect(http.local_addr().unwrap()).unwrap();
         queued
@@ -293,7 +361,7 @@ mod tests {
             .unwrap();
         queued.write_all(request).unwrap();
         intake.accept(Some(&http), Some(&https)).unwrap();
-        assert!(intake.has_waiting());
+        assert!(intake.next_http().is_none());
 
         let socket = TcpStream::connect(https.local_addr().unwrap()).unwrap();
         socket
@@ -313,7 +381,18 @@ mod tests {
         assert!(!busy.contains("record_profiles"));
         assert!(intake.next_https().is_none());
 
-        let accepted = intake.next_http().expect("older HTTP request");
+        let limit = Instant::now() + Duration::from_secs(4);
+        let accepted = loop {
+            intake.accept(Some(&http), Some(&https)).unwrap();
+            if let Some(accepted) = intake.next_http() {
+                break accepted;
+            }
+            assert!(
+                Instant::now() < limit,
+                "queued HTTP request must be dispatched"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(
             http.serve_admitted(&mut writer, DistributionGate::Open, Some(accepted))
                 .unwrap(),
@@ -322,7 +401,8 @@ mod tests {
         let mut reply = String::new();
         queued.read_to_string(&mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 200 "));
-        assert!(!intake.has_waiting());
+        assert_eq!((&stalled).read(&mut [0_u8]).unwrap(), 0);
+        assert!(!intake.has_pending());
         writer.finish().unwrap();
     }
 

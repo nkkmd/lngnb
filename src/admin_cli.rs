@@ -80,6 +80,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let mut record = None;
     let mut dev_http_listen = None;
     let mut http_queue = None;
+    let mut http_concurrency = None;
     let mut get_per_second = None;
     let mut get_per_source_per_second = None;
     let mut https_listen = None;
@@ -130,6 +131,14 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
                 );
             }
             Some("--data-dir") if data.is_none() => data = Some(PathBuf::from(value)),
+            Some("--http-concurrency") if action == "serve" && http_concurrency.is_none() => {
+                let limit = number(value)
+                    .filter(|n| {
+                        (1..=lngnb::fixed_record_http::DEFAULT_ACTIVE_LIMIT as u64).contains(n)
+                    })
+                    .ok_or_else(usage)?;
+                http_concurrency = Some(limit as usize);
+            }
             Some("--http-queue") if action == "serve" && http_queue.is_none() => {
                 let limit = number(value)
                     .filter(|n| (1..=128).contains(n))
@@ -327,6 +336,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
             Action::Serve(Overrides {
                 dev_http_listen,
                 http_queue,
+                http_concurrency,
                 get_per_second,
                 get_per_source_per_second,
                 timeout_ms: timeout,
@@ -957,6 +967,8 @@ mod tests {
             "data",
             "--http-queue",
             "128",
+            "--http-concurrency",
+            "32",
             "--get-per-second",
             "200",
             "--get-per-source-per-second",
@@ -967,6 +979,14 @@ mod tests {
             panic!("serve");
         };
         assert_eq!(options.http_queue, Some(128));
+        assert_eq!(options.http_concurrency, Some(32));
+        for invalid in ["0", "33", "unlimited"] {
+            assert!(
+                parse_args(&["serve", "--data-dir", "data", "--http-concurrency", invalid])
+                    .is_err()
+            );
+        }
+        assert!(parse_args(&["status", "--data-dir", "data", "--http-concurrency", "1"]).is_err());
         assert_eq!(options.get_per_second, Some(200));
         assert_eq!(options.get_per_source_per_second, Some(30));
         for value in ["0", "129", "unlimited"] {
@@ -1203,6 +1223,7 @@ mod tests {
             Action::Serve(Overrides {
                 dev_http_listen: None,
                 http_queue: None,
+                http_concurrency: None,
                 get_per_second: None,
                 get_per_source_per_second: None,
                 timeout_ms: Some(500),
