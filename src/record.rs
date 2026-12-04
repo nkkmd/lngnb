@@ -432,6 +432,45 @@ impl LocalRecord {
     pub fn kind(&self) -> RecordKind {
         self.kind
     }
+
+    /// Catalogに公開する共通メタデータだけを、元の文字列のまま取り出す。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn catalog_metadata(&self) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let metadata = get(&self.body, "metadata")?;
+        let information_type = get(metadata, "information_type")?;
+        let mut result = serde_json::Map::new();
+        result.insert(
+            "information_type".into(),
+            serde_json::json!({
+                "namespace": text(get(information_type, "namespace")?)?,
+                "code": u63(get(information_type, "code")?)?.to_string(),
+            }),
+        );
+        result.insert(
+            "resource_type".into(),
+            text(get(metadata, "resource_type")?)?.into(),
+        );
+        for key in ["titles", "summaries"] {
+            let values = opt(metadata, key)?
+                .map(map)
+                .transpose()?
+                .unwrap_or_default();
+            let values = values
+                .iter()
+                .map(|(label, value)| Ok((label.clone(), serde_json::Value::from(text(value)?))))
+                .collect::<Result<serde_json::Map<_, _>>>()?;
+            result.insert(key.into(), values.into());
+        }
+        for key in ["tags", "languages"] {
+            let values = opt(metadata, key)?
+                .map(array)
+                .transpose()?
+                .unwrap_or_default();
+            let values = values.iter().map(text).collect::<Result<Vec<_>>>()?;
+            result.insert(key.into(), serde_json::json!(values));
+        }
+        Ok(result)
+    }
     /// 元bytesを変えず、署名された直接参照だけを読み取る。Genesisでは失敗する。
     /// 祖先探索・不足IDの推測・参照取得・現在版選択・pin/公開判定は行わない。
     pub fn revision_references(&self) -> Result<RevisionReferences> {
