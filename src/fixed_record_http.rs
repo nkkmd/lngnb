@@ -104,6 +104,27 @@ fn read_request_head_from<R: Read>(
     }
 }
 
+pub use intake::{DEFAULT_WAITING_LIMIT, HttpIntake};
+
+/// 受理からの絶対期限と接続元を保持する。受付枠だけでは公開判断を行わない。
+pub struct AcceptedHttp {
+    socket: TcpStream,
+    peer: SocketAddr,
+    deadline: Instant,
+}
+
+fn accept_http(listener: &TcpListener, deadline: Instant) -> io::Result<Option<AcceptedHttp>> {
+    match listener.accept() {
+        Ok((socket, peer)) => Ok(Some(AcceptedHttp {
+            socket,
+            peer,
+            deadline,
+        })),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// 明示的に起動する開発用の平文HTTP待受け。ループバックだけにbindする。
 pub struct FixedRecordLoopbackListener {
     listener: TcpListener,
@@ -152,16 +173,33 @@ impl FixedRecordLoopbackListener {
         gate: DistributionGate,
         deadline: Instant,
     ) -> Result<Option<bool>, StorageError> {
+        let accepted = if self.response_send_pending() {
+            None
+        } else {
+            accept_http(&self.listener, deadline)?
+        };
+        self.serve_admitted(writer, gate, accepted)
+    }
+
+    pub fn serve_admitted(
+        &mut self,
+        writer: &mut RecordWriter,
+        gate: DistributionGate,
+        accepted: Option<AcceptedHttp>,
+    ) -> Result<Option<bool>, StorageError> {
         if let Some(mut pending) = self.pending_response.take() {
             if !pending.advance()? {
                 self.pending_response = Some(pending);
             }
             return Ok(Some(true));
         }
-        let (mut stream, peer) = match self.listener.accept() {
-            Ok(pair) => pair,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(AcceptedHttp {
+            socket: mut stream,
+            peer,
+            deadline,
+        }) = accepted
+        else {
+            return Ok(None);
         };
         stream.set_nonblocking(false)?;
         let mut deferred_response = None;
@@ -405,6 +443,22 @@ impl FixedRecordHttpsListener {
         deadline: Instant,
         records: u64,
     ) -> Result<(), StorageError> {
+        let accepted = if self.response_send_pending() {
+            None
+        } else {
+            accept_http(&self.listener, deadline)?
+        };
+        self.serve_admitted(writer, gate, deadline, records, accepted)
+    }
+
+    pub(crate) fn serve_admitted(
+        &mut self,
+        writer: &mut RecordWriter,
+        gate: DistributionGate,
+        deadline: Instant,
+        records: u64,
+        accepted: Option<AcceptedHttp>,
+    ) -> Result<(), StorageError> {
         if let Some(mut pending) = self.pending_response.take() {
             if !pending.advance()? {
                 self.pending_response = Some(pending);
@@ -412,23 +466,14 @@ impl FixedRecordHttpsListener {
             return Ok(());
         }
         self.refresh_due(writer, records, deadline)?;
-        let (socket, peer) = match self.listener.accept() {
-            Ok(pair) => pair,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                return self.adopt_pending_payload(writer, gate, deadline);
-            }
-            Err(error) => return Err(error.into()),
+        let Some(accepted) = accepted else {
+            return self.adopt_pending_payload(writer, gate, deadline);
         };
-        socket.set_nonblocking(false)?;
-        let mut connection =
-            rustls::ServerConnection::new(Arc::clone(&self.config)).map_err(io::Error::other)?;
-        let mut socket = DeadlineTcp { socket, deadline };
-        // HTTPへ進む前にTLSを確立し、相手側の失敗はこの接続だけで処理する。
-        if connection.complete_io(&mut socket).is_err() || connection.is_handshaking() {
+        let peer = accepted.peer;
+        let deadline = accepted.deadline;
+        let Some(mut stream) = https_stream(accepted, &self.config)? else {
             return Ok(());
-        }
-
-        let mut stream = rustls::StreamOwned::new(connection, socket);
+        };
         let mut deferred_response = None;
         let response = serve_request(
             writer,
@@ -465,6 +510,23 @@ impl FixedRecordHttpsListener {
         self.adopt_pending_payload(writer, gate, deadline)?;
         response.map(|_| ())
     }
+}
+
+fn https_stream(
+    accepted: AcceptedHttp,
+    config: &Arc<rustls::ServerConfig>,
+) -> io::Result<Option<rustls::StreamOwned<rustls::ServerConnection, DeadlineTcp>>> {
+    let AcceptedHttp {
+        socket, deadline, ..
+    } = accepted;
+    socket.set_nonblocking(false)?;
+    let mut connection =
+        rustls::ServerConnection::new(Arc::clone(config)).map_err(io::Error::other)?;
+    let mut socket = DeadlineTcp { socket, deadline };
+    if connection.complete_io(&mut socket).is_err() || connection.is_handshaking() {
+        return Ok(None);
+    }
+    Ok(Some(rustls::StreamOwned::new(connection, socket)))
 }
 
 struct PreparedResponse {
@@ -1654,3 +1716,5 @@ mod tests {
 
 mod blob_put;
 mod cors;
+
+mod intake;

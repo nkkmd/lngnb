@@ -79,6 +79,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let mut reference = None;
     let mut record = None;
     let mut dev_http_listen = None;
+    let mut http_queue = None;
     let mut get_per_second = None;
     let mut get_per_source_per_second = None;
     let mut https_listen = None;
@@ -129,6 +130,12 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
                 );
             }
             Some("--data-dir") if data.is_none() => data = Some(PathBuf::from(value)),
+            Some("--http-queue") if action == "serve" && http_queue.is_none() => {
+                let limit = number(value)
+                    .filter(|n| (1..=128).contains(n))
+                    .ok_or_else(usage)?;
+                http_queue = Some(limit as usize);
+            }
             Some("--get-per-second") if action == "serve" && get_per_second.is_none() => {
                 get_per_second = Some(get_rate(value).ok_or_else(usage)?);
             }
@@ -319,6 +326,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         } else {
             Action::Serve(Overrides {
                 dev_http_listen,
+                http_queue,
                 get_per_second,
                 get_per_source_per_second,
                 timeout_ms: timeout,
@@ -947,6 +955,8 @@ mod tests {
             "serve",
             "--data-dir",
             "data",
+            "--http-queue",
+            "128",
             "--get-per-second",
             "200",
             "--get-per-source-per-second",
@@ -956,8 +966,12 @@ mod tests {
         let Action::Serve(options) = options.action else {
             panic!("serve");
         };
+        assert_eq!(options.http_queue, Some(128));
         assert_eq!(options.get_per_second, Some(200));
         assert_eq!(options.get_per_source_per_second, Some(30));
+        for value in ["0", "129", "unlimited"] {
+            assert!(parse_args(&["serve", "--data-dir", "data", "--http-queue", value]).is_err());
+        }
         for setting in ["--get-per-second", "--get-per-source-per-second"] {
             for value in ["0", "4097", "unlimited"] {
                 assert!(parse_args(&["serve", "--data-dir", "data", setting, value]).is_err());
@@ -1188,6 +1202,7 @@ mod tests {
             command.action,
             Action::Serve(Overrides {
                 dev_http_listen: None,
+                http_queue: None,
                 get_per_second: None,
                 get_per_source_per_second: None,
                 timeout_ms: Some(500),

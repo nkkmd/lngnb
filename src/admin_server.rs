@@ -1,5 +1,7 @@
 //! 前面の管理受理側と、明示された固定RecordのHTTP(S)待受け。
-use lngnb::fixed_record_http::{FixedRecordHttpsListener, FixedRecordLoopbackListener};
+use lngnb::fixed_record_http::{
+    DEFAULT_WAITING_LIMIT, FixedRecordHttpsListener, FixedRecordLoopbackListener, HttpIntake,
+};
 use lngnb::storage::{
     EvaluationLimits, Limits, LocalStartup, LocalStartupBudget, PUBLIC_GET_WINDOW,
     admin_transport::{ConfigError, Error as TransportError, Listener},
@@ -222,6 +224,7 @@ impl Config {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Overrides {
     pub dev_http_listen: Option<std::net::SocketAddr>,
+    pub http_queue: Option<usize>,
     pub get_per_second: Option<u16>,
     pub get_per_source_per_second: Option<u16>,
     pub timeout_ms: Option<u64>,
@@ -501,6 +504,7 @@ fn serve(
         .and_then(|()| output.flush())
         .map_err(|_| Error::Unconfirmed)?;
     }
+    let mut intake = HttpIntake::new(overrides.http_queue.unwrap_or(DEFAULT_WAITING_LIMIT));
     while !stop.load(Ordering::SeqCst) {
         listener
             .serve_status_if_pending()
@@ -531,14 +535,6 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        if let Some(http) = http.as_mut().filter(|_| !https_pending) {
-            listener
-                .serve_loopback_http(http, Instant::now() + Duration::from_secs(2))
-                .map_err(|_| Error::Unconfirmed)?;
-        }
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
         if let Some((options, active)) = https_options
             .zip(https.as_mut())
             .filter(|_| reload.swap(false, Ordering::SeqCst))
@@ -550,6 +546,7 @@ fn serve(
                 }
                 Err(_) => {
                     drop(https.take());
+                    intake.drop_https();
                     "HTTPS証明書または秘密鍵の再読込みに失敗し、HTTPS待受けを停止しました。"
                 }
             };
@@ -560,18 +557,45 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let http_pending = http
-            .as_ref()
-            .is_some_and(FixedRecordLoopbackListener::response_send_pending);
-        if let Some(https) = https.as_mut().filter(|_| !http_pending) {
+        intake
+            .accept(http.as_ref(), https.as_ref())
+            .map_err(|_| Error::Unconfirmed)?;
+        if let Some(http) = http.as_mut().filter(|_| !https_pending) {
             listener
-                .serve_https(https, Instant::now() + Duration::from_secs(2))
+                .serve_admitted_http(
+                    http,
+                    if http_pending {
+                        None
+                    } else {
+                        intake.next_http()
+                    },
+                )
                 .map_err(|_| Error::Unconfirmed)?;
         }
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let ipc_wait = if http_pending
+        let http_pending = http
+            .as_ref()
+            .is_some_and(FixedRecordLoopbackListener::response_send_pending);
+        if let Some(https) = https.as_mut().filter(|_| !http_pending) {
+            listener
+                .serve_admitted_https(
+                    https,
+                    Instant::now() + Duration::from_secs(2),
+                    if https_pending {
+                        None
+                    } else {
+                        intake.next_https()
+                    },
+                )
+                .map_err(|_| Error::Unconfirmed)?;
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let ipc_wait = if intake.has_waiting()
+            || http_pending
             || https
                 .as_ref()
                 .is_some_and(FixedRecordHttpsListener::response_send_pending)
@@ -603,6 +627,7 @@ fn serve(
     // Connectionは全て終結済み。socket整理の失敗でもfinishしない。
     drop(https);
     drop(http);
+    drop(intake);
     let writer = listener.close_writer().map_err(|_| Error::Unconfirmed)?;
     writer.finish().map_err(|_| Error::Unconfirmed)?;
     output
