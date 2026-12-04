@@ -4,8 +4,11 @@ use data_encoding::BASE32_NOPAD;
 use std::time::{Duration, Instant};
 
 mod candidates;
+mod catalog;
 pub(crate) use candidates::CandidateListing;
 pub(super) use candidates::CandidateSnapshot;
+pub(super) use catalog::CatalogSnapshot;
+pub use catalog::{CatalogIdPage, CatalogRowId};
 
 type Token = [u8; 32];
 pub(crate) const MAX_PAGE_SIZE: usize = 500;
@@ -73,10 +76,12 @@ impl RecordWriter {
         self.listings.retain(|snapshot| now < snapshot.deadline);
         self.candidate_listings
             .retain(|snapshot| snapshot.is_live(now));
+        self.catalog_listings
+            .retain(|snapshot| snapshot.is_live(now));
     }
 
     fn remaining_listing_budget(&self) -> Result<usize> {
-        if self.listings.len() + self.candidate_listings.len()
+        if self.listings.len() + self.candidate_listings.len() + self.catalog_listings.len()
             >= self.store.limits.listing_snapshots as usize
         {
             return Err(StorageError::BudgetExceeded);
@@ -86,6 +91,11 @@ impl RecordWriter {
                 .candidate_listings
                 .iter()
                 .map(CandidateSnapshot::bytes)
+                .sum::<usize>()
+            + self
+                .catalog_listings
+                .iter()
+                .map(CatalogSnapshot::bytes)
                 .sum::<usize>();
         Ok((self.store.limits.listing_bytes as usize).saturating_sub(used))
     }
@@ -112,6 +122,7 @@ impl RecordWriter {
         {
             self.listings.clear();
             self.candidate_listings.clear();
+            self.catalog_listings.clear();
             return Ok(hidden());
         }
         if !(1..=MAX_PAGE_SIZE).contains(&listing.page_size)
