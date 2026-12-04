@@ -8,6 +8,8 @@ use crate::{
 use curve25519_dalek::{edwards::CompressedEdwardsY, traits::IsIdentity};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
+pub mod metadata_search;
+
 pub const PROFILE: &str = "lngnb-library-core-1";
 const DOMAIN: &[u8] = b"lngnb:signature:library-core-1\0";
 
@@ -72,6 +74,10 @@ fn namespace(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_lowercase()
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+fn resource_type(s: &str) -> bool {
+    s.split_once(':')
+        .is_some_and(|(namespace_name, name)| namespace(namespace_name) && namespace(name))
 }
 fn language(s: &str) -> bool {
     (1..=64).contains(&s.len())
@@ -150,10 +156,7 @@ fn metadata(v: &Value) -> Result<()> {
         return invalid();
     }
     u63(get(it, "code")?)?;
-    if !text(get(v, "resource_type")?)?
-        .split_once(':')
-        .is_some_and(|(a, b)| namespace(a) && namespace(b))
-    {
+    if !resource_type(text(get(v, "resource_type")?)?) {
         return invalid();
     }
     for (name, max) in [("titles", 4096), ("summaries", 65536)] {
