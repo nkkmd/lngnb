@@ -1041,6 +1041,10 @@ impl RecordStore {
         LocalRecord::check(&bytes, Some(id)).map_err(|_| StorageError::Corrupt)
     }
     pub fn record(&self, id: Id) -> Result<Option<LocalRecord>> {
+        self.record_with_byte_budget(id, MAX_RECORD as u64)
+    }
+
+    fn record_with_byte_budget(&self, id: Id, remaining_bytes: u64) -> Result<Option<LocalRecord>> {
         if id.kind != Kind::Record {
             return Err(StorageError::Corrupt);
         }
@@ -1055,6 +1059,9 @@ impl RecordStore {
         if let Some(n) = length {
             if n <= 0 || n > MAX_RECORD as i64 {
                 return Err(StorageError::Corrupt);
+            }
+            if n as u64 > remaining_bytes {
+                return Err(StorageError::BudgetExceeded);
             }
         }
         let bytes: Option<Vec<u8>> = self

@@ -2,6 +2,22 @@
 
 use super::*;
 
+mod catalog;
+
+const CURRENT_CANDIDATE_STATES: &str = "SELECT h.record_id,r.visible_payload,r.visible_reason,
+                       CASE WHEN b.id IS NULL THEN
+                         (r.visible_payload='missing' AND f.reason IS NULL) OR
+                         (r.visible_payload='unavailable' AND r.visible_reason IS f.reason)
+                       ELSE r.visible_payload='verified' OR
+                         (r.visible_payload='unavailable' AND r.visible_reason='storage_corruption') END
+                     FROM disclosure_heads h
+                     LEFT JOIN disclosure_records r ON r.record_id=h.record_id
+                       AND r.knowledge_id=h.knowledge_id AND r.visible_scope=h.scope_genesis AND r.genesis=?3
+                     LEFT JOIN evaluations e ON e.record_id=r.record_id
+                     LEFT JOIN blobs b ON b.id=e.payload_blob
+                     LEFT JOIN blob_failures f ON f.id=e.payload_blob
+                     WHERE h.knowledge_id=?1 AND h.scope_genesis=?2 ORDER BY h.record_id";
+
 pub(crate) struct FixedRecordState {
     pub namespace: String,
     pub generation: i64,
@@ -592,19 +608,7 @@ impl RecordWriter {
                 };
                 let bytes = genesis.bytes;
                 let sql = if resolve {
-                    "SELECT h.record_id,r.visible_payload,r.visible_reason,
-                       CASE WHEN b.id IS NULL THEN
-                         (r.visible_payload='missing' AND f.reason IS NULL) OR
-                         (r.visible_payload='unavailable' AND r.visible_reason IS f.reason)
-                       ELSE r.visible_payload='verified' OR
-                         (r.visible_payload='unavailable' AND r.visible_reason='storage_corruption') END
-                     FROM disclosure_heads h
-                     LEFT JOIN disclosure_records r ON r.record_id=h.record_id
-                       AND r.knowledge_id=h.knowledge_id AND r.visible_scope=h.scope_genesis AND r.genesis=?3
-                     LEFT JOIN evaluations e ON e.record_id=r.record_id
-                     LEFT JOIN blobs b ON b.id=e.payload_blob
-                     LEFT JOIN blob_failures f ON f.id=e.payload_blob
-                     WHERE h.knowledge_id=?1 AND h.scope_genesis=?2 ORDER BY h.record_id"
+                    CURRENT_CANDIDATE_STATES
                 } else {
                     "SELECT record_id FROM disclosure_heads WHERE knowledge_id=?1
                      AND scope_genesis=?2 ORDER BY record_id"
