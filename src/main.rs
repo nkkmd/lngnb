@@ -55,7 +55,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb admin blob-cleanup-recover --data-dir PATH --run-id ID --reason TEXT
   lngnb admin config-change --data-dir PATH --request-timeout-ms N --max-new-records N --max-diagnostic-records N --startup-records-per-step N
   lngnb http dev-serve --data-dir PATH --listen LOOPBACK:PORT
-  lngnb admin serve --data-dir PATH [--dev-http-listen LOOPBACK:PORT] [--get-per-second N] [--get-per-source-per-second N] [--https-listen IP:PORT --https-cert PEM --https-key PEM [--https-put open|restricted | --https-blob-put open|restricted] [--https-host HOST[:PORT]] [--https-allow-origin ORIGIN]... [--public-base-url URL [--trusted-proxy-ip IP]...]] [--request-timeout-ms N] [--max-new-records N] [--max-diagnostic-records N] [--startup-records-per-step N] [--startup-record-bytes-per-step N] [--startup-blob-bytes-per-step N] [--startup-blob-targets-per-step N] [--startup-record-edges-per-step N] [--startup-evaluation-records-per-step N] [--sql-inspection-callbacks N] [--sql-inspection-timeout-ms N] [--startup-inspection-timeout-ms N] [--startup-record-input-timeout-ms N] [--startup-blob-input-timeout-ms N] [--startup-evaluation-timeout-ms N]
+  lngnb admin serve --data-dir PATH [--dev-http-listen LOOPBACK:PORT] [--http-queue N] [--get-per-second N] [--get-per-source-per-second N] [--https-listen IP:PORT --https-cert PEM --https-key PEM [--https-put open|restricted | --https-blob-put open|restricted] [--https-host HOST[:PORT]] [--https-allow-origin ORIGIN]... [--public-base-url URL [--trusted-proxy-ip IP]...]] [--request-timeout-ms N] [--max-new-records N] [--max-diagnostic-records N] [--startup-records-per-step N] [--startup-record-bytes-per-step N] [--startup-blob-bytes-per-step N] [--startup-blob-targets-per-step N] [--startup-record-edges-per-step N] [--startup-evaluation-records-per-step N] [--sql-inspection-callbacks N] [--sql-inspection-timeout-ms N] [--startup-inspection-timeout-ms N] [--startup-record-input-timeout-ms N] [--startup-blob-input-timeout-ms N] [--startup-evaluation-timeout-ms N]
   lngnb record submit --data-dir PATH --record PATH
   lngnb record post --url HTTPS_URL --state-dir PATH --record PATH --blob PATH [--ca-file PEM] [--token-file PATH]
   lngnb record admit-quarantined --data-dir PATH --record-id ID
@@ -477,7 +477,9 @@ fn serve_http_dev(
     address: std::net::SocketAddr,
     output: &mut impl Write,
 ) -> Result<(), AppError> {
-    use lngnb::fixed_record_http::FixedRecordLoopbackListener;
+    use lngnb::fixed_record_http::{
+        DEFAULT_WAITING_LIMIT, FixedRecordLoopbackListener, HttpIntake,
+    };
     use lngnb::storage::{DistributionGate, Limits, RecordStore, StorageError};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -494,6 +496,7 @@ fn serve_http_dev(
         .map_err(|_| AppError::Http("保存領域の正常起動を確認できませんでした"))?;
 
     let locked_at = Instant::now();
+    let mut intake = HttpIntake::new(DEFAULT_WAITING_LIMIT);
     let result = (|| {
         admin_server::wait_for_public_get_window(locked_at);
         if signals.stop.load(Ordering::SeqCst) {
@@ -503,8 +506,10 @@ fn serve_http_dev(
             .and_then(|()| output.flush())
             .map_err(AppError::Output)?;
         while !signals.stop.load(Ordering::SeqCst) {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            match listener.serve_ready(&mut writer, DistributionGate::Open, deadline) {
+            intake
+                .accept(Some(&listener), None)
+                .map_err(|_| AppError::Http("開発用HTTP待受けの受付に失敗しました"))?;
+            match listener.serve_admitted(&mut writer, DistributionGate::Open, intake.next_http()) {
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Ok(Some(_)) => (),
                 Err(StorageError::Io(error))
@@ -523,6 +528,7 @@ fn serve_http_dev(
         Ok(())
     })();
     drop(listener);
+    drop(intake);
     writer
         .finish()
         .map_err(|_| AppError::Http("保存領域の正常終了を確認できませんでした"))?;

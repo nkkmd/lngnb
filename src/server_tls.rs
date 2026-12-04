@@ -264,6 +264,69 @@ mod tests {
     }
 
     #[test]
+    fn https_overflow_returns_503_when_http_already_fills_the_shared_queue() {
+        use crate::fixed_record_http::{
+            FixedRecordHttpsListener, FixedRecordLoopbackListener, HttpIntake,
+        };
+        use crate::storage::{DistributionGate, Limits, RecordStore};
+        use std::{io::Write, net::TcpStream, time::Duration};
+
+        let temp = TempDir::new();
+        let (cert, key) = temp.certificate("overload");
+        let https = FixedRecordHttpsListener::bind(
+            ([127, 0, 0, 1], 0).into(),
+            load_server_config(&cert, &key).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut http = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let mut writer = RecordStore::initialize(&temp.0.join("data"), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let mut intake = HttpIntake::new(1);
+        let request = b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+        let mut queued = TcpStream::connect(http.local_addr().unwrap()).unwrap();
+        queued
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        queued.write_all(request).unwrap();
+        intake.accept(Some(&http), Some(&https)).unwrap();
+        assert!(intake.has_waiting());
+
+        let socket = TcpStream::connect(https.local_addr().unwrap()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut excess = rustls::StreamOwned::new(verified_client(&cert), socket);
+        intake.accept(Some(&http), Some(&https)).unwrap();
+        excess.write_all(request).unwrap();
+        let mut busy = String::new();
+        excess.read_to_string(&mut busy).unwrap();
+        assert!(busy.starts_with("HTTP/1.1 503 "));
+        assert!(busy.contains("Retry-After: 1\r\n"));
+        assert!(busy.contains("\"code\":\"policy_limit\""));
+        assert!(!busy.contains("record_profiles"));
+        assert!(intake.next_https().is_none());
+
+        let accepted = intake.next_http().expect("older HTTP request");
+        assert_eq!(
+            http.serve_admitted(&mut writer, DistributionGate::Open, Some(accepted))
+                .unwrap(),
+            Some(true)
+        );
+        let mut reply = String::new();
+        queued.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 "));
+        assert!(!intake.has_waiting());
+        writer.finish().unwrap();
+    }
+
+    #[test]
     fn blob_put_enforces_tls_framing_and_restricted_credentials() {
         use crate::fixed_record_http::FixedRecordHttpsListener;
         use crate::storage::{DistributionGate, Limits, RecordStore};

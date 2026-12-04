@@ -231,6 +231,35 @@ impl Listener {
         })
     }
 
+    pub fn serve_admitted_http(
+        &mut self,
+        http: &mut crate::fixed_record_http::FixedRecordLoopbackListener,
+        accepted: Option<crate::fixed_record_http::AcceptedHttp>,
+    ) -> Result<()> {
+        self.serve_fixed_record(|writer| {
+            http.serve_admitted(writer, super::DistributionGate::Open, accepted)
+                .map(|_| ())
+        })
+    }
+
+    pub fn serve_admitted_https(
+        &mut self,
+        https: &mut crate::fixed_record_http::FixedRecordHttpsListener,
+        deadline: Instant,
+        accepted: Option<crate::fixed_record_http::AcceptedHttp>,
+    ) -> Result<()> {
+        let records = self.evaluation_records;
+        self.serve_fixed_record(|writer| {
+            https.serve_admitted(
+                writer,
+                super::DistributionGate::Open,
+                deadline,
+                records,
+                accepted,
+            )
+        })
+    }
+
     fn serve_fixed_record(
         &mut self,
         serve: impl FnOnce(&mut super::RecordWriter) -> std::result::Result<(), StorageError>,
