@@ -1801,6 +1801,11 @@ fn foreground_https_revoke_interrupts_stalled_blob_send() {
     let mut received = vec![0; 16 * 1024];
     reader.read_exact(&mut received).unwrap();
 
+    // A request whose headers are still arriving must be checked after revocation.
+    let mut next = verified_https_client(&cert, address);
+    next.write_all(&request.as_bytes()[..request.len() - 2])
+        .unwrap();
+
     // Keep the receive window small and stop reading until the management request finishes.
     let revoke_start = Instant::now();
     let revoke = Command::new(env!("CARGO_BIN_EXE_lngnb"))
@@ -1822,6 +1827,8 @@ fn foreground_https_revoke_interrupts_stalled_blob_send() {
         "revocation waited for the HTTPS send deadline"
     );
 
+    next.write_all(b"\r\n").unwrap();
+
     // The old connection can still contain bytes handed off before revocation.
     if let Err(error) = reader.read_to_end(&mut received) {
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof, "{error}");
@@ -1829,8 +1836,6 @@ fn foreground_https_revoke_interrupts_stalled_blob_send() {
     assert!(received.len() < payload.len());
     assert!(payload.starts_with(&received));
 
-    let mut next = verified_https_client(&cert, address);
-    next.write_all(request.as_bytes()).unwrap();
     let mut response = Vec::new();
     next.read_to_end(&mut response).unwrap();
     assert!(response.starts_with(b"HTTP/1.1 404 Not Found\r\n"));

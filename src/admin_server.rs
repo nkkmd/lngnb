@@ -1,6 +1,7 @@
 //! 前面の管理受理側と、明示された固定RecordのHTTP(S)待受け。
 use lngnb::fixed_record_http::{
-    DEFAULT_WAITING_LIMIT, FixedRecordHttpsListener, FixedRecordLoopbackListener, HttpIntake,
+    DEFAULT_ACTIVE_LIMIT, DEFAULT_WAITING_LIMIT, FixedRecordHttpsListener,
+    FixedRecordLoopbackListener, HttpIntake,
 };
 use lngnb::storage::{
     EvaluationLimits, Limits, LocalStartup, LocalStartupBudget, PUBLIC_GET_WINDOW,
@@ -225,6 +226,7 @@ impl Config {
 pub struct Overrides {
     pub dev_http_listen: Option<std::net::SocketAddr>,
     pub http_queue: Option<usize>,
+    pub http_concurrency: Option<usize>,
     pub get_per_second: Option<u16>,
     pub get_per_source_per_second: Option<u16>,
     pub timeout_ms: Option<u64>,
@@ -504,7 +506,10 @@ fn serve(
         .and_then(|()| output.flush())
         .map_err(|_| Error::Unconfirmed)?;
     }
-    let mut intake = HttpIntake::new(overrides.http_queue.unwrap_or(DEFAULT_WAITING_LIMIT));
+    let mut intake = HttpIntake::new(
+        overrides.http_concurrency.unwrap_or(DEFAULT_ACTIVE_LIMIT),
+        overrides.http_queue.unwrap_or(DEFAULT_WAITING_LIMIT),
+    );
     while !stop.load(Ordering::SeqCst) {
         listener
             .serve_status_if_pending()
@@ -594,7 +599,7 @@ fn serve(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let ipc_wait = if intake.has_waiting()
+        let ipc_wait = if intake.has_pending()
             || http_pending
             || https
                 .as_ref()

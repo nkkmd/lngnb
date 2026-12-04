@@ -156,7 +156,7 @@ pub(super) struct RequestHead<'a> {
 pub(super) fn serve<S: RequestStream>(
     writer: &mut RecordWriter,
     gate: DistributionGate,
-    reader: &mut BufReader<&mut S>,
+    reader: &mut BufReader<S>,
     head: RequestHead<'_>,
     (mode, source, refresh): (BlobPutMode, IpAddr, &mut Option<Instant>),
     deadline: Instant,
@@ -260,7 +260,7 @@ pub(super) fn serve<S: RequestStream>(
         headers.push_str("WWW-Authenticate: Bearer\r\n");
     }
     write_response_with_headers(
-        *reader.get_mut(),
+        reader.get_mut(),
         deadline,
         "PUT",
         status,
