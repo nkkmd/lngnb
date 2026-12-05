@@ -1,7 +1,8 @@
 //! A4.2のCatalog行を、Knowledgeごとの現在候補から組み立てる。
 
 use super::*;
-use crate::record::RecordKind;
+use crate::record::{RecordKind, metadata_search::MatchedField};
+use crate::storage::listing::SearchQuery;
 
 impl RecordWriter {
     /// 指定したKnowledgeと公開範囲の候補を一つの読取りスナップショットで照合する。
@@ -126,6 +127,15 @@ impl RecordStore {
         id: CatalogRowId,
         remaining_bytes: &mut u64,
     ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let record = self.catalog_record(id, remaining_bytes)?;
+        catalog_metadata_row(&record, id)
+    }
+
+    pub(in crate::storage) fn catalog_record(
+        &self,
+        id: CatalogRowId,
+        remaining_bytes: &mut u64,
+    ) -> Result<LocalRecord> {
         let record = self
             .record_with_byte_budget(id.revision_id, *remaining_bytes)?
             .ok_or(StorageError::Corrupt)?;
@@ -136,16 +146,24 @@ impl RecordStore {
         {
             return Err(StorageError::Corrupt);
         }
-        let mut row = record
-            .catalog_metadata()
-            .map_err(|_| StorageError::Corrupt)?;
-        row.insert("knowledge_id".into(), id.knowledge_id.to_string().into());
-        row.insert(
-            "genesis_record_id".into(),
-            id.genesis_record_id.to_string().into(),
-        );
-        row.insert("revision_id".into(), id.revision_id.to_string().into());
-        Ok(row)
+        Ok(record)
+    }
+
+    pub(in crate::storage) fn history_record_available(
+        &self,
+        tx: &Transaction<'_>,
+        revision: Id,
+    ) -> Result<bool> {
+        Ok(tx.prepare_cached(
+            "WITH RECURSIVE deps(id) AS (
+                 SELECT ?1
+                 UNION SELECT p.parent FROM deps d CROSS JOIN parent_edges p ON p.child=d.id
+             ) SELECT NOT EXISTS(SELECT 1 FROM deps d
+                 LEFT JOIN evaluations e ON e.record_id=d.id
+                 LEFT JOIN blob_objects b ON b.id=e.payload_blob
+                 LEFT JOIN known_invalid k ON k.record_id=d.id
+                 WHERE e.validation IS NOT 'valid' OR k.record_id IS NOT NULL OR b.byte_length<>e.declared_length)",
+        )?.query_row([revision.bytes], |row| row.get(0))?)
     }
 
     // 呼び出し側の同じtxで、固定集合の全scopeの公開可否と取消し世代を検査済み。
@@ -153,7 +171,9 @@ impl RecordStore {
         &self,
         tx: &Transaction<'_>,
         key: &[u8],
+        scope: FixedRecordScope,
         ids: &[CatalogRowId],
+        search: Option<&SearchQuery>,
     ) -> Result<String> {
         let mut items = String::new();
         let mut remaining_bytes = self.limits.scan_bytes;
@@ -193,22 +213,59 @@ impl RecordStore {
             let count = match scope_state {
                 Some((previous, count)) if previous == knowledge => count,
                 _ => {
-                    let count = tx.query_row(
-                        "SELECT count(*) FROM disclosure_heads WHERE knowledge_id=?1 AND scope_genesis=?2",
-                        params![knowledge.bytes, key],
-                        |row| row.get::<_, u64>(0),
-                    )?;
+                    let count = if search.is_some_and(|query| query.history)
+                        && self
+                            .current_disclosure(tx, knowledge, scope, key)?
+                            .is_none()
+                    {
+                        None
+                    } else {
+                        Some(tx.query_row(
+                            "SELECT count(*) FROM disclosure_heads WHERE knowledge_id=?1 AND scope_genesis=?2",
+                            params![knowledge.bytes, key],
+                            |row| row.get::<_, u64>(0),
+                        )?)
+                    };
                     scope_state = Some((knowledge, count));
                     count
                 }
             };
-            let mut row = self.project_catalog_record(*id, &mut remaining_bytes)?;
+            let record = self.catalog_record(*id, &mut remaining_bytes)?;
+            let mut row = catalog_metadata_row(&record, *id)?;
+            if let Some(search) = search {
+                let matched = search
+                    .terms
+                    .match_revision(&record)
+                    .map_err(|_| StorageError::Corrupt)?
+                    .ok_or(StorageError::Corrupt)?;
+                let fields: Vec<_> = matched
+                    .matched_fields
+                    .into_iter()
+                    .map(|field| match field {
+                        MatchedField::Titles => "titles",
+                        MatchedField::Summaries => "summaries",
+                        MatchedField::Tags => "tags",
+                    })
+                    .collect();
+                row.insert(
+                    "matched_revision_id".into(),
+                    matched.matched_revision_id.to_string().into(),
+                );
+                row.insert("matched_fields".into(), serde_json::json!(fields));
+                row.insert(
+                    "matched_languages".into(),
+                    serde_json::json!(matched.matched_languages),
+                );
+            }
             row.insert(
                 "local_state".into(),
                 catalog_state(key, id.genesis_record_id, namespace, generation),
             );
             row.insert("payload_status".into(), payload.into());
-            row.insert("candidate_count".into(), count.to_string().into());
+            row.insert(
+                "candidate_count".into(),
+                serde_json::json!(count.map(|count| count.to_string())),
+            );
             let row = serde_json::Value::Object(row).to_string();
             if items.len() + row.len() + 1 > self.limits.listing_bytes as usize {
                 return Err(StorageError::BudgetExceeded);
@@ -220,6 +277,22 @@ impl RecordStore {
         }
         Ok(items)
     }
+}
+
+fn catalog_metadata_row(
+    record: &LocalRecord,
+    id: CatalogRowId,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut row = record
+        .catalog_metadata()
+        .map_err(|_| StorageError::Corrupt)?;
+    row.insert("knowledge_id".into(), id.knowledge_id.to_string().into());
+    row.insert(
+        "genesis_record_id".into(),
+        id.genesis_record_id.to_string().into(),
+    );
+    row.insert("revision_id".into(), id.revision_id.to_string().into());
+    Ok(row)
 }
 
 fn catalog_state(

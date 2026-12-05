@@ -1042,7 +1042,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
             "api_version": "lngnb-http-1",
             "record_profiles": ["lngnb-library-core-1"],
             "validation_rules": "lngnb-validation-1",
-            "features": ["fixed_reference", "pull_listing", "catalog", "staged_upload", "receipt_status"],
+            "features": ["fixed_reference", "pull_listing", "catalog", "metadata_search", "staged_upload", "receipt_status"],
             "limits": {
                 "max_record_bytes": "2097152", "max_blob_bytes": "16777216",
                 "max_page_size": 500, "snapshot_ttl_seconds": 600
@@ -1062,6 +1062,21 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
     assert_eq!(catalog["items"].as_array().unwrap().len(), 1);
     assert_eq!(catalog["items"][0]["revision_id"], shared.id().to_string());
     assert_eq!(catalog["items"][0]["payload_status"], "verified");
+    let knowledge = shared.revision_references().unwrap().knowledge_id;
+    let search = info(
+        address,
+        "GET",
+        &format!("/v1/search?scope=untrusted&genesis_id={id}&knowledge_id={knowledge}"),
+    );
+    assert!(search.starts_with("HTTP/1.1 200 "));
+    let (_, json) = search.split_once("\r\n\r\n").unwrap();
+    let search: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(search["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        search["items"][0]["matched_revision_id"],
+        shared.id().to_string()
+    );
+
     let put_body = b"stage me";
     let put_id = lngnb::id::blob_id(put_body);
     let put = |extra: &str, data: &[u8]| {
@@ -1508,6 +1523,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
             "fixed_reference",
             "pull_listing",
             "catalog",
+            "metadata_search",
             "receipt_status"
         ])
     );
