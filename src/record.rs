@@ -553,6 +553,11 @@ impl LocalRecord {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn payload_media_type(&self) -> Result<&str> {
+        text(get(get(&self.body, "payload")?, "media_type")?)
+    }
+
     pub(crate) fn payload(&self) -> Result<Option<([u8; 32], u64)>> {
         if self.kind == RecordKind::Genesis {
             return Ok(None);

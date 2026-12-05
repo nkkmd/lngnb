@@ -626,4 +626,164 @@ mod tests {
         assert_eq!(get("/?q=x&q=y").0, 400);
         assert_eq!(get("/?page_size=5").0, 400);
     }
+
+    #[test]
+    fn browser_displays_only_complete_utf8_plain_text_and_downloads_the_exact_public_payload() {
+        use crate::cbor::Value;
+        use crate::fixed_record_http::FixedRecordLoopbackListener;
+        use crate::storage::evaluation::tests::{key, set};
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::{Duration, Instant};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let make = |media: &str, bytes: &[u8], title: &str| {
+            let mut body = rev(&[], bytes.len() as u64, title).body().clone();
+            let Value::Map(fields) = &mut body else {
+                unreachable!()
+            };
+            let payload = &mut fields
+                .iter_mut()
+                .find(|(name, _)| name == "payload")
+                .unwrap()
+                .1;
+            set(
+                payload,
+                "blob_id",
+                Value::Bytes(crate::id::blob_id(bytes).bytes.to_vec()),
+            );
+            set(payload, "media_type", Value::Text(media.into()));
+            LocalRecord::sign(body, &key()).unwrap()
+        };
+        let plain = "日本語 <script>alert(1)</script> &".as_bytes();
+        let invalid = b"valid prefix\xff".as_slice();
+        let executable = b"<svg onload='alert(1)'></svg>".as_slice();
+        let large = vec![b'x'; 256 * 1024 + 1];
+        let plain_revision = make("text/plain", plain, "plain");
+        let invalid_revision = make("text/plain", invalid, "invalid");
+        let svg = make("image/svg+xml", executable, "svg");
+        let oversized = make("text/plain", &large, "large");
+        let shared = make("text/plain", plain, "another published reference");
+        let missing = make("text/plain", b"absent", "missing");
+        let revisions = [
+            &plain_revision,
+            &invalid_revision,
+            &svg,
+            &oversized,
+            &shared,
+            &missing,
+        ];
+        writer.insert(&genesis).unwrap();
+        for record in revisions {
+            writer.insert(record).unwrap();
+        }
+        for data in [plain, invalid, executable, &large] {
+            writer.put_blob(crate::id::blob_id(data), data).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "pin")
+            .unwrap();
+        for record in revisions {
+            writer
+                .save_manual_publication_change(
+                    record.id(),
+                    ManualPublicationChange::ApprovePublic,
+                    "allow",
+                )
+                .unwrap();
+        }
+
+        let mut listener = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let mut get = |writer: &mut RecordWriter, target: &str| {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            write!(client, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert_eq!(
+                listener
+                    .serve_ready(writer, DistributionGate::Open, deadline)
+                    .unwrap(),
+                Some(true)
+            );
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).unwrap();
+            let end = response
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap();
+            (
+                String::from_utf8(response[..end].to_vec()).unwrap(),
+                response[end + 4..].to_vec(),
+            )
+        };
+        let path =
+            |record: &LocalRecord| format!("/view/{knowledge}/{}/{}", genesis.id(), record.id());
+        let (_, html) = get(&mut writer, &path(&plain_revision));
+        let html = String::from_utf8(html).unwrap();
+        assert!(html.contains(
+            "<pre><code>日本語 &lt;script&gt;alert(1)&lt;/script&gt; &amp;</code></pre>"
+        ));
+        assert!(!html.contains("<script>"));
+        for (record, data, media) in [
+            (&plain_revision, plain, "text/plain"),
+            (&invalid_revision, invalid, "text/plain"),
+            (&svg, executable, "image/svg+xml"),
+            (&oversized, &large, "text/plain"),
+        ] {
+            let (_, html) = get(&mut writer, &path(record));
+            let html = String::from_utf8(html).unwrap();
+            assert!(html.contains(&format!("宣言媒体型 <code>{media}</code>")));
+            assert!(html.contains("本文をダウンロード"));
+            assert_eq!(html.contains("<pre>"), record.id() == plain_revision.id());
+            assert!(!html.contains("valid prefix"));
+            assert!(!html.contains("<svg"));
+            let (headers, body) = get(&mut writer, &format!("{}?download=1", path(record)));
+            assert!(headers.starts_with("HTTP/1.1 200 "));
+            assert!(headers.contains("Content-Type: application/octet-stream"));
+            assert!(headers.contains("X-Content-Type-Options: nosniff"));
+            assert!(headers.contains(&format!(
+                "Content-Disposition: attachment; filename=\"{}\"",
+                crate::id::blob_id(data)
+            )));
+            assert_eq!(body, data);
+        }
+        let plain_download = format!("{}?download=1", path(&plain_revision));
+        writer
+            .save_manual_publication_change(
+                plain_revision.id(),
+                ManualPublicationChange::Revoke,
+                "hide",
+            )
+            .unwrap();
+        let revoked = get(&mut writer, &plain_download);
+        assert!(revoked.0.starts_with("HTTP/1.1 404 "));
+        let wrong = Id {
+            kind: Kind::Knowledge,
+            bytes: [0; 32],
+        };
+        assert_eq!(
+            revoked,
+            get(
+                &mut writer,
+                &format!("/view/{wrong}/{}/{}?download=1", genesis.id(), shared.id())
+            )
+        );
+        assert_eq!(
+            revoked,
+            get(&mut writer, &format!("{}?download=1", path(&missing)))
+        );
+        assert_eq!(
+            get(&mut writer, &format!("{}?download=1", path(&shared))).1,
+            plain
+        );
+    }
 }

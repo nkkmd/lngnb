@@ -1338,11 +1338,11 @@ pub(crate) mod listing;
 pub use listing::{CatalogIdPage, CatalogRowId};
 mod publication;
 mod search_index;
-pub(crate) use publication::FixedRecordState;
 pub use publication::{
     DistributionGate, FixedRecordScope, ManualPublicationChange, PublicationAnchor,
     PublicationPermission, RecordPublication, SavedPublicationPermission,
 };
+pub(crate) use publication::{FixedRecordState, FixedView};
 
 mod auto_publication;
 mod pin;
