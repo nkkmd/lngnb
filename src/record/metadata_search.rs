@@ -33,6 +33,9 @@ pub struct MetadataMatch<'a> {
     pub matched_languages: BTreeSet<&'a str>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) const SEARCH_RULES: &str = "lngnb-search-1";
+
 fn normalize(value: &str) -> String {
     let nfkc = ComposingNormalizer::new_nfkc();
     let folded = CaseMapper::new().fold_string(&nfkc.normalize(value));
@@ -128,6 +131,19 @@ impl MetadataQuery {
             + self.language.as_ref().map_or(0, String::capacity)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_indexable_terms(&self) -> bool {
+        !self.terms.is_empty()
+    }
+
+    // A5では、値同士を連結せず、すべての語を同じ版の値の集合で照合する。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn indexed_terms_match(&self, values: &[String]) -> bool {
+        self.terms
+            .iter()
+            .all(|term| values.iter().any(|value| value.contains(term)))
+    }
+
     /// 一つの局所検査済みRevisionの署名済みmetadataだけを照合する。
     pub fn match_revision<'a>(&self, record: &'a LocalRecord) -> Result<Option<MetadataMatch<'a>>> {
         if record.kind != RecordKind::Revision
@@ -205,6 +221,25 @@ impl MetadataQuery {
         }
         Ok(found.into_iter().all(|seen| seen).then_some(matched))
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn normalized_revision_values(record: &LocalRecord) -> Result<Vec<String>> {
+    let metadata = get(record.body(), "metadata")?;
+    let mut normalized = Vec::new();
+    for field in ["titles", "summaries"] {
+        if let Some(values) = opt(metadata, field)? {
+            for (_, value) in map(values)? {
+                normalized.push(normalize(text(value)?));
+            }
+        }
+    }
+    if let Some(tags) = opt(metadata, "tags")? {
+        for tag in array(tags)? {
+            normalized.push(normalize(text(tag)?));
+        }
+    }
+    Ok(normalized)
 }
 
 #[cfg(test)]

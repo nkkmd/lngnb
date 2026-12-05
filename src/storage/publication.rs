@@ -393,11 +393,24 @@ impl RecordStore {
         for (knowledge, scope) in changed {
             advance_disclosure(tx, &knowledge, &scope)?;
         }
+        let mut index_bytes = self.limits.scan_bytes;
         for (id, knowledge, genesis, old, new, (payload, reason)) in updates {
             tx.execute(
                 "UPDATE disclosure_records SET visible_scope=?1,visible_payload=?2,visible_reason=?3 WHERE record_id=?4",
                 params![new, payload, reason, id],
             )?;
+            if id != genesis && old != new {
+                self.sync_search_index(
+                    tx,
+                    Id {
+                        kind: Kind::Record,
+                        bytes: id,
+                    },
+                    new.is_some(),
+                    &mut index_bytes,
+                    started,
+                )?;
+            }
             // 移動元には非開示への変更、移動先には新たな開示内容だけを記録する。
             let removed = old.as_ref().filter(|scope| Some(*scope) != new.as_ref());
             for scope in removed.into_iter().chain(new.as_ref()) {

@@ -20,7 +20,7 @@ mod get_rate;
 pub const MAX_GET_RATE: u16 = 4096;
 pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 38;
+pub const SCHEMA_VERSION: i64 = 39;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -371,6 +371,15 @@ CREATE TABLE disclosure_generations (
  namespace BLOB NOT NULL UNIQUE CHECK(length(namespace)=32),
  generation INTEGER NOT NULL CHECK(generation>=1),
  PRIMARY KEY(knowledge_id,scope_genesis)
+) STRICT;
+CREATE TABLE metadata_search_index (
+ record_id BLOB PRIMARY KEY NOT NULL REFERENCES disclosure_records(record_id),
+ visible_scope BLOB NOT NULL CHECK(length(visible_scope) IN (0,32)),
+ namespace BLOB NOT NULL REFERENCES disclosure_generations(namespace) CHECK(length(namespace)=32),
+ generation INTEGER NOT NULL CHECK(generation>=1),
+ rules TEXT NOT NULL,
+ values_json TEXT NOT NULL,
+ digest BLOB NOT NULL CHECK(length(digest)=32)
 ) STRICT;
 CREATE TABLE disclosure_heads (
  knowledge_id BLOB NOT NULL, scope_genesis BLOB NOT NULL,
@@ -1328,6 +1337,7 @@ pub use evaluation_reference::EvaluationReference;
 pub(crate) mod listing;
 pub use listing::{CatalogIdPage, CatalogRowId};
 mod publication;
+mod search_index;
 pub(crate) use publication::FixedRecordState;
 pub use publication::{
     DistributionGate, FixedRecordScope, ManualPublicationChange, PublicationAnchor,

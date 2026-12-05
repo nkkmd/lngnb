@@ -405,6 +405,15 @@ impl RecordStore {
                     if history && !self.history_record_available(tx, id.revision_id)? {
                         continue;
                     }
+                    if self.indexed_search_miss(
+                        tx,
+                        id.revision_id,
+                        key,
+                        &query.terms,
+                        &mut remaining_bytes,
+                    )? {
+                        continue;
+                    }
                     let record = self.catalog_record(id, &mut remaining_bytes)?;
                     if query
                         .terms
