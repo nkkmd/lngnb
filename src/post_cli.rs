@@ -1,5 +1,5 @@
 //! A8.4のHTTPS投稿と手動再開。受付の秘密はローカルの状態fileへだけ保存する。
-mod https;
+pub(crate) mod https;
 
 use crate::AppError;
 use lngnb::{

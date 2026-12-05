@@ -19,6 +19,8 @@ mod document_history_cli;
 #[cfg(target_os = "linux")]
 mod document_inspect_cli;
 #[cfg(target_os = "linux")]
+mod document_open_cli;
+#[cfg(target_os = "linux")]
 mod key_cli;
 #[cfg(target_os = "linux")]
 mod post_cli;
@@ -65,6 +67,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb record approve-publication --data-dir PATH --record-id ID --mode public|untrusted --reason TEXT
   lngnb record revoke-publication --data-dir PATH --record-id ID --reason TEXT
   lngnb admin evaluation-history --data-dir PATH --evaluation-ref REF --record-id RECORD_ID
+  lngnb document open --url URL --reference FIXED_REFERENCE [--ca-file PEM]
   lngnb document history --data-dir PATH --knowledge-id KNOWLEDGE_ID --genesis-id GENESIS_ID
   lngnb document inspect --data-dir PATH --knowledge-id KNOWLEDGE_ID --genesis-id GENESIS_ID --revision-id REVISION_ID
   lngnb document create --data-dir PATH --key-dir PATH --name NAME --expect-key-id KEY_ID --payload PATH --metadata PATH [--media-type TYPE] [--max-payload-bytes N]
@@ -116,6 +119,7 @@ config show は設定候補の表示だけを行います。
 data recovery-confirm は期待世代・復旧内容・未確認事項を指定して根拠を再検査・記録します。手動待ち解除・明示再開は行いません。
 data resume-local は最新の実確認履歴と現在の保存状態を再照合し、ローカル保存だけを明示再開して正常停止します。公開・IPCは再開しません。
 document history は明示Knowledge/Genesisの全保存版・親子宣言・同世代の管理用評価を表示します（現在候補・公開資格ではありません）。
+document open は指定したHTTPSリレーで公開中の固定版を取得し、署名済みCBORを標準出力へ書きます。
 document inspect は完全固定の三IDで保存版の親・由来の宣言を確認します（鍵・端末入力不要）。
 参照先の取得・依存評価・本文出力・pin/公開判定・復旧解除を行わず、稼働中IPCへ切り替えません。
 document create は初期化済みの正常なデータ領域へ新規資料を保存します。
@@ -212,6 +216,8 @@ enum Command {
     Document(document_cli::Command),
     #[cfg(target_os = "linux")]
     Inspect(document_inspect_cli::Command),
+    #[cfg(target_os = "linux")]
+    Open(document_open_cli::Command),
     #[cfg(target_os = "linux")]
     History(document_history_cli::Command),
     #[cfg(target_os = "linux")]
@@ -359,6 +365,10 @@ fn parse(args: &[OsString]) -> Result<Command, AppError> {
         #[cfg(target_os = "linux")]
         [group, rest @ ..] if group == "key" => key_cli::parse(rest).map(Command::Key),
         #[cfg(target_os = "linux")]
+        [group, action, rest @ ..] if group == "document" && action == "open" => {
+            document_open_cli::parse(rest).map(Command::Open)
+        }
+        #[cfg(target_os = "linux")]
         [group, action, rest @ ..] if group == "document" && action == "inspect" => {
             document_inspect_cli::parse(rest).map(Command::Inspect)
         }
@@ -438,6 +448,8 @@ fn run(args: &[OsString], output: &mut impl Write) -> Result<(), AppError> {
         Command::Document(command) => {
             return document_cli::run(command, output).map_err(AppError::Document);
         }
+        #[cfg(target_os = "linux")]
+        Command::Open(command) => return document_open_cli::run(command, output),
         #[cfg(target_os = "linux")]
         Command::Inspect(command) => {
             return document_inspect_cli::run(command, output).map_err(AppError::Inspect);

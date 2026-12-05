@@ -1,6 +1,6 @@
-//! 投稿に必要な固定長HTTP/1.1要求。TLS、証明書・ホスト照合はrustlsへ任せる。
+//! 明示したリレーへの固定長HTTP/1.1要求。TLS、証明書・ホスト照合はrustlsへ任せる。
 use super::{Error, Ticket};
-use lngnb::{citation::PublicBaseUrl, id::Id};
+use lngnb::{cbor::MAX_RECORD, citation::PublicBaseUrl, id::Id};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
 use std::{
     fmt::Write as _,
@@ -17,7 +17,7 @@ const MAX_HEADERS: u64 = 16 * 1024;
 const MAX_JSON: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) struct Client {
+pub(crate) struct Client {
     authority: String,
     host: ServerName<'static>,
     addresses: Vec<SocketAddr>,
@@ -25,7 +25,7 @@ pub(super) struct Client {
     tls: Arc<ClientConfig>,
 }
 
-pub(super) struct Response {
+pub(crate) struct Response {
     pub status: u16,
     pub body: Zeroizing<Vec<u8>>,
 }
@@ -103,7 +103,7 @@ impl Client {
         })
     }
 
-    pub fn put_blob(
+    pub(super) fn put_blob(
         &self,
         blob: Id,
         knowledge: Id,
@@ -120,7 +120,7 @@ impl Client {
         )
     }
 
-    pub fn put_record(
+    pub(super) fn put_record(
         &self,
         token: Option<&str>,
         receipt: &Ticket,
@@ -146,11 +146,29 @@ impl Client {
             "{headers}Content-Type: {mime}\r\nContent-Length: {}\r\n",
             body.len(),
         ));
-        self.request("PUT", route, token, &fields, body)
+        self.request("PUT", route, token, &fields, body, ResponseFormat::Json)
     }
 
-    pub fn get_receipt(&self, id: &str, secret: &str) -> Result<Response, Error> {
-        self.request("GET", &format!("receipts/{id}"), Some(secret), "", &[])
+    pub(super) fn get_receipt(&self, id: &str, secret: &str) -> Result<Response, Error> {
+        self.request(
+            "GET",
+            &format!("receipts/{id}"),
+            Some(secret),
+            "",
+            &[],
+            ResponseFormat::Json,
+        )
+    }
+
+    pub fn get_fixed_record(&self, genesis: Id, revision: Id) -> Result<Response, Error> {
+        self.request(
+            "GET",
+            &format!("records/{revision}?genesis_id={genesis}"),
+            None,
+            "",
+            &[],
+            ResponseFormat::Record,
+        )
     }
 
     fn request(
@@ -160,6 +178,7 @@ impl Client {
         token: Option<&str>,
         fields: &str,
         body: &[u8],
+        format: ResponseFormat,
     ) -> Result<Response, Error> {
         let deadline = Instant::now() + TIMEOUT;
         let stream = self
@@ -174,8 +193,10 @@ impl Client {
             .map_err(|_| Error::Network)?;
         let mut stream = StreamOwned::new(tls, Deadline { stream, deadline });
         let mut head = Zeroizing::new(format!(
-            "{method} {}/{route} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n{fields}",
-            self.prefix, self.authority,
+            "{method} {}/{route} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: {}\r\n{fields}",
+            self.prefix,
+            self.authority,
+            format.mime(),
         ));
         if let Some(token) = token {
             write!(head, "Authorization: Bearer {token}\r\n").map_err(|_| Error::Network)?;
@@ -186,7 +207,7 @@ impl Client {
             .and_then(|()| stream.write_all(body))
             .and_then(|()| stream.flush())
             .map_err(|_| Error::Network)?;
-        read_response(&mut BufReader::new(stream))
+        read_response(&mut BufReader::new(stream), format)
     }
 }
 
@@ -238,7 +259,29 @@ impl Write for Deadline {
     }
 }
 
-fn read_response(reader: &mut impl BufRead) -> Result<Response, Error> {
+#[derive(Clone, Copy)]
+enum ResponseFormat {
+    Json,
+    Record,
+}
+
+impl ResponseFormat {
+    fn mime(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Record => "application/cbor",
+        }
+    }
+
+    fn limit(self) -> usize {
+        match self {
+            Self::Json => MAX_JSON,
+            Self::Record => MAX_RECORD,
+        }
+    }
+}
+
+fn read_response(reader: &mut impl BufRead, format: ResponseFormat) -> Result<Response, Error> {
     let mut head = reader.take(MAX_HEADERS);
     let mut line = Zeroizing::new(String::new());
     head.read_line(&mut line).map_err(|_| Error::Network)?;
@@ -249,7 +292,7 @@ fn read_response(reader: &mut impl BufRead) -> Result<Response, Error> {
         .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or(Error::Receipt)?;
-    if !matches!(status, 200 | 202) {
+    if !(status == 200 || status == 202 && matches!(format, ResponseFormat::Json)) {
         return Ok(Response {
             status,
             body: Zeroizing::new(Vec::new()),
@@ -274,7 +317,7 @@ fn read_response(reader: &mut impl BufRead) -> Result<Response, Error> {
                 .trim()
                 .parse::<usize>()
                 .ok()
-                .filter(|n| *n <= MAX_JSON)
+                .filter(|n| *n <= format.limit())
                 .ok_or(Error::Receipt)?;
             if length.replace(n).is_some() {
                 return Err(Error::Receipt);
@@ -292,7 +335,7 @@ mod tests {
 
     #[test]
     fn receipt_response_is_bounded_and_redirect_body_is_ignored() {
-        let read = |bytes: &[u8]| read_response(&mut BufReader::new(bytes));
+        let read = |bytes: &[u8]| read_response(&mut BufReader::new(bytes), ResponseFormat::Json);
         let success = read(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
         assert_eq!(success.status, 200);
         assert_eq!(success.body.as_slice(), b"{}");
