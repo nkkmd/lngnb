@@ -53,9 +53,9 @@ impl RecordStore {
         knowledge: Id,
         scope: FixedRecordScope,
     ) -> Result<Option<Vec<serde_json::Value>>> {
-        let (key, label): (&[u8], _) = match &scope {
-            FixedRecordScope::Public { .. } => (&[], "public"),
-            FixedRecordScope::Untrusted { genesis_id } => (&genesis_id.bytes, "untrusted"),
+        let key: &[u8] = match &scope {
+            FixedRecordScope::Public { .. } => &[],
+            FixedRecordScope::Untrusted { genesis_id } => &genesis_id.bytes,
         };
         let Some((genesis, namespace, generation)) =
             self.current_disclosure(tx, knowledge, scope, key)?
@@ -82,14 +82,7 @@ impl RecordStore {
             }
             return Ok(None);
         };
-        let mut state = serde_json::json!({
-            "namespace": format!("ns1_{}", data_encoding::BASE32_NOPAD.encode(&namespace).to_ascii_lowercase()),
-            "generation": generation.to_string(),
-            "scope": label,
-        });
-        if !key.is_empty() {
-            state["candidate_genesis_id"] = genesis.to_string().into();
-        }
+        let state = catalog_state(key, genesis, namespace, generation);
 
         let mut statement = tx.prepare(CURRENT_CANDIDATE_STATES)?;
         let mut candidates = statement.query(params![knowledge.bytes, key, genesis.bytes])?;
@@ -106,22 +99,14 @@ impl RecordStore {
                 kind: Kind::Record,
                 bytes: candidate.get(0)?,
             };
-            let record = self
-                .record_with_byte_budget(id, remaining_bytes)?
-                .ok_or(StorageError::Corrupt)?;
-            remaining_bytes -= record.bytes().len() as u64;
-            if record.kind() != RecordKind::Revision
-                || record.identity().knowledge != knowledge.bytes
-                || record.genesis().map_err(|_| StorageError::Corrupt)? != genesis.bytes
-            {
-                return Err(StorageError::Corrupt);
-            }
-            let mut row = record
-                .catalog_metadata()
-                .map_err(|_| StorageError::Corrupt)?;
-            row.insert("knowledge_id".into(), knowledge.to_string().into());
-            row.insert("genesis_record_id".into(), genesis.to_string().into());
-            row.insert("revision_id".into(), id.to_string().into());
+            let mut row = self.project_catalog_record(
+                CatalogRowId {
+                    knowledge_id: knowledge,
+                    genesis_record_id: genesis,
+                    revision_id: id,
+                },
+                &mut remaining_bytes,
+            )?;
             row.insert("local_state".into(), state.clone());
             row.insert(
                 "payload_status".into(),
@@ -135,6 +120,123 @@ impl RecordStore {
         }
         Ok(Some(rows))
     }
+
+    fn project_catalog_record(
+        &self,
+        id: CatalogRowId,
+        remaining_bytes: &mut u64,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let record = self
+            .record_with_byte_budget(id.revision_id, *remaining_bytes)?
+            .ok_or(StorageError::Corrupt)?;
+        *remaining_bytes -= record.bytes().len() as u64;
+        if record.kind() != RecordKind::Revision
+            || record.identity().knowledge != id.knowledge_id.bytes
+            || record.genesis().map_err(|_| StorageError::Corrupt)? != id.genesis_record_id.bytes
+        {
+            return Err(StorageError::Corrupt);
+        }
+        let mut row = record
+            .catalog_metadata()
+            .map_err(|_| StorageError::Corrupt)?;
+        row.insert("knowledge_id".into(), id.knowledge_id.to_string().into());
+        row.insert(
+            "genesis_record_id".into(),
+            id.genesis_record_id.to_string().into(),
+        );
+        row.insert("revision_id".into(), id.revision_id.to_string().into());
+        Ok(row)
+    }
+
+    // 呼び出し側の同じtxで、固定集合の全scopeの公開可否と取消し世代を検査済み。
+    pub(in crate::storage) fn catalog_page_rows(
+        &self,
+        tx: &Transaction<'_>,
+        key: &[u8],
+        ids: &[CatalogRowId],
+    ) -> Result<String> {
+        let mut items = String::new();
+        let mut remaining_bytes = self.limits.scan_bytes;
+        let mut scope_state = None;
+        let mut statement = tx.prepare(
+            "SELECT g.namespace, g.generation, r.visible_payload
+             FROM disclosure_records r
+             JOIN disclosure_generations g
+               ON g.knowledge_id=r.knowledge_id AND g.scope_genesis=r.visible_scope
+             JOIN evaluations e ON e.record_id=r.record_id AND e.validation='valid'
+             LEFT JOIN blobs b ON b.id=e.payload_blob
+             LEFT JOIN blob_failures f ON f.id=e.payload_blob
+             WHERE r.record_id=?1 AND r.knowledge_id=?2 AND r.genesis=?3 AND r.visible_scope=?4
+               AND CASE WHEN b.id IS NULL THEN
+                 (r.visible_payload='missing' AND f.reason IS NULL) OR
+                 (r.visible_payload='unavailable' AND r.visible_reason IS f.reason)
+               ELSE r.visible_payload='verified' OR
+                 (r.visible_payload='unavailable' AND r.visible_reason='storage_corruption') END",
+        )?;
+        for (index, id) in ids.iter().enumerate() {
+            if index as u64 >= self.limits.scan_records {
+                return Err(StorageError::BudgetExceeded);
+            }
+            let (namespace, generation, payload): ([u8; 32], i64, String) = statement
+                .query_row(
+                    params![
+                        id.revision_id.bytes,
+                        id.knowledge_id.bytes,
+                        id.genesis_record_id.bytes,
+                        key
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or(StorageError::EvaluationInputPending)?;
+            let knowledge = id.knowledge_id;
+            let count = match scope_state {
+                Some((previous, count)) if previous == knowledge => count,
+                _ => {
+                    let count = tx.query_row(
+                        "SELECT count(*) FROM disclosure_heads WHERE knowledge_id=?1 AND scope_genesis=?2",
+                        params![knowledge.bytes, key],
+                        |row| row.get::<_, u64>(0),
+                    )?;
+                    scope_state = Some((knowledge, count));
+                    count
+                }
+            };
+            let mut row = self.project_catalog_record(*id, &mut remaining_bytes)?;
+            row.insert(
+                "local_state".into(),
+                catalog_state(key, id.genesis_record_id, namespace, generation),
+            );
+            row.insert("payload_status".into(), payload.into());
+            row.insert("candidate_count".into(), count.to_string().into());
+            let row = serde_json::Value::Object(row).to_string();
+            if items.len() + row.len() + 1 > self.limits.listing_bytes as usize {
+                return Err(StorageError::BudgetExceeded);
+            }
+            if !items.is_empty() {
+                items.push(',');
+            }
+            items.push_str(&row);
+        }
+        Ok(items)
+    }
+}
+
+fn catalog_state(
+    key: &[u8],
+    genesis: Id,
+    namespace: [u8; 32],
+    generation: i64,
+) -> serde_json::Value {
+    let mut state = serde_json::json!({
+        "namespace": format!("ns1_{}", data_encoding::BASE32_NOPAD.encode(&namespace).to_ascii_lowercase()),
+        "generation": generation.to_string(),
+        "scope": if key.is_empty() { "public" } else { "untrusted" },
+    });
+    if !key.is_empty() {
+        state["candidate_genesis_id"] = genesis.to_string().into();
+    }
+    state
 }
 
 #[cfg(test)]

@@ -21,6 +21,8 @@ const UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"no
 const SNAPSHOT_INVALID: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"snapshot_invalid","message":"Snapshot unavailable","retry_after_seconds":null}}"#;
 const POLICY_LIMIT: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"policy_limit","message":"Listing limit reached","retry_after_seconds":null}}"#;
 const KNOWLEDGE_UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"not_available","message":"This Knowledge is unavailable on this relay","retry_after_seconds":null}}"#;
+const INDEX_UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"index_unavailable","message":"Index unavailable","retry_after_seconds":null}}"#;
+
 const STORAGE_UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"storage_unavailable","message":"Service unavailable","retry_after_seconds":null}}"#;
 
 const RECEIPT_UNAVAILABLE: &[u8] = br#"{"api_version":"lngnb-http-1","error":{"code":"not_available","message":"This receipt is unavailable on this relay","retry_after_seconds":null}}"#;
@@ -990,7 +992,7 @@ fn serve_request_head(
 }
 
 fn relay_info(max_blob_bytes: u64, receipts: bool, staged_upload: bool) -> String {
-    let mut features = vec!["fixed_reference", "pull_listing"];
+    let mut features = vec!["fixed_reference", "pull_listing", "catalog"];
     if staged_upload {
         features.push("staged_upload");
     }
@@ -1174,6 +1176,28 @@ fn route_record(
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
     };
+    if path == "/v1/catalog" {
+        if method != "GET" {
+            send(405, JSON, METHOD_NOT_ALLOWED, None)?;
+        } else if let Some((scope, (page_size, token, cursor))) = parse_catalog_request(query) {
+            match writer.catalog_page(scope, page_size, token, cursor, gate) {
+                Ok(Some(body)) => send(200, JSON, body.as_bytes(), None)?,
+                Ok(None) if token.is_some() => send(409, JSON, SNAPSHOT_INVALID, None)?,
+                Ok(None) => send(404, JSON, KNOWLEDGE_UNAVAILABLE, None)?,
+                Err(StorageError::BudgetExceeded) => send(503, JSON, POLICY_LIMIT, None)?,
+                Err(StorageError::EvaluationInputPending) => {
+                    send(503, JSON, INDEX_UNAVAILABLE, None)?
+                }
+                Err(StorageError::RandomUnavailable | StorageError::UnresolvedFailure) => {
+                    send(503, JSON, STORAGE_UNAVAILABLE, None)?;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            send(400, JSON, INVALID, None)?;
+        }
+        return Ok(true);
+    }
     if let Some(raw) = path
         .strip_prefix("/v1/knowledge/")
         .and_then(|path| path.strip_suffix("/genesis-candidates"))
@@ -1508,6 +1532,22 @@ type CandidateRequest = (
     Option<[u8; 32]>,
 );
 
+fn parse_catalog_request(query: Option<&str>) -> Option<(FixedRecordScope, Pagination)> {
+    let mut fields = match query {
+        Some(query) => listing_fields(query)?,
+        None => std::collections::BTreeMap::new(),
+    };
+    let scope = fields.remove("scope");
+    let genesis_id = match fields.remove("genesis_id") {
+        Some(raw) => Some(Id::parse(Kind::Record, &raw).ok()?),
+        None => None,
+    };
+    Some((
+        parse_scope_values(scope.as_deref(), genesis_id)?,
+        parse_pagination(fields)?,
+    ))
+}
+
 fn parse_candidate_listing(raw: &str, query: Option<&str>) -> Option<CandidateRequest> {
     use crate::storage::listing::CandidateListing;
     let knowledge = Id::parse(Kind::Knowledge, raw).ok()?;
@@ -1573,7 +1613,11 @@ fn parse_scope(query: Option<&str>) -> Option<FixedRecordScope> {
             _ => return None,
         }
     }
-    match scope.as_deref().unwrap_or("public") {
+    parse_scope_values(scope.as_deref(), genesis_id)
+}
+
+fn parse_scope_values(scope: Option<&str>, genesis_id: Option<Id>) -> Option<FixedRecordScope> {
+    match scope.unwrap_or("public") {
         "public" => Some(FixedRecordScope::Public { genesis_id }),
         "untrusted" => Some(FixedRecordScope::Untrusted {
             genesis_id: genesis_id?,

@@ -72,12 +72,63 @@ impl RecordWriter {
         cursor: Option<&str>,
         gate: DistributionGate,
     ) -> Result<Option<CatalogIdPage>> {
-        if gate == DistributionGate::Closed
+        let snapshot = snapshot_id.and_then(|value| parse_token(value, "st1_"));
+        let position = cursor.and_then(|value| parse_token(value, "cu1_"));
+        if snapshot_id.is_some() != snapshot.is_some() || cursor.is_some() != position.is_some() {
+            return Ok(None);
+        }
+        self.with_catalog_page(
+            scope,
+            page_size,
+            snapshot,
+            position,
+            gate,
+            |_, _, _, page| Ok(page),
+        )
+    }
+
+    pub(crate) fn catalog_page(
+        &mut self,
+        scope: FixedRecordScope,
+        page_size: usize,
+        snapshot_id: Option<Token>,
+        cursor: Option<Token>,
+        gate: DistributionGate,
+    ) -> Result<Option<String>> {
+        let globally_blocked = self.catalog_blocked(gate);
+        let result = self.with_catalog_page(scope, page_size, snapshot_id, cursor, gate, |store, tx, key, page| {
+            let items = store.catalog_page_rows(tx, key, &page.items)?;
+            Ok(format!(
+                r#"{{"api_version":"lngnb-http-1","snapshot_id":{},"next_cursor":{},"items":[{}]}}"#,
+                serde_json::json!(page.snapshot_id),
+                serde_json::json!(page.next_cursor),
+                items,
+            ))
+        })?;
+        if globally_blocked && snapshot_id.is_none() {
+            return Err(StorageError::UnresolvedFailure);
+        }
+        Ok(result)
+    }
+
+    fn catalog_blocked(&self, gate: DistributionGate) -> bool {
+        gate == DistributionGate::Closed
             || self.failed
             || !self.began_clean
             || self.publication_block.is_some()
             || self.store.blob_recovery.needs_review()
-        {
+    }
+
+    fn with_catalog_page<T>(
+        &mut self,
+        scope: FixedRecordScope,
+        page_size: usize,
+        snapshot_id: Option<Token>,
+        cursor: Option<Token>,
+        gate: DistributionGate,
+        render: impl FnOnce(&RecordStore, &Transaction<'_>, &[u8], CatalogIdPage) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if self.catalog_blocked(gate) {
             self.catalog_listings.clear();
             return Ok(None);
         }
@@ -93,19 +144,10 @@ impl RecordWriter {
         {
             return Ok(None);
         }
-        let cursor = match cursor {
-            None => None,
-            Some(raw) => match parse_token(raw, "cu1_") {
-                Some(token) => Some(token),
-                None => return Ok(None),
-            },
-        };
         self.expire_listings();
-        let existing = if let Some(raw) = snapshot_id {
-            let Some(index) = parse_token(raw, "st1_").and_then(|token| {
-                self.catalog_listings.iter().position(|saved| {
-                    saved.token == token && saved.scope == scope && saved.page_size == page_size
-                })
+        let existing = if let Some(token) = snapshot_id {
+            let Some(index) = self.catalog_listings.iter().position(|saved| {
+                saved.token == token && saved.scope == scope && saved.page_size == page_size
             }) else {
                 return Ok(None);
             };
@@ -125,11 +167,30 @@ impl RecordWriter {
                         let current =
                             self.store
                                 .catalog_scope(&tx, expected.knowledge, scope, key)?;
+                        if current.is_none() {
+                            let unchanged: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM record_listing_members
+                                 WHERE knowledge_id=?1 AND genesis=?2 AND visible_scope=?3
+                                   AND namespace=?4 AND disclosure_epoch=?5)",
+                                params![
+                                    expected.knowledge.bytes,
+                                    expected.genesis.bytes,
+                                    key,
+                                    expected.namespace,
+                                    expected.epoch
+                                ],
+                                |row| row.get(0),
+                            )?;
+                            if unchanged {
+                                return Err(StorageError::EvaluationInputPending);
+                            }
+                        }
                         if current.as_ref() != Some(expected) {
                             return Ok((None, None));
                         }
                     }
-                    return Ok((saved.page(cursor), None));
+                    let page = saved.page(cursor).ok_or(StorageError::Corrupt)?;
+                    return Ok((Some(render(&self.store, &tx, key, page)?), None));
                 }
                 let Some(new) = self.store.collect_catalog_ids(
                     &tx,
@@ -142,7 +203,8 @@ impl RecordWriter {
                 else {
                     return Ok((None, None));
                 };
-                Ok((new.page(None), Some(new)))
+                let page = new.page(None).ok_or(StorageError::Corrupt)?;
+                Ok((Some(render(&self.store, &tx, key, page)?), Some(new)))
             })?;
             tx.commit()?;
             Ok((page, new))
@@ -523,6 +585,159 @@ mod tests {
                 .catalog_id_page(untrusted, 1, Some(&page.snapshot_id), None, gate)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    fn get_catalog(
+        writer: &mut RecordWriter,
+        gate: DistributionGate,
+        method: &str,
+        target: &str,
+    ) -> (u16, serde_json::Value) {
+        let mut response = None;
+        let handled = crate::fixed_record_http::route_fixed_record_request(
+            writer,
+            gate,
+            method,
+            target,
+            |status, mime, body| {
+                assert_eq!(mime, "application/json");
+                response = Some((status, serde_json::from_slice(body).unwrap()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(handled);
+        response.unwrap()
+    }
+
+    #[test]
+    fn catalog_http_rechecks_rows_and_returns_no_partial_page() {
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let payload = crate::storage::evaluation::tests::bytes();
+        let first = rev(&[], payload.len() as u64, "日本語 \"quoted\"");
+        let second = rev(&[], payload.len() as u64, "second");
+        for record in [&genesis, &first, &second] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        allow(&mut writer, &genesis, &first);
+        writer
+            .save_manual_publication_change(
+                second.id(),
+                ManualPublicationChange::ApprovePublic,
+                "allow",
+            )
+            .unwrap();
+        let open = DistributionGate::Open;
+        let (status, page) = get_catalog(&mut writer, open, "GET", "/v1/catalog?page_size=1");
+        assert_eq!(status, 200);
+        let token = page["snapshot_id"].as_str().unwrap();
+        let cursor = page["next_cursor"].as_str().unwrap();
+        let start = format!("/v1/catalog?page_size=1&snapshot_id={token}");
+        let next = format!("{start}&cursor={cursor}");
+        let (status, subsequent) = get_catalog(&mut writer, open, "GET", &next);
+        assert_eq!(status, 200);
+        assert!(subsequent["next_cursor"].is_null());
+        let mut expected = [(&first, "日本語 \"quoted\""), (&second, "second")];
+        expected.sort_by_key(|(record, _)| record.id().bytes);
+        for (response, (record, title)) in [&page, &subsequent].into_iter().zip(expected) {
+            let row = &response["items"][0];
+            assert_eq!(row["revision_id"], record.id().to_string());
+            assert_eq!(row["titles"]["en"], title);
+            assert_eq!(row["candidate_count"], "2");
+            assert_eq!(row["payload_status"], "missing");
+            assert_eq!(row["local_state"]["scope"], "public");
+        }
+        writer
+            .put_blob(crate::id::blob_id(&payload), payload.as_slice())
+            .unwrap();
+        let (status, pending) = get_catalog(&mut writer, open, "GET", &next);
+        assert_eq!(status, 503);
+        assert_eq!(pending["error"]["code"], "index_unavailable");
+        assert!(pending.get("items").is_none());
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        let (status, refreshed) = get_catalog(&mut writer, open, "GET", &next);
+        assert_eq!(status, 200);
+        assert_eq!(refreshed["items"][0]["payload_status"], "verified");
+        assert_ne!(
+            refreshed["items"][0]["local_state"],
+            subsequent["items"][0]["local_state"]
+        );
+        writer
+            .save_manual_publication_change(
+                expected[0].0.id(),
+                ManualPublicationChange::Revoke,
+                "hide first page",
+            )
+            .unwrap();
+        let (status, invalid) = get_catalog(&mut writer, open, "GET", &next);
+        assert_eq!(status, 409);
+        assert_eq!(invalid["error"]["code"], "snapshot_invalid");
+        assert!(invalid.get("items").is_none());
+    }
+
+    #[test]
+    fn catalog_http_applies_scope_and_query_rules() {
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let revision = revision_of(&genesis, "untrusted");
+        for record in [&genesis, &revision] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        let target = format!("/v1/catalog?scope=untrusted&genesis_id={}", genesis.id());
+        let open = DistributionGate::Open;
+        let hidden = get_catalog(&mut writer, open, "GET", &target);
+        let absent = Id {
+            kind: Kind::Record,
+            bytes: [0; 32],
+        };
+        assert_eq!(hidden.0, 404);
+        assert_eq!(
+            hidden,
+            get_catalog(
+                &mut writer,
+                open,
+                "GET",
+                &format!("/v1/catalog?scope=untrusted&genesis_id={absent}")
+            )
+        );
+        writer
+            .save_manual_publication_change(
+                revision.id(),
+                ManualPublicationChange::ApproveUntrusted,
+                "allow",
+            )
+            .unwrap();
+        let (_, public) = get_catalog(&mut writer, open, "GET", "/v1/catalog");
+        assert_eq!(public["items"], serde_json::json!([]));
+        let (status, untrusted) = get_catalog(&mut writer, open, "GET", &target);
+        assert_eq!(status, 200);
+        assert_eq!(
+            untrusted["items"][0]["local_state"]["candidate_genesis_id"],
+            genesis.id().to_string()
+        );
+        for query in [
+            "scope=untrusted",
+            "page_size=0",
+            "page_size=501",
+            "page_size=1&page_size=1",
+            "history=true",
+            "cursor=invalid",
+        ] {
+            assert_eq!(
+                get_catalog(&mut writer, open, "GET", &format!("/v1/catalog?{query}")).0,
+                400
+            );
+        }
+        assert_eq!(get_catalog(&mut writer, open, "POST", "/v1/catalog").0, 405);
+        assert_eq!(
+            get_catalog(&mut writer, DistributionGate::Closed, "GET", "/v1/catalog").0,
+            503
         );
     }
 }

@@ -112,7 +112,7 @@ fn blob_path(path: &str) -> bool {
 }
 
 fn readable_path(path: &str) -> bool {
-    matches!(path, "/v1/info" | "/v1/records")
+    matches!(path, "/v1/info" | "/v1/records" | "/v1/catalog")
         || blob_path(path)
         || path.strip_prefix("/v1/records/").is_some_and(|id| {
             Id::parse(Kind::Record, id.strip_suffix("/verification").unwrap_or(id)).is_ok()
@@ -179,6 +179,8 @@ mod tests {
         assert!(preflight_headers(put, origin, &blob, false, true).is_some());
         assert!(preflight_headers(put, origin, "/v1/records?x=1", true, true).is_none());
         assert!(preflight_headers(get, origin, "/v1/receipts/unknown", false, false).is_some());
+        assert!(preflight_headers(get, origin, "/v1/catalog?page_size=2", false, false).is_some());
+        assert!(preflight_headers(put, origin, "/v1/catalog", true, true).is_none());
         assert!(preflight_headers(get, origin, "/admin", true, true).is_none());
         let unknown = b"OPTIONS / HTTP/1.1\r\nAccess-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: *\r\n\r\n";
         assert!(preflight_headers(unknown, origin, records, true, true).is_none());

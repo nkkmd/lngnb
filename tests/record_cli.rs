@@ -1042,7 +1042,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
             "api_version": "lngnb-http-1",
             "record_profiles": ["lngnb-library-core-1"],
             "validation_rules": "lngnb-validation-1",
-            "features": ["fixed_reference", "pull_listing", "staged_upload", "receipt_status"],
+            "features": ["fixed_reference", "pull_listing", "catalog", "staged_upload", "receipt_status"],
             "limits": {
                 "max_record_bytes": "2097152", "max_blob_bytes": "16777216",
                 "max_page_size": 500, "snapshot_ttl_seconds": 600
@@ -1051,6 +1051,17 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
     );
     assert!(info(address, "GET", "/v1/info?unknown=1").starts_with("HTTP/1.1 400 "));
     assert!(info(address, "POST", "/v1/info").starts_with("HTTP/1.1 405 "));
+    let catalog = info(
+        address,
+        "GET",
+        &format!("/v1/catalog?scope=untrusted&genesis_id={id}"),
+    );
+    assert!(catalog.starts_with("HTTP/1.1 200 "));
+    let (_, json) = catalog.split_once("\r\n\r\n").unwrap();
+    let catalog: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(catalog["items"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["items"][0]["revision_id"], shared.id().to_string());
+    assert_eq!(catalog["items"][0]["payload_status"], "verified");
     let put_body = b"stage me";
     let put_id = lngnb::id::blob_id(put_body);
     let put = |extra: &str, data: &[u8]| {
@@ -1493,7 +1504,12 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
     let current_info: serde_json::Value = serde_json::from_str(json).unwrap();
     assert_eq!(
         current_info["features"],
-        serde_json::json!(["fixed_reference", "pull_listing", "receipt_status"])
+        serde_json::json!([
+            "fixed_reference",
+            "pull_listing",
+            "catalog",
+            "receipt_status"
+        ])
     );
     assert_eq!(current_info["limits"], public_info["limits"]);
     let mut read_only_cors = verified_https_client(&cert, restarted_address);
