@@ -1188,6 +1188,10 @@ fn route_record(
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
     };
+    if browser::handles(path) {
+        browser::route(writer, gate, method, path, query, deadline, send)?;
+        return Ok(true);
+    }
     if matches!(path, "/v1/catalog" | "/v1/search") {
         if method != "GET" {
             send(405, JSON, METHOD_NOT_ALLOWED, None)?;
@@ -1197,6 +1201,7 @@ fn route_record(
             let selection = CatalogSelection {
                 scope,
                 search: search.as_ref(),
+                browser: false,
                 deadline,
             };
             match writer.catalog_page(selection, page_size, token, cursor, gate) {
@@ -1343,6 +1348,9 @@ fn send_record_http(
             "LNGNB-State-Namespace: {}\r\nLNGNB-State-Generation: {}\r\nLNGNB-State-Scope: {}\r\nLNGNB-Knowledge-ID: {}\r\nLNGNB-Genesis-ID: {}\r\n",
             s.namespace, s.generation, s.scope, s.knowledge, s.genesis
         )).unwrap_or_default();
+            if matches!(mime, browser::HTML | browser::CSS) {
+                headers.push_str(browser::HEADERS);
+            }
             headers.push_str(cors_headers);
             if let Some(deferred) = deferred_response.filter(|_| status == 200) {
                 remaining(deadline)?;
@@ -1833,6 +1841,7 @@ mod tests {
 }
 
 mod blob_put;
+mod browser;
 mod cors;
 
 mod intake;

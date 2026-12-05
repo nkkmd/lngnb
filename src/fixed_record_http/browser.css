@@ -1,0 +1,31 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  line-height: 1.6;
+}
+body {
+  margin: 0 auto;
+  padding: 0 1.25rem 4rem;
+  max-width: 48rem;
+}
+header {
+  padding: 1.1rem 0;
+  border-bottom: 1px solid GrayText;
+  font-weight: 700;
+}
+main { margin-top: 1.75rem; }
+h1, h2 { line-height: 1.25; }
+h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); }
+h2 { font-size: 1.25rem; }
+label { display: block; margin-bottom: .35rem; }
+.search { display: flex; gap: .5rem; }
+input, button { font: inherit; padding: .5rem .7rem; }
+input { flex: 1; min-width: 0; }
+section { margin-top: 2rem; }
+.catalog { padding: 0; list-style: none; }
+.catalog li { border-top: 1px solid GrayText; padding: .4rem 0 1rem; }
+.catalog p { margin: .5rem 0; }
+.status { font-size: .85rem; }
+code { overflow-wrap: anywhere; }
+dt { font-weight: 600; }
+dd { margin: 0 0 1rem; }

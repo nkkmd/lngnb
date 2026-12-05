@@ -501,4 +501,129 @@ mod tests {
         };
         assert!(writer.catalog_rows(absent, public, gate).unwrap().is_none());
     }
+
+    #[test]
+    fn browser_serves_escaped_search_and_exact_fixed_version_over_http() {
+        use crate::fixed_record_http::FixedRecordLoopbackListener;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::{Duration, Instant};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let published = rev(&[], 14, "分散 図書館 <script>test</script>");
+        let private = rev(&[], 14, "分散 図書館 private");
+        for record in [&genesis, &published, &private] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "pin")
+            .unwrap();
+        writer
+            .save_manual_publication_change(
+                published.id(),
+                ManualPublicationChange::ApprovePublic,
+                "allow",
+            )
+            .unwrap();
+        let mut listener = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let mut get = |writer: &mut RecordWriter, target: &str| -> String {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            write!(client, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert_eq!(
+                listener
+                    .serve_ready(writer, DistributionGate::Open, deadline)
+                    .unwrap(),
+                Some(true)
+            );
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+
+        let catalog = get(&mut writer, "/");
+        assert!(catalog.starts_with("HTTP/1.1 200 "));
+        assert!(catalog.contains("Content-Security-Policy: default-src 'none'"));
+        assert!(catalog.contains("Cache-Control: no-store"));
+        assert!(catalog.contains("X-Content-Type-Options: nosniff"));
+        assert!(catalog.contains("&lt;script&gt;test&lt;/script&gt;"));
+        assert!(!catalog.contains("<script>test</script>"));
+        assert!(!catalog.contains(&private.id().to_string()));
+        assert!(catalog.contains("本文未取得"));
+        let css = get(&mut writer, "/web.css");
+        assert!(css.contains("Content-Type: text/css; charset=utf-8"));
+        let search = get(
+            &mut writer,
+            "/?q=%E5%88%86%E6%95%A3+%E5%9B%B3%E6%9B%B8%E9%A4%A8",
+        );
+        assert!(search.starts_with("HTTP/1.1 200 "));
+        assert!(search.contains("検索結果"));
+        assert!(search.contains("value=\"分散 図書館\""));
+        let fixed = format!("view/{knowledge}/{}/{}", genesis.id(), published.id());
+        assert!(search.contains(&format!("href=\"{fixed}\"")));
+        let view = get(&mut writer, &format!("/{fixed}"));
+        assert!(view.starts_with("HTTP/1.1 200 "));
+        assert!(view.contains("&lt;script&gt;test&lt;/script&gt;"));
+        assert!(view.contains("署名済みRecord"));
+        let wrong = Id {
+            kind: Kind::Knowledge,
+            bytes: [0; 32],
+        };
+        let hidden = get(
+            &mut writer,
+            &format!("/view/{knowledge}/{}/{}", genesis.id(), private.id()),
+        );
+        assert!(hidden.starts_with("HTTP/1.1 404 "));
+        assert_eq!(
+            hidden,
+            get(
+                &mut writer,
+                &format!("/view/{wrong}/{}/{}", genesis.id(), published.id())
+            )
+        );
+        writer
+            .save_manual_publication_change(published.id(), ManualPublicationChange::Revoke, "hide")
+            .unwrap();
+        assert_eq!(get(&mut writer, &format!("/{fixed}")), hidden);
+    }
+
+    #[test]
+    fn browser_does_not_accept_an_api_snapshot() {
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let mut get = |target: &str| {
+            let mut result = None;
+            assert!(
+                crate::fixed_record_http::route_fixed_record_request(
+                    &mut writer,
+                    DistributionGate::Open,
+                    "GET",
+                    target,
+                    |status, _, bytes| {
+                        result = Some((status, String::from_utf8(bytes.to_vec()).unwrap()));
+                        Ok(())
+                    },
+                )
+                .unwrap()
+            );
+            result.unwrap()
+        };
+        let (status, body) = get("/v1/catalog?page_size=20");
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let snapshot = parsed["snapshot_id"].as_str().unwrap();
+        assert_eq!(get(&format!("/?snapshot_id={snapshot}")).0, 409);
+        assert_eq!(get("/?q=x&q=y").0, 400);
+        assert_eq!(get("/?page_size=5").0, 400);
+    }
 }
