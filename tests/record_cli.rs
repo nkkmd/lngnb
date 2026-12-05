@@ -945,6 +945,90 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
 }
 
 #[test]
+fn foreground_https_cites_public_fixed_revision_with_configured_base() {
+    use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    let temp = Temp::new();
+    let cert = temp.0.join("server.crt");
+    let key = temp.0.join("server.key");
+    generate_https_certificate(&cert, &key);
+
+    let genesis = fixture();
+    let revision = parent_revision(&[], b"body");
+    let knowledge = revision.revision_references().unwrap().knowledge_id;
+    let store = RecordStore::initialize(&temp.data(), Limits::default()).unwrap();
+    let mut writer = store.begin().unwrap();
+    writer.insert(&genesis).unwrap();
+    writer.insert(&revision).unwrap();
+    writer.revalidate(EvaluationLimits::default()).unwrap();
+    writer
+        .save_pin(knowledge, Some(genesis.id()), "pin")
+        .unwrap();
+    for record in [&genesis, &revision] {
+        writer
+            .save_manual_publication_change(
+                record.id(),
+                ManualPublicationChange::ApprovePublic,
+                "test",
+            )
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    let mut server = Server::configured(
+        &temp,
+        &[
+            "--https-listen",
+            "127.0.0.1:0",
+            "--public-base-url",
+            "https://localhost:443/library",
+            "--https-cert",
+            cert.to_str().unwrap(),
+            "--https-key",
+            key.to_str().unwrap(),
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let address: SocketAddr = loop {
+        let log = fs::read_to_string(&server.log).unwrap();
+        if let Some(address) = log
+            .lines()
+            .find_map(|line| line.strip_prefix("HTTPS待受け https://"))
+        {
+            break address.parse().unwrap();
+        }
+        assert!(Instant::now() < deadline, "HTTPS did not become ready");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut client = verified_https_client(&cert, address);
+    write!(
+        client,
+        "GET /view/{knowledge}/{}/{} HTTP/1.1\r\nHost: localhost\r\nForwarded: host=unrelated.example\r\nX-Forwarded-Host: unrelated.example\r\n\r\n",
+        genesis.id(),
+        revision.id()
+    ).unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "));
+    assert!(response.contains(&format!(
+        "lngnb:1:{knowledge}:{}:{}",
+        genesis.id(),
+        revision.id()
+    )));
+    assert!(response.contains(&format!(
+        "https://localhost:443/library/view/{knowledge}/{}/{}",
+        genesis.id(),
+        revision.id()
+    )));
+    assert!(!response.contains("unrelated.example"));
+    server.signal("-TERM");
+    assert!(server.wait().success());
+}
+
+#[test]
 fn foreground_https_serves_verified_record_after_failed_connections() {
     use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
     use std::io::{Read, Write};
