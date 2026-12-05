@@ -3,9 +3,13 @@ use super::AppError;
 use lngnb::{
     authoring::{self, CreationBudget, CreationError},
     authoring_input::{self, InputError},
+    citation::FixedReference,
     id::{self, Id, Kind},
     keyfile::{KeyDirectory, KeyFileError},
-    record::{LocalRecord, RecordKind},
+    record::{
+        LocalRecord, RecordKind,
+        citation_extension::{self, CitationEntry, MAX_CITATIONS, MAX_INTENT_BYTES},
+    },
     secret_terminal::{SecretInputError, SecretTerminal, TerminalSignals},
     storage::{
         EvaluationLimits, Limits, LocalStartup, LocalStartupBudget, StorageError, management,
@@ -38,6 +42,7 @@ pub struct Command {
     expected: Id,
     payload: PathBuf,
     metadata: PathBuf,
+    citations: Vec<CitationEntry>,
     media: Option<String>,
     max_payload: usize,
 }
@@ -55,6 +60,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let mut expected = None;
     let mut payload = None;
     let mut metadata = None;
+    let mut citations: Vec<CitationEntry> = Vec::new();
     let mut media = None;
     let mut max_payload = None;
     let mut genesis = None;
@@ -76,6 +82,30 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
             return Err(usage());
         }
         match option.to_str() {
+            Some("--citation") if citations.len() < MAX_CITATIONS => {
+                let target = value
+                    .to_str()
+                    .and_then(FixedReference::parse)
+                    .ok_or_else(usage)?;
+                if citations.iter().any(|item| item.target == target) {
+                    return Err(usage());
+                }
+                citations.push(CitationEntry {
+                    target,
+                    intent: None,
+                });
+            }
+            Some("--citation-intent") => {
+                let entry = citations
+                    .last_mut()
+                    .filter(|entry| entry.intent.is_none())
+                    .ok_or_else(usage)?;
+                let value = value
+                    .to_str()
+                    .filter(|value| value.len() <= MAX_INTENT_BYTES)
+                    .ok_or_else(usage)?;
+                entry.intent = Some(value.to_owned());
+            }
             Some("--origin-genesis")
                 if action == "derive" && origin_genesis.is_none() && origins.len() < 128 =>
             {
@@ -161,6 +191,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         expected: expected.ok_or_else(usage)?,
         payload: payload.ok_or_else(usage)?,
         metadata: metadata.ok_or_else(usage)?,
+        citations,
         media,
         max_payload: max_payload.unwrap_or(CreationBudget::default().max_payload_bytes),
     })
@@ -217,6 +248,9 @@ pub fn run(command: Command, output: &mut impl Write) -> Result<(), Error> {
             signals.check_cancelled().is_err()
         })
         .map_err(Error::File)?;
+    let (payload, mut metadata) = input.into_parts();
+    citation_extension::add_to_metadata(&mut metadata, command.citations)
+        .map_err(|_| Error::Creation(CreationError::InvalidInput))?;
     let selected = match &command.action {
         Action::Create | Action::Derive { .. } => None,
         Action::Revise { genesis, parents } => {
@@ -246,7 +280,6 @@ pub fn run(command: Command, output: &mut impl Write) -> Result<(), Error> {
         return Err(Error::Key(KeyFileError::UnexpectedPublicKey));
     }
     signals.check_cancelled().map_err(Error::Input)?;
-    let (payload, metadata) = input.into_parts();
     let (genesis, revision, is_initial, parent_ids) = if let Some((genesis, parents)) = selected {
         let refs: Vec<_> = parents.iter().collect();
         let revision = authoring::create_revision(

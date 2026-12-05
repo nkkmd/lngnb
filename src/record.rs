@@ -8,6 +8,7 @@ use crate::{
 use curve25519_dalek::{edwards::CompressedEdwardsY, traits::IsIdentity};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
+pub mod citation_extension;
 pub mod metadata_search;
 
 pub const PROFILE: &str = "lngnb-library-core-1";

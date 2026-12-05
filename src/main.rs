@@ -70,9 +70,9 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb document open --url URL --reference FIXED_REFERENCE [--ca-file PEM]
   lngnb document history --data-dir PATH --knowledge-id KNOWLEDGE_ID --genesis-id GENESIS_ID
   lngnb document inspect --data-dir PATH --knowledge-id KNOWLEDGE_ID --genesis-id GENESIS_ID --revision-id REVISION_ID
-  lngnb document create --data-dir PATH --key-dir PATH --name NAME --expect-key-id KEY_ID --payload PATH --metadata PATH [--media-type TYPE] [--max-payload-bytes N]
-  lngnb document revise --data-dir PATH --key-dir PATH --name NAME --expect-key-id KEY_ID --payload PATH --metadata PATH --genesis PATH (--parent PATH ... | --no-parents) [--media-type TYPE] [--max-payload-bytes N]
-  lngnb document derive --data-dir PATH --key-dir PATH --name NAME --expect-key-id KEY_ID --payload PATH --metadata PATH --origin-genesis PATH --origin-revision PATH [--origin-genesis PATH --origin-revision PATH ...] [--media-type TYPE] [--max-payload-bytes N]
+  lngnb document create --data-dir PATH --key-dir PATH --name NAME --expect-key-id KEY_ID --payload PATH --metadata PATH [--citation FIXED_REFERENCE [--citation-intent TEXT]]... [--media-type TYPE] [--max-payload-bytes N]
+  lngnb document revise --data-dir PATH --key-dir PATH --name NAME --expect-key-id KEY_ID --payload PATH --metadata PATH --genesis PATH (--parent PATH ... | --no-parents) [--citation FIXED_REFERENCE [--citation-intent TEXT]]... [--media-type TYPE] [--max-payload-bytes N]
+  lngnb document derive --data-dir PATH --key-dir PATH --name NAME --expect-key-id KEY_ID --payload PATH --metadata PATH --origin-genesis PATH --origin-revision PATH [--origin-genesis PATH --origin-revision PATH ...] [--citation FIXED_REFERENCE [--citation-intent TEXT]]... [--media-type TYPE] [--max-payload-bytes N]
   lngnb key create --key-dir PATH --name NAME
   lngnb key check --key-dir PATH --name NAME
   lngnb key change-passphrase --key-dir PATH --name NAME

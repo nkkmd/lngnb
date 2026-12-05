@@ -379,6 +379,39 @@ assert (ROOT/"keys/publisher").read_bytes()==original_key
 # R04/R07: 鍵・端末なしの完全固定指定。署名中の親/由来だけを独立照合する。
 def text_id(prefix, raw):
     return prefix+base64.b32encode(raw).decode("ascii").lower().rstrip("=")
+# R37: 可搬文字列と意図を明示し、引用先が未保持でも署名付き拡張へ格納する。
+init("citations")
+citation_keys = ("knowledge_id", "genesis_record_id", "revision_record_id")
+def portable(citation):
+    return "lngnb:1:" + ":".join(
+        text_id(prefix, citation[key])
+        for prefix, key in zip(("kn1_", "rc1_", "rc1_"), citation_keys)
+    )
+earlier = dict(zip(citation_keys, (bytes(32), bytes([4])*32, bytes([9])*32)))
+later = dict(zip(citation_keys, (bytes([2])*32, bytes([5])*32, bytes([10])*32)))
+earlier_text, later_text = portable(earlier), portable(later)
+for bad_args in (
+    ["--citation", "lngnb:1:short"],
+    ["--citation-intent", "根拠"],
+    ["--citation", earlier_text, "--citation", earlier_text],
+    ["--citation", earlier_text, "--citation-intent", "根"*86],
+):
+    old = snapshot("citations")
+    invoke("citations", expected=2, no_prompt=True, extra=bad_args)
+    assert snapshot("citations") == old
+
+cite_out, _ = invoke("citations", extra=[
+    "--citation", later_text, "--citation-intent", "追試",
+    "--citation", earlier_text,
+])
+verify("citations", [cite_out])
+created = cbor2.loads(saved("citations")[rawid(fields(cite_out)["revision_id"])])["body"]
+assert created["metadata"]["extensions"]["lngnb:citations"] == {
+    "version": 1, "items": [earlier, dict(later, intent="追試")],
+}
+assert earlier["revision_record_id"] not in saved("citations")
+assert later["revision_record_id"] not in saved("citations")
+
 def fixed_in(name, rid=None):
     for raw in saved(name).values():
         body=cbor2.loads(raw)["body"]

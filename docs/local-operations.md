@@ -264,6 +264,12 @@ lngnb key recover-cleanup-start --key-dir PATH --residue .lngnb-key-HEX \
 
 本文・metadata・鍵・保存・失敗保全は作成CLIと共通です。元Record群は各2 MiB・合計16 MiBを確保前に制限し、NOFOLLOW・単一link・属性前後照合・取消しを共有します。元本文・metadata・親・由来を暗黙継承せず、署名済み元Recordや鍵を変更しません。派生先でも保存成功と全祖先評価・pin・公開・復旧完了は別です。
 
+### 署名付き引用の指定
+
+`document create`、`document revise`、`document derive` では、`--citation "$REF"` を繰り返して最大128件の完全固定参照を指定できます。引用意図を添える場合は、その参照の後に `--citation-intent "追試"` を指定します。意図は1〜256 UTF-8 bytesです。同じ三IDの重複や、指定したmetadataに既に `lngnb:citations` がある場合は入力エラーになります。
+
+指定した引用を三IDの生バイト順に整列し、対象Revisionの署名付きmetadataに入れます。引用先を保持していなくても作成できます。公開APIと閲覧Webでの一覧・件数は[実装計画書](implementation-plan.md#被引用索引の実装順と受入例)を参照してください。
+
 ## 保存版と履歴の確認
 
 ### 保存版の親・由来
