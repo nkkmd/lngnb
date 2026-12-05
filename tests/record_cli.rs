@@ -945,6 +945,121 @@ fn foreground_https_record_put_keeps_submission_private_and_checks_signed_scope(
 }
 
 #[test]
+fn document_open_checks_all_fixed_ids_over_https() {
+    use lngnb::id::{Id, Kind, record_id};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let temp = Temp::new();
+    let cert = temp.0.join("server.crt");
+    let key = temp.0.join("server.key");
+    generate_https_certificate(&cert, &key);
+
+    let revision = parent_revision(&[], b"body");
+    let refs = revision.revision_references().unwrap();
+    let knowledge = refs.knowledge_id;
+    let genesis = refs.genesis_record_id;
+    let revision_id = revision.id();
+    let wrong_knowledge = Id {
+        kind: Kind::Knowledge,
+        bytes: [0; 32],
+    };
+    let unknown = record_id(b"not retained");
+    let reference =
+        |knowledge, genesis, revision| format!("lngnb:1:{knowledge}:{genesis}:{revision}");
+    let tls = Arc::new(lngnb::server_tls::load_server_config(&cert, &key).unwrap());
+    let run = |knowledge, genesis, revision_id, status, body: &[u8]| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("https://localhost:{}/library", addr.port());
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "CLI did not connect");
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let connection = rustls::ServerConnection::new(Arc::clone(&tls)).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket);
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line,
+                    format!("GET /library/v1/records/{revision_id}?genesis_id={genesis} HTTP/1.1\r\n")
+                );
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    assert!(!line.starts_with("Authorization:"));
+                    if line == "\r\n" { break; }
+                }
+                write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(body).unwrap();
+                stream.flush().unwrap();
+            });
+            let out = Command::new(env!("CARGO_BIN_EXE_lngnb"))
+                .args([
+                    "document",
+                    "open",
+                    "--url",
+                    &base,
+                    "--reference",
+                    &reference(knowledge, genesis, revision_id),
+                    "--ca-file",
+                ])
+                .arg(&cert)
+                .output()
+                .unwrap();
+            server.join().unwrap();
+            out
+        })
+    };
+    let successful = run(knowledge, genesis, revision_id, 200, revision.bytes());
+    assert!(successful.status.success(), "{:?}", successful.stderr);
+    assert_eq!(successful.stdout, revision.bytes());
+
+    let unavailable = run(knowledge, genesis, unknown, 404, &[]);
+    assert_eq!(unavailable.status.code(), Some(1));
+    assert!(unavailable.stdout.is_empty());
+    for out in [
+        run(wrong_knowledge, genesis, revision_id, 200, revision.bytes()),
+        run(knowledge, unknown, revision_id, 200, revision.bytes()),
+        run(knowledge, genesis, unknown, 200, revision.bytes()),
+        run(knowledge, genesis, genesis, 200, fixture().bytes()),
+    ] {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, unavailable.stderr);
+    }
+
+    let malformed = Command::new(env!("CARGO_BIN_EXE_lngnb"))
+        .args([
+            "document",
+            "open",
+            "--url",
+            "https://localhost",
+            "--reference",
+            "lngnb:1:short",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(malformed.status.code(), Some(2));
+    assert!(malformed.stdout.is_empty());
+}
+
+#[test]
 fn foreground_https_cites_public_fixed_revision_with_configured_base() {
     use lngnb::storage::{EvaluationLimits, ManualPublicationChange};
     use std::io::{Read, Write};
