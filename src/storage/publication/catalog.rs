@@ -648,6 +648,10 @@ mod tests {
             response
         };
         let path = |id| format!("/view/{knowledge}/{}/{id}", genesis.id());
+        let reference = |knowledge, genesis, revision| {
+            format!("/view?reference=lngnb%3A1%3A{knowledge}%3A{genesis}%3A{revision}")
+        };
+        let left_reference = reference(knowledge, genesis.id(), left.id());
         let parent_link = |id| format!(r#"href="{id}""#);
         let branches = format!("/?knowledge_id={knowledge}&genesis_id={}", genesis.id());
         let page = get(&mut writer, &path(left.id()));
@@ -655,6 +659,29 @@ mod tests {
         assert!(page.contains(&parent_link(root.id())));
         assert!(page.contains(&branches[1..].replace('&', "&amp;")));
         assert!(!page.contains(&merge.id().to_string()));
+        let citation = format!("lngnb:1:{knowledge}:{}:{}", genesis.id(), left.id());
+        assert!(page.contains(&citation));
+        assert!(!page.contains("閲覧URL"));
+        let pasted = get(&mut writer, &left_reference);
+        assert!(pasted.starts_with("HTTP/1.1 200 "));
+        assert!(pasted.contains(&citation));
+        assert!(pasted.contains(&format!(r#"href="{}""#, &path(root.id())[1..])));
+        let wrong_knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: [0; 32],
+        };
+        let unavailable = get(&mut writer, &reference(knowledge, genesis.id(), merge.id()));
+        assert!(unavailable.starts_with("HTTP/1.1 404 "));
+        for invalid in [
+            reference(wrong_knowledge, genesis.id(), left.id()),
+            reference(knowledge, root.id(), left.id()),
+            reference(knowledge, genesis.id(), genesis.id()),
+            format!("{left_reference}&reference=duplicate"),
+            format!("{left_reference}%20"),
+            "/view?reference=invalid".into(),
+        ] {
+            assert_eq!(get(&mut writer, &invalid), unavailable);
+        }
 
         let page = get(&mut writer, &branches);
         assert!(page.starts_with("HTTP/1.1 200 "));
@@ -677,6 +704,12 @@ mod tests {
         let page = get(&mut writer, &branches);
         assert!(page.contains(&format!(r#"href="{}""#, &path(merge.id())[1..])));
         assert!(!page.contains(&left.id().to_string()));
+        let after = get(&mut writer, &left_reference);
+        assert!(after.starts_with("HTTP/1.1 200 "));
+        assert_eq!(
+            after.split_once("\r\n\r\n").unwrap().1,
+            pasted.split_once("\r\n\r\n").unwrap().1
+        );
         let page = get(&mut writer, &path(merge.id()));
         assert!(page.contains(&parent_link(left.id())));
         assert!(page.contains(&parent_link(right.id())));
@@ -702,7 +735,11 @@ mod tests {
         )));
         assert!(!page.contains(&parent_link(right.id())));
         assert!(!page.contains("公開の右分岐"));
-        assert!(get(&mut writer, &path(right.id())).starts_with("HTTP/1.1 404 "));
+        assert_eq!(get(&mut writer, &path(right.id())), unavailable);
+        assert_eq!(
+            get(&mut writer, &reference(knowledge, genesis.id(), right.id())),
+            unavailable
+        );
 
         let mut tips = Vec::new();
         for index in 0..21 {

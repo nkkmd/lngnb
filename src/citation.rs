@@ -4,13 +4,46 @@ use crate::fixed_record_http::parse_host_authority;
 use crate::id::{Id, Kind};
 use std::net::Ipv4Addr;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicBaseUrl(String);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Citation {
     pub reference: String,
     pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedReference(Id, Id, Id);
+
+impl FixedReference {
+    pub fn new(knowledge: Id, genesis: Id, revision: Id) -> Option<Self> {
+        ((knowledge.kind, genesis.kind, revision.kind)
+            == (Kind::Knowledge, Kind::Record, Kind::Record))
+            .then_some(Self(knowledge, genesis, revision))
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut parts = value.strip_prefix("lngnb:1:")?.split(':');
+        let knowledge = Id::parse(Kind::Knowledge, parts.next()?).ok()?;
+        let genesis = Id::parse(Kind::Record, parts.next()?).ok()?;
+        let revision = Id::parse(Kind::Record, parts.next()?).ok()?;
+        parts
+            .next()
+            .is_none()
+            .then_some(Self(knowledge, genesis, revision))
+    }
+
+    pub fn ids(self) -> (Id, Id, Id) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl std::fmt::Display for FixedReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (knowledge, genesis, revision) = self.ids();
+        write!(f, "lngnb:1:{knowledge}:{genesis}:{revision}")
+    }
 }
 
 impl PublicBaseUrl {
@@ -66,13 +99,9 @@ impl PublicBaseUrl {
 
     /// 呼び出し側が対象Revisionと三IDの対応を照合してから渡す。
     pub fn fixed_citation(&self, knowledge: Id, genesis: Id, revision: Id) -> Option<Citation> {
-        if (knowledge.kind, genesis.kind, revision.kind)
-            != (Kind::Knowledge, Kind::Record, Kind::Record)
-        {
-            return None;
-        }
+        let reference = FixedReference::new(knowledge, genesis, revision)?;
         Some(Citation {
-            reference: format!("lngnb:1:{knowledge}:{genesis}:{revision}"),
+            reference: reference.to_string(),
             url: format!("{}/view/{knowledge}/{genesis}/{revision}", self.0),
         })
     }
@@ -102,6 +131,21 @@ mod tests {
         let g = "rc1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let r = "rc1_777777777777777777777777777777777777777777777777777q";
         assert_eq!(citation.reference, format!("lngnb:1:{k}:{g}:{r}"));
+        assert_eq!(
+            FixedReference::parse(&citation.reference).unwrap().ids(),
+            (knowledge, genesis, revision)
+        );
+        for invalid in [
+            format!(" {}", citation.reference),
+            format!("{} ", citation.reference),
+            format!("{}:extra", citation.reference),
+            format!("lngnb:2:{k}:{g}:{r}"),
+            format!("lngnb:1:{k}:{r}"),
+            format!("lngnb:1:{g}:{k}:{r}"),
+            format!("lngnb:1:{k}:{g}:{}", r.to_ascii_uppercase()),
+        ] {
+            assert!(FixedReference::parse(&invalid).is_none(), "{invalid}");
+        }
         assert_eq!(
             citation.url,
             format!("https://relay.example:8443/library/view/{k}/{g}/{r}")

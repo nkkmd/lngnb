@@ -5,6 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::citation::PublicBaseUrl;
 use crate::id::{Id, Kind};
 use crate::record::metadata_search::MetadataQuery;
 use crate::storage::FixedRecordState;
@@ -349,6 +350,7 @@ pub struct FixedRecordHttpsListener {
     config: Arc<rustls::ServerConfig>,
     host: Option<HttpsHost>,
     cors_origins: CorsOrigins,
+    public_base_url: Option<PublicBaseUrl>,
     interruptible_response_send: bool,
     pending_response: Option<PendingHttpsResponse>,
 }
@@ -377,9 +379,14 @@ impl FixedRecordHttpsListener {
             config: Arc::new(config),
             host,
             cors_origins: CorsOrigins::default(),
+            public_base_url: None,
             interruptible_response_send: false,
             pending_response: None,
         })
+    }
+
+    pub fn set_public_base_url(&mut self, base: Option<PublicBaseUrl>) {
+        self.public_base_url = base;
     }
 
     pub fn set_cors_origins(&mut self, origins: CorsOrigins) {
@@ -527,6 +534,7 @@ impl FixedRecordHttpsListener {
             peer.ip(),
             Some(HttpsRequest {
                 host: self.host.as_ref(),
+                public_base_url: self.public_base_url.as_ref(),
                 cors_origins: &self.cors_origins,
                 record_put: self.record_put,
                 blob_put: self
@@ -733,6 +741,7 @@ pub fn serve_fixed_record_connection(
 
 struct HttpsRequest<'a> {
     host: Option<&'a HttpsHost>,
+    public_base_url: Option<&'a PublicBaseUrl>,
     cors_origins: &'a CorsOrigins,
     record_put: bool,
     blob_put: Option<(BlobPutMode, std::net::IpAddr, &'a mut Option<Instant>)>,
@@ -748,13 +757,14 @@ fn serve_request_head(
     deferred_response: Option<&mut Option<PreparedResponse>>,
 ) -> Result<bool, StorageError> {
     let is_https = https.is_some();
-    let (expected_host, cors_origins, record_put, mut blob_put) = https
+    let (expected_host, cors_origins, record_put, mut blob_put, public_base_url) = https
         .map(|request| {
             (
                 request.host,
                 (!request.cors_origins.is_empty()).then_some(request.cors_origins),
                 request.record_put,
                 request.blob_put,
+                request.public_base_url,
             )
         })
         .unwrap_or_default();
@@ -1020,7 +1030,7 @@ fn serve_request_head(
         target,
         reader.get_mut(),
         write_deadline,
-        (deferred_response, response_headers),
+        (deferred_response, response_headers, public_base_url),
     )
 }
 
@@ -1199,7 +1209,7 @@ pub fn route_fixed_record_request(
         gate,
         method,
         target,
-        None,
+        (None, None),
         |status, mime, bytes, _| send(status, mime, bytes),
     )
 }
@@ -1209,9 +1219,10 @@ fn route_record(
     gate: DistributionGate,
     method: &str,
     target: &str,
-    deadline: Option<Instant>,
+    options: (Option<Instant>, Option<&PublicBaseUrl>),
     send: impl FnOnce(u16, &'static str, &[u8], Option<&FixedRecordState>) -> io::Result<()>,
 ) -> Result<bool, StorageError> {
+    let (deadline, _) = options;
     if target.len() > REQUEST_TARGET_LIMIT {
         send(400, JSON, INVALID, None)?;
         return Ok(true);
@@ -1221,7 +1232,7 @@ fn route_record(
         None => (target, None),
     };
     if browser::handles(path) {
-        browser::route(writer, gate, method, path, query, deadline, send)?;
+        browser::route(writer, gate, method, (path, query), options, send)?;
         return Ok(true);
     }
     if matches!(path, "/v1/catalog" | "/v1/search") {
@@ -1357,7 +1368,15 @@ pub fn send_fixed_record_response(
     stream: &mut TcpStream,
     deadline: Instant,
 ) -> Result<bool, StorageError> {
-    send_record_http(writer, gate, method, target, stream, deadline, (None, ""))
+    send_record_http(
+        writer,
+        gate,
+        method,
+        target,
+        stream,
+        deadline,
+        (None, "", None),
+    )
 }
 
 fn send_record_http(
@@ -1367,14 +1386,18 @@ fn send_record_http(
     target: &str,
     stream: &mut impl RequestStream,
     deadline: Instant,
-    (deferred_response, cors_headers): (Option<&mut Option<PreparedResponse>>, &str),
+    (deferred_response, cors_headers, public_base_url): (
+        Option<&mut Option<PreparedResponse>>,
+        &str,
+        Option<&PublicBaseUrl>,
+    ),
 ) -> Result<bool, StorageError> {
     route_record(
         writer,
         gate,
         method,
         target,
-        Some(deadline),
+        (Some(deadline), public_base_url),
         |status, mime, bytes, state| {
             let mut headers = state.map(|s| format!(
             "LNGNB-State-Namespace: {}\r\nLNGNB-State-Generation: {}\r\nLNGNB-State-Scope: {}\r\nLNGNB-Knowledge-ID: {}\r\nLNGNB-Genesis-ID: {}\r\n",

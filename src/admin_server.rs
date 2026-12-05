@@ -393,6 +393,7 @@ fn serve(
                 FixedRecordHttpsListener::bind(options.address, config, options.host.clone())?;
             listener.enable_interruptible_response_send();
             listener.set_cors_origins(options.cors_origins.clone());
+            listener.set_public_base_url(options.public_base_url.clone());
             if let Some(mode) = options.blob_put_mode {
                 if options.record_put {
                     listener.enable_submission_put(mode);
