@@ -38,6 +38,7 @@ pub(crate) struct FixedView {
     pub state: FixedRecordState,
     pub payload: Option<String>,
     pub file: Option<(std::fs::File, u64)>,
+    pub parents: Option<Vec<(Id, bool)>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -647,6 +648,60 @@ impl RecordStore {
         Ok(Some((file, length)))
     }
 
+    fn fixed_view_parents(
+        &self,
+        tx: &Transaction<'_>,
+        record: &LocalRecord,
+        state: &FixedRecordState,
+        gate: DistributionGate,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<(Id, bool)>> {
+        let parents = record.parents().map_err(|_| StorageError::Corrupt)?;
+        if parents.len() as u64 > self.limits.scan_records {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let now = std::time::Instant::now();
+        let mut budget = self.limits.sql_inspection;
+        if let Some(deadline) = deadline {
+            budget = budget.within(now, deadline.saturating_duration_since(now));
+        }
+        sql_inspection::run(tx, budget, || {
+            let mut remaining_bytes = self.limits.scan_bytes;
+            let mut visibility = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM disclosure_records
+                 WHERE record_id=?1 AND knowledge_id=?2 AND genesis=?3 AND visible_scope=X'')",
+            )?;
+            parents
+                .into_iter()
+                .map(|bytes| {
+                    let id = Id {
+                        kind: Kind::Record,
+                        bytes,
+                    };
+                    let visible = visibility.query_row(
+                        params![bytes, state.knowledge.bytes, state.genesis.bytes],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if !visible {
+                        return Ok((id, false));
+                    }
+                    let available =
+                        match self.assess_record_publication(id, gate, Some(state.genesis))? {
+                            Some((RecordPublication::Public, parent)) => {
+                                remaining_bytes = remaining_bytes
+                                    .checked_sub(parent.bytes().len() as u64)
+                                    .ok_or(StorageError::BudgetExceeded)?;
+                                parent.identity().knowledge == state.knowledge.bytes
+                                    && parent.kind() == crate::record::RecordKind::Revision
+                            }
+                            _ => false,
+                        };
+                    Ok((id, available))
+                })
+                .collect()
+        })
+    }
+
     fn fixed_representation(
         &self,
         tx: &Transaction<'_>,
@@ -1009,12 +1064,25 @@ impl RecordWriter {
             } else {
                 None
             };
+            let parents = if preview_limit.is_some() && self.publication_block.is_none() {
+                match self
+                    .store
+                    .fixed_view_parents(&tx, &record, &state, gate, deadline)
+                {
+                    Ok(parents) => Some(parents),
+                    Err(StorageError::BudgetExceeded) => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
             tx.commit()?;
             Ok(Some(FixedView {
                 record,
                 state,
                 payload,
                 file,
+                parents,
             }))
         })();
         if result.is_err() && !matches!(result, Err(StorageError::BudgetExceeded)) {

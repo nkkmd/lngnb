@@ -49,18 +49,51 @@ pub(super) fn route(
         .map_err(|_| StorageError::Corrupt)?;
     let heading = title(metadata.get("titles"), "固定版");
     let payload = payload_html(&view)?;
+    let history = history_html(&view);
     let body = format!(
         r#"<main><p><a href="../../../">目録</a></p><h1>{}</h1>{}
         <dl><dt>資料ID</dt><dd><code>{knowledge}</code></dd>
         <dt>起点ID</dt><dd><code>{genesis}</code></dd>
         <dt>版ID</dt><dd><code>{revision}</code></dd></dl>
         <p><a href="../../../v1/records/{revision}?genesis_id={genesis}">署名済みRecord</a></p>
-        {payload}</main>"#,
+        {payload}{history}</main>"#,
         escape(heading),
         summary(metadata.get("summaries")),
     );
     let page = html(heading, "../../../web.css", &body);
     send(200, HTML, page.as_bytes(), Some(&view.state)).map_err(StorageError::Io)
+}
+
+fn history_html(view: &FixedView) -> String {
+    let FixedRecordState {
+        knowledge, genesis, ..
+    } = view.state;
+    let mut out = format!(
+        r#"<section aria-labelledby="history"><h2 id="history">親履歴と分岐</h2>
+        <p><a href="../../../?knowledge_id={knowledge}&amp;genesis_id={genesis}">このリレーの公開候補を見る</a></p>"#,
+    );
+    match &view.parents {
+        None => out.push_str("<p>親履歴を確認できませんでした。</p>"),
+        Some(parents) if parents.is_empty() => out.push_str("<p>この版に親はありません。</p>"),
+        Some(parents) => {
+            out.push_str("<ul>");
+            for (id, available) in parents {
+                if *available {
+                    write!(out, r#"<li><a href="{id}"><code>{id}</code></a></li>"#)
+                        .expect("writing to String cannot fail");
+                } else {
+                    write!(
+                        out,
+                        "<li><code>{id}</code>（親Recordを公開経路から取得できません）</li>"
+                    )
+                    .expect("writing to String cannot fail");
+                }
+            }
+            out.push_str("</ul>");
+        }
+    }
+    out.push_str("</section>");
+    out
 }
 
 fn payload_html(view: &FixedView) -> Result<String, StorageError> {
@@ -147,30 +180,66 @@ fn catalog(
         std::collections::BTreeMap::new()
     } else {
         let Some(fields) = listing_fields(&query) else {
-            return Ok((400, catalog_html("", "<p>検索条件を確認してください。</p>")));
+            return Ok((
+                400,
+                catalog_html("", None, "<p>検索条件を確認してください。</p>"),
+            ));
         };
         fields
     };
     let q = fields.remove("q").unwrap_or_default();
-    let search = if q.is_empty() {
+    let invalid = || {
+        (
+            400,
+            catalog_html("", None, "<p>検索条件を確認してください。</p>"),
+        )
+    };
+    let branch = match (fields.remove("knowledge_id"), fields.remove("genesis_id")) {
+        (None, None) => None,
+        (Some(knowledge), Some(genesis)) if q.is_empty() => {
+            let (Ok(knowledge), Ok(genesis)) = (
+                Id::parse(Kind::Knowledge, &knowledge),
+                Id::parse(Kind::Record, &genesis),
+            ) else {
+                return Ok(invalid());
+            };
+            Some((knowledge, genesis))
+        }
+        _ => return Ok(invalid()),
+    };
+    let knowledge = branch.map(|(id, _)| id.to_string());
+    let search = if q.is_empty() && branch.is_none() {
         None
     } else {
-        match MetadataQuery::parse(Some(&q), None, None, None, None) {
+        match MetadataQuery::parse(
+            (!q.is_empty()).then_some(q.as_str()),
+            knowledge.as_deref(),
+            None,
+            None,
+            None,
+        ) {
             Ok(terms) => Some(SearchQuery {
                 terms,
                 history: false,
             }),
-            Err(_) => return Ok((400, catalog_html("", "<p>検索語を確認してください。</p>"))),
+            Err(_) => {
+                return Ok((
+                    400,
+                    catalog_html(&q, None, "<p>検索語を確認してください。</p>"),
+                ));
+            }
         }
     };
     if fields.contains_key("page_size") {
-        return Ok((400, catalog_html(&q, "<p>検索条件を確認してください。</p>")));
+        return Ok(invalid());
     }
     let Some((_, snapshot, cursor)) = parse_pagination(fields) else {
-        return Ok((400, catalog_html(&q, "<p>検索条件を確認してください。</p>")));
+        return Ok(invalid());
     };
     let selection = CatalogSelection {
-        scope: FixedRecordScope::Public { genesis_id: None },
+        scope: FixedRecordScope::Public {
+            genesis_id: branch.map(|(_, genesis)| genesis),
+        },
         search: search.as_ref(),
         browser: true,
         deadline,
@@ -179,12 +248,17 @@ fn catalog(
         Ok(Some(json)) => {
             let page: serde_json::Value =
                 serde_json::from_str(&json).map_err(|_| StorageError::Corrupt)?;
-            Ok((200, catalog_html(&q, &results(&page, &q)?)))
+            Ok((200, catalog_html(&q, branch, &results(&page, &q, branch)?)))
         }
+        Ok(None) if branch.is_some() && snapshot.is_none() => Ok((
+            404,
+            catalog_html(&q, branch, "<p>公開候補を取得できません。</p>"),
+        )),
         Ok(None) => Ok((
             409,
             catalog_html(
                 &q,
+                branch,
                 "<p>このページの有効期限が切れたか、公開範囲が変わりました。もう一度検索してください。</p>",
             ),
         )),
@@ -197,6 +271,7 @@ fn catalog(
             503,
             catalog_html(
                 &q,
+                branch,
                 "<p>目録を取得できません。少し待ってから再度お試しください。</p>",
             ),
         )),
@@ -204,7 +279,11 @@ fn catalog(
     }
 }
 
-fn results(page: &serde_json::Value, q: &str) -> Result<String, StorageError> {
+fn results(
+    page: &serde_json::Value,
+    q: &str,
+    branch: Option<(Id, Id)>,
+) -> Result<String, StorageError> {
     let items = page["items"].as_array().ok_or(StorageError::Corrupt)?;
     if items.is_empty() {
         return Ok("<p>表示できる資料はありません。</p>".into());
@@ -237,9 +316,12 @@ fn results(page: &serde_json::Value, q: &str) -> Result<String, StorageError> {
     body.push_str("</ul>");
     if let Some(cursor) = page["next_cursor"].as_str() {
         let token = page["snapshot_id"].as_str().ok_or(StorageError::Corrupt)?;
+        let filter = match branch {
+            Some((knowledge, genesis)) => format!("knowledge_id={knowledge}&genesis_id={genesis}"),
+            None => format!("q={}", encode_query_value(q)),
+        };
         let link = format!(
-            "?q={}&snapshot_id={}&cursor={}",
-            encode_query_value(q),
+            "?{filter}&snapshot_id={}&cursor={}",
             encode_query_value(token),
             encode_query_value(cursor)
         );
@@ -285,7 +367,15 @@ fn summary(value: Option<&serde_json::Value>) -> String {
     }
 }
 
-fn catalog_html(q: &str, result: &str) -> String {
+fn catalog_html(q: &str, branch: Option<(Id, Id)>, result: &str) -> String {
+    if let Some((knowledge, genesis)) = branch {
+        let content = format!(
+            r#"<main><p><a href="./">目録</a></p><h1>このリレーの公開候補</h1>
+            <dl><dt>資料ID</dt><dd><code>{knowledge}</code></dd>
+            <dt>起点ID</dt><dd><code>{genesis}</code></dd></dl>{result}</main>"#,
+        );
+        return html("このリレーの公開候補", "web.css", &content);
+    }
     let content = format!(
         r#"<main><h1>資料を探す</h1>
         <form method="get"><label for="q">タイトル・要約・タグ</label>
