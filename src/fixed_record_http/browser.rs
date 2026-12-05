@@ -1,6 +1,6 @@
 //! 公開目録・検索結果と、完全固定IDで指定した版の閲覧。
 use super::*;
-use crate::record::{LocalRecord, RecordKind};
+use crate::storage::FixedView;
 use std::fmt::Write as _;
 
 pub(super) const HTML: &str = "text/html; charset=utf-8";
@@ -9,6 +9,7 @@ pub(super) const HEADERS: &str = concat!(
     "Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n",
     "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n",
 );
+const INLINE_TEXT_LIMIT: u64 = 256 * 1024;
 const STYLE: &str = include_str!("browser.css");
 
 pub(super) fn handles(path: &str) -> bool {
@@ -34,38 +35,86 @@ pub(super) fn route(
         let (status, page) = catalog(writer, gate, query, deadline)?;
         return send(status, HTML, page.as_bytes(), None).map_err(StorageError::Io);
     }
-    let Some((knowledge, genesis, revision)) = fixed_path(path).filter(|_| query.is_none()) else {
+    let Some(ids) = fixed_path(path).filter(|_| query.is_none()) else {
         return unavailable(send);
     };
-    let scope = FixedRecordScope::Public {
-        genesis_id: Some(genesis),
+    let Some(view) = writer.prepare_fixed_view(ids, gate, Some(INLINE_TEXT_LIMIT), deadline)?
+    else {
+        return unavailable(send);
     };
-    let mut send = Some(send);
-    let found = writer.send_fixed_representation(revision, gate, scope, false, |bytes, state| {
-        if !state.is_some_and(|state| state.knowledge == knowledge && state.genesis == genesis) {
-            return Ok(());
+    let (knowledge, genesis, revision) = ids;
+    let metadata = view
+        .record
+        .catalog_metadata()
+        .map_err(|_| StorageError::Corrupt)?;
+    let heading = title(metadata.get("titles"), "固定版");
+    let payload = payload_html(&view)?;
+    let body = format!(
+        r#"<main><p><a href="../../../">目録</a></p><h1>{}</h1>{}
+        <dl><dt>資料ID</dt><dd><code>{knowledge}</code></dd>
+        <dt>起点ID</dt><dd><code>{genesis}</code></dd>
+        <dt>版ID</dt><dd><code>{revision}</code></dd></dl>
+        <p><a href="../../../v1/records/{revision}?genesis_id={genesis}">署名済みRecord</a></p>
+        {payload}</main>"#,
+        escape(heading),
+        summary(metadata.get("summaries")),
+    );
+    let page = html(heading, "../../../web.css", &body);
+    send(200, HTML, page.as_bytes(), Some(&view.state)).map_err(StorageError::Io)
+}
+
+fn payload_html(view: &FixedView) -> Result<String, StorageError> {
+    let media = view
+        .record
+        .payload_media_type()
+        .map_err(|_| StorageError::Corrupt)?;
+    let media = if media.is_empty() { "未指定" } else { media };
+    let mut out = format!(
+        r#"<section aria-labelledby="payload"><h2 id="payload">本文</h2><p>宣言媒体型 <code>{}</code></p>"#,
+        escape(media),
+    );
+    match view.payload.as_deref() {
+        Some("verified") => {
+            out.push_str(r#"<p><a href="?download=1">本文をダウンロード</a></p>"#);
+            if let Some((file, length)) = &view.file {
+                let mut bytes = vec![0; *length as usize];
+                let mut reader = file;
+                reader.read_exact(&mut bytes)?;
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    out.push_str("<pre><code>");
+                    out.push_str(&escape(text));
+                    out.push_str("</code></pre>");
+                }
+            }
         }
-        let record = LocalRecord::check(bytes, Some(revision)).map_err(|_| io::ErrorKind::InvalidData)?;
-        if record.kind() != RecordKind::Revision {
-            return Ok(());
-        }
-        let metadata = record.catalog_metadata().map_err(|_| io::ErrorKind::InvalidData)?;
-        let heading = title(metadata.get("titles"), "固定版");
-        let body = format!(
-            r#"<main><p><a href="../../../">目録</a></p><h1>{}</h1>{}
-            <dl><dt>資料ID</dt><dd><code>{knowledge}</code></dd>
-            <dt>起点ID</dt><dd><code>{genesis}</code></dd>
-            <dt>版ID</dt><dd><code>{revision}</code></dd></dl>
-            <p><a href="../../../v1/records/{revision}?genesis_id={genesis}">署名済みRecord</a></p></main>"#,
-            escape(heading), summary(metadata.get("summaries")),
-        );
-        let page = html(heading, "../../../web.css", &body);
-        send.take().expect("single response")(200, HTML, page.as_bytes(), state)
-    })?;
-    if !found || send.is_some() {
-        unavailable(send.expect("response not sent"))?;
+        Some("missing") => out.push_str("<p>本文未取得</p>"),
+        _ => out.push_str("<p>本文取得不可</p>"),
     }
-    Ok(())
+    out.push_str("</section>");
+    Ok(out)
+}
+
+pub(super) fn prepare_download(
+    writer: &mut RecordWriter,
+    gate: DistributionGate,
+    path: &str,
+    deadline: Instant,
+) -> Result<Option<(std::fs::File, u64, Id)>, StorageError> {
+    let Some(ids) = fixed_path(path) else {
+        return Ok(None);
+    };
+    let Some(view) = writer.prepare_fixed_view(ids, gate, None, Some(deadline))? else {
+        return Ok(None);
+    };
+    let Some((file, length)) = view.file else {
+        return Ok(None);
+    };
+    let (blob, _) = view
+        .record
+        .revision_payload()
+        .map_err(|_| StorageError::Corrupt)?
+        .ok_or(StorageError::Corrupt)?;
+    Ok(Some((file, length, blob)))
 }
 
 fn unavailable(

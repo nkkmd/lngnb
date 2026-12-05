@@ -927,6 +927,41 @@ fn serve_request_head(
             )?;
             return Ok(true);
         }
+        if method == "GET" && path.starts_with("/view/") && query == Some("download=1") {
+            let stream = reader.get_mut();
+            match browser::prepare_download(writer, gate, path, write_deadline) {
+                Ok(Some((file, length, blob))) => {
+                    deliver_blob(
+                        stream,
+                        write_deadline,
+                        (file, length),
+                        Some(blob),
+                        response_headers,
+                        deferred_response,
+                    )?;
+                }
+                Ok(None) => write_response_with_headers(
+                    stream,
+                    write_deadline,
+                    method,
+                    404,
+                    JSON,
+                    UNAVAILABLE,
+                    response_headers,
+                )?,
+                Err(StorageError::BudgetExceeded) => write_response_with_headers(
+                    stream,
+                    write_deadline,
+                    method,
+                    503,
+                    JSON,
+                    POLICY_LIMIT,
+                    response_headers,
+                )?,
+                Err(error) => return Err(error),
+            }
+            return Ok(true);
+        }
         if let Some(raw) = path.strip_prefix("/v1/blobs/") {
             if raw.is_empty() || raw.contains('/') {
                 return Ok(false);
@@ -937,18 +972,15 @@ fn serve_request_head(
             } else if let (Ok(id), Some(scope)) = (Id::parse(Kind::Blob, raw), parse_scope(query)) {
                 let limit = std::num::NonZeroU32::new(100).unwrap();
                 match writer.prepare_public_blob(id, gate, scope, limit) {
-                    Ok(Some((mut file, length))) => {
-                        if let Some(deferred) = deferred_response {
-                            *deferred = Some(PreparedResponse {
-                                head: blob_response_head(length, response_headers),
-                                body: PreparedBody::Blob {
-                                    file,
-                                    remaining: length,
-                                },
-                            });
-                            return Ok(true);
-                        }
-                        write_blob(stream, write_deadline, &mut file, length, response_headers)?;
+                    Ok(Some(file)) => {
+                        deliver_blob(
+                            stream,
+                            write_deadline,
+                            file,
+                            None,
+                            response_headers,
+                            deferred_response,
+                        )?;
                         return Ok(true);
                     }
                     Ok(None) | Err(StorageError::BudgetExceeded) => (404, BLOB_UNAVAILABLE),
@@ -1426,26 +1458,38 @@ fn response_head(
     ))
 }
 
-fn blob_response_head(length: u64, headers: &str) -> String {
+fn blob_response_head(length: u64, filename: Option<Id>, headers: &str) -> String {
+    let filename = filename
+        .map(|id| format!("; filename=\"{id}\""))
+        .unwrap_or_default();
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
-         Content-Disposition: attachment\r\nX-Content-Type-Options: nosniff\r\n\
+         Content-Disposition: attachment{filename}\r\nX-Content-Type-Options: nosniff\r\n\
          Content-Length: {length}\r\nConnection: close\r\nCache-Control: no-store\r\n{headers}\r\n"
     )
 }
 
-fn write_blob(
+fn deliver_blob(
     stream: &mut impl RequestStream,
     deadline: Instant,
-    file: &mut impl Read,
-    mut length: u64,
+    (mut file, mut length): (std::fs::File, u64),
+    filename: Option<Id>,
     headers: &str,
+    deferred: Option<&mut Option<PreparedResponse>>,
 ) -> io::Result<()> {
-    write_before(
-        stream,
-        deadline,
-        blob_response_head(length, headers).as_bytes(),
-    )?;
+    let head = blob_response_head(length, filename, headers);
+    if let Some(deferred) = deferred {
+        remaining(deadline)?;
+        *deferred = Some(PreparedResponse {
+            head,
+            body: PreparedBody::Blob {
+                file,
+                remaining: length,
+            },
+        });
+        return Ok(());
+    }
+    write_before(stream, deadline, head.as_bytes())?;
     let mut buffer = [0; 16 * 1024];
     while length > 0 {
         remaining(deadline)?;

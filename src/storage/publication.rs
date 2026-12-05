@@ -26,6 +26,20 @@ pub(crate) struct FixedRecordState {
     pub genesis: Id,
 }
 
+struct FixedRepresentation {
+    record: LocalRecord,
+    state: FixedRecordState,
+    payload: Option<String>,
+    reason: Option<String>,
+}
+
+pub(crate) struct FixedView {
+    pub record: LocalRecord,
+    pub state: FixedRecordState,
+    pub payload: Option<String>,
+    pub file: Option<(std::fs::File, u64)>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PublicationPermission {
     #[default]
@@ -603,6 +617,86 @@ impl RecordStore {
         }
         Ok(Some((genesis, ns, generation)))
     }
+
+    fn open_verified_public_blob(
+        &self,
+        blob_id: Id,
+        revision: Id,
+        length: u64,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<(std::fs::File, u64)>> {
+        let verified: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM evaluations WHERE record_id=?1 AND payload='verified')",
+            [&revision.bytes],
+            |row| row.get(0),
+        )?;
+        if !verified {
+            return Ok(None);
+        }
+        let (file, actual) = Self::verified_blob_until(
+            &self.conn,
+            &self.dir,
+            self.limits.scan_blob_bytes,
+            blob_id,
+            deadline,
+        )?
+        .ok_or(StorageError::Corrupt)?;
+        if actual != length || file.metadata()?.len() != length {
+            return Err(StorageError::Corrupt);
+        }
+        Ok(Some((file, length)))
+    }
+
+    fn fixed_representation(
+        &self,
+        tx: &Transaction<'_>,
+        id: Id,
+        gate: DistributionGate,
+        scope: FixedRecordScope,
+    ) -> Result<Option<FixedRepresentation>> {
+        let (expected, requested) = scope.publication_target();
+        let assessed = self.assess_record_publication(id, gate, requested)?;
+        let Some((_, record)) = assessed.filter(|(class, _)| *class == expected) else {
+            return Ok(None);
+        };
+        let genesis = Id {
+            kind: Kind::Record,
+            bytes: record.genesis().map_err(|_| StorageError::Corrupt)?,
+        };
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: record.identity().knowledge,
+        };
+        let (label, key): (_, &[u8]) = match scope {
+            FixedRecordScope::Public { .. } => ("public", &[]),
+            FixedRecordScope::Untrusted { .. } => ("untrusted", &genesis.bytes),
+        };
+        let (ns, generation, payload, reason) = tx.query_row(
+                "SELECT g.namespace,g.generation,r.visible_payload,r.visible_reason
+                 FROM disclosure_records r JOIN disclosure_generations g
+                 ON g.knowledge_id=r.knowledge_id AND g.scope_genesis=r.visible_scope
+                 WHERE r.record_id=?1 AND r.knowledge_id=?2 AND r.genesis=?3 AND r.visible_scope=?4",
+                params![id.bytes,knowledge.bytes,genesis.bytes,key],
+                |r| Ok((r.get::<_,[u8;32]>(0)?, r.get::<_,i64>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<String>>(3)?)),
+            )?;
+        let namespace = format!(
+            "ns1_{}",
+            data_encoding::BASE32_NOPAD.encode(&ns).to_ascii_lowercase()
+        );
+        let state = FixedRecordState {
+            namespace,
+            generation,
+            scope: label,
+            knowledge,
+            genesis,
+        };
+        Ok(Some(FixedRepresentation {
+            record,
+            state,
+            payload,
+            reason,
+        }))
+    }
 }
 
 impl RecordWriter {
@@ -811,35 +905,27 @@ impl RecordWriter {
         }
         let result: Result<_> = (|| {
             let tx = self.store.conn.unchecked_transaction()?;
-            let (expected, requested) = scope.publication_target();
-            let assessed = self.store.assess_record_publication(id, gate, requested)?;
-            let Some((_, record)) = assessed.filter(|(class, _)| *class == expected) else {
+            let Some(FixedRepresentation {
+                record,
+                state,
+                payload,
+                reason,
+            }) = self.store.fixed_representation(&tx, id, gate, scope)?
+            else {
                 return Ok(None);
             };
-            let genesis = Id {
-                kind: Kind::Record,
-                bytes: record.genesis().map_err(|_| StorageError::Corrupt)?,
+            let FixedRecordState {
+                ref namespace,
+                generation,
+                scope: label,
+                knowledge,
+                genesis,
+            } = state;
+            let anchor = if label == "public" {
+                "pinned"
+            } else {
+                "untrusted"
             };
-            let knowledge = Id {
-                kind: Kind::Knowledge,
-                bytes: record.identity().knowledge,
-            };
-            let (label, anchor, key): (_, _, &[u8]) = match scope {
-                FixedRecordScope::Public { .. } => ("public", "pinned", &[]),
-                FixedRecordScope::Untrusted { .. } => ("untrusted", "untrusted", &genesis.bytes),
-            };
-            let (ns, generation, payload, reason) = tx.query_row(
-                "SELECT g.namespace,g.generation,r.visible_payload,r.visible_reason
-                 FROM disclosure_records r JOIN disclosure_generations g
-                 ON g.knowledge_id=r.knowledge_id AND g.scope_genesis=r.visible_scope
-                 WHERE r.record_id=?1 AND r.knowledge_id=?2 AND r.genesis=?3 AND r.visible_scope=?4",
-                params![id.bytes,knowledge.bytes,genesis.bytes,key],
-                |r| Ok((r.get::<_,[u8;32]>(0)?, r.get::<_,i64>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<String>>(3)?)),
-            )?;
-            let namespace = format!(
-                "ns1_{}",
-                data_encoding::BASE32_NOPAD.encode(&ns).to_ascii_lowercase()
-            );
             let body = verification.then(|| {
                 let mut state = serde_json::json!({"namespace": namespace, "generation": generation.to_string(), "scope": label});
                 if label == "untrusted" {
@@ -853,13 +939,6 @@ impl RecordWriter {
                     "evaluation_ref":format!("lngnb-eval:1:{namespace}:{knowledge}:{label}:{genesis}:{generation}")
                 }).to_string()
             });
-            let state = FixedRecordState {
-                namespace,
-                generation,
-                scope: label,
-                knowledge,
-                genesis,
-            };
             tx.commit()?;
             Ok(Some((record, state, body)))
         })();
@@ -875,6 +954,73 @@ impl RecordWriter {
         }
         .map_err(StorageError::Io)?;
         Ok(true)
+    }
+
+    /// 三IDと公開条件を同じ保存スナップショットで照合する。
+    /// preview_limitを指定した場合は、その上限内のtext/plainだけ本文を開く。
+    pub(crate) fn prepare_fixed_view(
+        &mut self,
+        ids: (Id, Id, Id),
+        gate: DistributionGate,
+        preview_limit: Option<u64>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<FixedView>> {
+        let (knowledge, genesis, revision) = ids;
+        if !self.began_clean
+            || self.failed
+            || self.publication_block == Some(revision)
+            || self.store.blob_recovery.needs_review()
+        {
+            return Ok(None);
+        }
+        let result = (|| {
+            let tx = self.store.conn.unchecked_transaction()?;
+            let scope = FixedRecordScope::Public {
+                genesis_id: Some(genesis),
+            };
+            let Some(FixedRepresentation {
+                record,
+                state,
+                payload,
+                ..
+            }) = self
+                .store
+                .fixed_representation(&tx, revision, gate, scope)?
+            else {
+                return Ok(None);
+            };
+            if state.knowledge != knowledge || state.genesis != genesis {
+                return Ok(None);
+            }
+            let Some((blob, length)) = record
+                .revision_payload()
+                .map_err(|_| StorageError::Corrupt)?
+            else {
+                return Ok(None);
+            };
+            let media_type = record
+                .payload_media_type()
+                .map_err(|_| StorageError::Corrupt)?;
+            let file = if payload.as_deref() == Some("verified")
+                && preview_limit.is_none_or(|limit| media_type == "text/plain" && length <= limit)
+            {
+                self.store
+                    .open_verified_public_blob(blob, revision, length, deadline)?
+            } else {
+                None
+            };
+            tx.commit()?;
+            Ok(Some(FixedView {
+                record,
+                state,
+                payload,
+                file,
+            }))
+        })();
+        if result.is_err() && !matches!(result, Err(StorageError::BudgetExceeded)) {
+            self.failed = true;
+        }
+        result
     }
 
     /// 指定Revisionを公開根拠として照合し、検査済み本文だけを同期送信処理に渡す。
@@ -1022,20 +1168,8 @@ impl RecordWriter {
         if declared_id != blob_id.bytes {
             return Ok(None);
         }
-        let verified: bool = self.store.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM evaluations WHERE record_id=?1 AND payload='verified')",
-            [&revision.bytes],
-            |row| row.get(0),
-        )?;
-        if !verified {
-            return Ok(None);
-        }
-
-        let file = self.store.blob(blob_id)?.ok_or(StorageError::Corrupt)?;
-        if file.metadata()?.len() != length {
-            return Err(StorageError::Corrupt);
-        }
-        Ok(Some((file, length)))
+        self.store
+            .open_verified_public_blob(blob_id, revision, length, None)
     }
 
     #[cfg(test)]

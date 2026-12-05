@@ -29,3 +29,4 @@ section { margin-top: 2rem; }
 code { overflow-wrap: anywhere; }
 dt { font-weight: 600; }
 dd { margin: 0 0 1rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1rem; border: 1px solid GrayText; }
