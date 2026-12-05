@@ -520,6 +520,40 @@ impl RecordStore {
         scope: FixedRecordScope,
         key: &[u8],
     ) -> Result<Option<(Id, [u8; 32], i64)>> {
+        let Some((genesis, ns, generation)) =
+            self.disclosure_identity(tx, knowledge, scope, key)?
+        else {
+            return Ok(None);
+        };
+        // 非公開行の追加で立つ全体dirtyは使わない。確定済みの有効な版も、
+        // 自身または祖先に新しい長さ不一致の根拠があれば提示を止める。
+        let blocked: bool = tx.query_row(
+            "WITH RECURSIVE deps(id) AS (
+                       SELECT record_id FROM disclosure_records WHERE knowledge_id=?1
+                       AND visible_scope=?2 AND genesis=?3
+                       UNION SELECT p.parent FROM deps d CROSS JOIN parent_edges p ON p.child=d.id
+                     ) SELECT EXISTS(SELECT 1 FROM deps d
+                       LEFT JOIN evaluations e ON e.record_id=d.id
+                       LEFT JOIN blob_objects b ON b.id=e.payload_blob
+                       LEFT JOIN known_invalid k ON k.record_id=d.id
+                       WHERE e.validation IS NOT 'valid' OR k.record_id IS NOT NULL
+                       OR b.byte_length<>e.declared_length)",
+            params![knowledge.bytes, key, genesis.bytes],
+            |r| r.get(0),
+        )?;
+        if blocked {
+            return Ok(None);
+        }
+        Ok(Some((genesis, ns, generation)))
+    }
+
+    pub(super) fn disclosure_identity(
+        &self,
+        tx: &Transaction<'_>,
+        knowledge: Id,
+        scope: FixedRecordScope,
+        key: &[u8],
+    ) -> Result<Option<(Id, [u8; 32], i64)>> {
         let requested = scope.publication_target().1;
         let row = tx
             .query_row(
@@ -552,25 +586,6 @@ impl RecordStore {
         if requested.is_some_and(|id| id != genesis)
             || (self.saved_pin(knowledge)? == Some(genesis)) != key.is_empty()
         {
-            return Ok(None);
-        }
-        // 非公開行の追加で立つ全体dirtyは使わない。確定済みの有効な版も、
-        // 自身または祖先に新しい長さ不一致の根拠があれば提示を止める。
-        let blocked: bool = tx.query_row(
-            "WITH RECURSIVE deps(id) AS (
-                       SELECT record_id FROM disclosure_records WHERE knowledge_id=?1
-                       AND visible_scope=?2 AND genesis=?3
-                       UNION SELECT p.parent FROM deps d CROSS JOIN parent_edges p ON p.child=d.id
-                     ) SELECT EXISTS(SELECT 1 FROM deps d
-                       LEFT JOIN evaluations e ON e.record_id=d.id
-                       LEFT JOIN blob_objects b ON b.id=e.payload_blob
-                       LEFT JOIN known_invalid k ON k.record_id=d.id
-                       WHERE e.validation IS NOT 'valid' OR k.record_id IS NOT NULL
-                       OR b.byte_length<>e.declared_length)",
-            params![knowledge.bytes, key, bytes],
-            |r| r.get(0),
-        )?;
-        if blocked {
             return Ok(None);
         }
         Ok(Some((genesis, ns, generation)))

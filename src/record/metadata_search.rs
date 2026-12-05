@@ -10,7 +10,7 @@ use icu_casemap::CaseMapper;
 use icu_normalizer::ComposingNormalizer;
 use std::collections::BTreeSet;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataQuery {
     terms: Vec<String>,
     knowledge_id: Option<Id>,
@@ -109,6 +109,23 @@ impl MetadataQuery {
             resource_type: resource_type_filter.map(str::to_owned),
             language: language_filter.map(str::to_owned),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn knowledge_id(&self) -> Option<Id> {
+        self.knowledge_id
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.terms.capacity() * std::mem::size_of::<String>()
+            + self.terms.iter().map(String::capacity).sum::<usize>()
+            + self
+                .information_type
+                .as_ref()
+                .map_or(0, |(name, _)| name.capacity())
+            + self.resource_type.as_ref().map_or(0, String::capacity)
+            + self.language.as_ref().map_or(0, String::capacity)
     }
 
     /// 一つの局所検査済みRevisionの署名済みmetadataだけを照合する。

@@ -9,6 +9,7 @@ pub(crate) use candidates::CandidateListing;
 pub(super) use candidates::CandidateSnapshot;
 pub(super) use catalog::CatalogSnapshot;
 pub use catalog::{CatalogIdPage, CatalogRowId};
+pub(crate) use catalog::{CatalogSelection, SearchQuery};
 
 type Token = [u8; 32];
 pub(crate) const MAX_PAGE_SIZE: usize = 500;

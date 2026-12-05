@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::id::{Id, Kind};
+use crate::record::metadata_search::MetadataQuery;
 use crate::storage::FixedRecordState;
-use crate::storage::listing::MAX_PAGE_SIZE;
+use crate::storage::listing::{CatalogSelection, MAX_PAGE_SIZE, SearchQuery};
 use crate::storage::{DistributionGate, FixedRecordScope, RecordWriter, StorageError};
 
 pub use cors::CorsOrigins;
@@ -992,7 +993,12 @@ fn serve_request_head(
 }
 
 fn relay_info(max_blob_bytes: u64, receipts: bool, staged_upload: bool) -> String {
-    let mut features = vec!["fixed_reference", "pull_listing", "catalog"];
+    let mut features = vec![
+        "fixed_reference",
+        "pull_listing",
+        "catalog",
+        "metadata_search",
+    ];
     if staged_upload {
         features.push("staged_upload");
     }
@@ -1156,9 +1162,14 @@ pub fn route_fixed_record_request(
     target: &str,
     send: impl FnOnce(u16, &'static str, &[u8]) -> io::Result<()>,
 ) -> Result<bool, StorageError> {
-    route_record(writer, gate, method, target, |status, mime, bytes, _| {
-        send(status, mime, bytes)
-    })
+    route_record(
+        writer,
+        gate,
+        method,
+        target,
+        None,
+        |status, mime, bytes, _| send(status, mime, bytes),
+    )
 }
 
 fn route_record(
@@ -1166,6 +1177,7 @@ fn route_record(
     gate: DistributionGate,
     method: &str,
     target: &str,
+    deadline: Option<Instant>,
     send: impl FnOnce(u16, &'static str, &[u8], Option<&FixedRecordState>) -> io::Result<()>,
 ) -> Result<bool, StorageError> {
     if target.len() > REQUEST_TARGET_LIMIT {
@@ -1176,11 +1188,18 @@ fn route_record(
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
     };
-    if path == "/v1/catalog" {
+    if matches!(path, "/v1/catalog" | "/v1/search") {
         if method != "GET" {
             send(405, JSON, METHOD_NOT_ALLOWED, None)?;
-        } else if let Some((scope, (page_size, token, cursor))) = parse_catalog_request(query) {
-            match writer.catalog_page(scope, page_size, token, cursor, gate) {
+        } else if let Some((scope, (page_size, token, cursor), search)) =
+            parse_catalog_request(query, path == "/v1/search")
+        {
+            let selection = CatalogSelection {
+                scope,
+                search: search.as_ref(),
+                deadline,
+            };
+            match writer.catalog_page(selection, page_size, token, cursor, gate) {
                 Ok(Some(body)) => send(200, JSON, body.as_bytes(), None)?,
                 Ok(None) if token.is_some() => send(409, JSON, SNAPSHOT_INVALID, None)?,
                 Ok(None) => send(404, JSON, KNOWLEDGE_UNAVAILABLE, None)?,
@@ -1318,6 +1337,7 @@ fn send_record_http(
         gate,
         method,
         target,
+        Some(deadline),
         |status, mime, bytes, state| {
             let mut headers = state.map(|s| format!(
             "LNGNB-State-Namespace: {}\r\nLNGNB-State-Generation: {}\r\nLNGNB-State-Scope: {}\r\nLNGNB-Knowledge-ID: {}\r\nLNGNB-Genesis-ID: {}\r\n",
@@ -1532,7 +1552,10 @@ type CandidateRequest = (
     Option<[u8; 32]>,
 );
 
-fn parse_catalog_request(query: Option<&str>) -> Option<(FixedRecordScope, Pagination)> {
+fn parse_catalog_request(
+    query: Option<&str>,
+    search: bool,
+) -> Option<(FixedRecordScope, Pagination, Option<SearchQuery>)> {
     let mut fields = match query {
         Some(query) => listing_fields(query)?,
         None => std::collections::BTreeMap::new(),
@@ -1542,9 +1565,28 @@ fn parse_catalog_request(query: Option<&str>) -> Option<(FixedRecordScope, Pagin
         Some(raw) => Some(Id::parse(Kind::Record, &raw).ok()?),
         None => None,
     };
+    let search = if search {
+        let history = match fields.remove("history").as_deref().unwrap_or("false") {
+            "false" => false,
+            "true" => true,
+            _ => return None,
+        };
+        let terms = MetadataQuery::parse(
+            fields.remove("q").as_deref(),
+            fields.remove("knowledge_id").as_deref(),
+            fields.remove("information_type").as_deref(),
+            fields.remove("resource_type").as_deref(),
+            fields.remove("language").as_deref(),
+        )
+        .ok()?;
+        Some(SearchQuery { terms, history })
+    } else {
+        None
+    };
     Some((
         parse_scope_values(scope.as_deref(), genesis_id)?,
         parse_pagination(fields)?,
+        search,
     ))
 }
 

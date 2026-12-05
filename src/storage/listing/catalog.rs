@@ -1,5 +1,6 @@
 //! A4.2: Catalogの固定行IDと、配信範囲の縮小で失効するページ。
 use super::*;
+use crate::record::metadata_search::MetadataQuery;
 use std::mem::size_of;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,8 +25,22 @@ struct CatalogScope {
     epoch: i64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SearchQuery {
+    pub terms: MetadataQuery,
+    pub history: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CatalogSelection<'a> {
+    pub scope: FixedRecordScope,
+    pub search: Option<&'a SearchQuery>,
+    pub deadline: Option<Instant>,
+}
+
 pub(in crate::storage) struct CatalogSnapshot {
     scope: FixedRecordScope,
+    search: Option<SearchQuery>,
     page_size: usize,
     token: Token,
     deadline: Instant,
@@ -41,6 +56,10 @@ impl CatalogSnapshot {
 
     pub(super) fn bytes(&self) -> usize {
         SNAPSHOT_OVERHEAD
+            + self
+                .search
+                .as_ref()
+                .map_or(0, |search| search.terms.retained_bytes())
             + self.scopes.capacity() * size_of::<CatalogScope>()
             + self.items.capacity() * size_of::<CatalogRowId>()
             + self.cursors.capacity() * size_of::<Token>()
@@ -78,7 +97,11 @@ impl RecordWriter {
             return Ok(None);
         }
         self.with_catalog_page(
-            scope,
+            CatalogSelection {
+                scope,
+                search: None,
+                deadline: None,
+            },
             page_size,
             snapshot,
             position,
@@ -89,15 +112,15 @@ impl RecordWriter {
 
     pub(crate) fn catalog_page(
         &mut self,
-        scope: FixedRecordScope,
+        selection: CatalogSelection<'_>,
         page_size: usize,
         snapshot_id: Option<Token>,
         cursor: Option<Token>,
         gate: DistributionGate,
     ) -> Result<Option<String>> {
         let globally_blocked = self.catalog_blocked(gate);
-        let result = self.with_catalog_page(scope, page_size, snapshot_id, cursor, gate, |store, tx, key, page| {
-            let items = store.catalog_page_rows(tx, key, &page.items)?;
+        let result = self.with_catalog_page(selection, page_size, snapshot_id, cursor, gate, |store, tx, key, page| {
+            let items = store.catalog_page_rows(tx, key, selection.scope, &page.items, selection.search)?;
             Ok(format!(
                 r#"{{"api_version":"lngnb-http-1","snapshot_id":{},"next_cursor":{},"items":[{}]}}"#,
                 serde_json::json!(page.snapshot_id),
@@ -121,13 +144,19 @@ impl RecordWriter {
 
     fn with_catalog_page<T>(
         &mut self,
-        scope: FixedRecordScope,
+        selection: CatalogSelection<'_>,
         page_size: usize,
         snapshot_id: Option<Token>,
         cursor: Option<Token>,
         gate: DistributionGate,
         render: impl FnOnce(&RecordStore, &Transaction<'_>, &[u8], CatalogIdPage) -> Result<T>,
     ) -> Result<Option<T>> {
+        let CatalogSelection {
+            scope,
+            search,
+            deadline,
+        } = selection;
+        let history = search.is_some_and(|search| search.history);
         if self.catalog_blocked(gate) {
             self.catalog_listings.clear();
             return Ok(None);
@@ -147,7 +176,10 @@ impl RecordWriter {
         self.expire_listings();
         let existing = if let Some(token) = snapshot_id {
             let Some(index) = self.catalog_listings.iter().position(|saved| {
-                saved.token == token && saved.scope == scope && saved.page_size == page_size
+                saved.token == token
+                    && saved.scope == scope
+                    && saved.page_size == page_size
+                    && saved.search.as_ref() == search
             }) else {
                 return Ok(None);
             };
@@ -160,13 +192,23 @@ impl RecordWriter {
         };
         let result = (|| {
             let tx = self.store.conn.unchecked_transaction()?;
-            let (page, new) = sql_inspection::run(&tx, self.store.limits.sql_inspection, || {
+            let mut budget = self.store.limits.sql_inspection;
+            if let Some(deadline) = deadline {
+                budget.elapsed = budget
+                    .elapsed
+                    .min(deadline.saturating_duration_since(Instant::now()));
+            }
+            let (page, new) = sql_inspection::run(&tx, budget, || {
                 if let Some(index) = existing {
                     let saved = &self.catalog_listings[index];
                     for expected in &saved.scopes {
-                        let current =
-                            self.store
-                                .catalog_scope(&tx, expected.knowledge, scope, key)?;
+                        let current = self.store.catalog_scope(
+                            &tx,
+                            expected.knowledge,
+                            scope,
+                            key,
+                            history,
+                        )?;
                         if current.is_none() {
                             let unchanged: bool = tx.query_row(
                                 "SELECT EXISTS(SELECT 1 FROM record_listing_members
@@ -189,12 +231,19 @@ impl RecordWriter {
                             return Ok((None, None));
                         }
                     }
+                    if history {
+                        for id in &saved.items {
+                            if !self.store.history_record_available(&tx, id.revision_id)? {
+                                return Ok((None, None));
+                            }
+                        }
+                    }
                     let page = saved.page(cursor).ok_or(StorageError::Corrupt)?;
                     return Ok((Some(render(&self.store, &tx, key, page)?), None));
                 }
                 let Some(new) = self.store.collect_catalog_ids(
                     &tx,
-                    scope,
+                    selection,
                     page_size,
                     key,
                     genesis,
@@ -240,9 +289,14 @@ impl RecordStore {
         knowledge: Id,
         scope: FixedRecordScope,
         key: &[u8],
+        history: bool,
     ) -> Result<Option<CatalogScope>> {
-        let Some((genesis, namespace, _)) = self.current_disclosure(tx, knowledge, scope, key)?
-        else {
+        let identity = if history {
+            self.disclosure_identity(tx, knowledge, scope, key)?
+        } else {
+            self.current_disclosure(tx, knowledge, scope, key)?
+        };
+        let Some((genesis, namespace, _)) = identity else {
             return Ok(None);
         };
         let epoch = tx.query_row(
@@ -262,14 +316,21 @@ impl RecordStore {
     fn collect_catalog_ids(
         &self,
         tx: &Transaction<'_>,
-        scope: FixedRecordScope,
+        selection: CatalogSelection<'_>,
         page_size: usize,
         key: &[u8],
         requested_genesis: Option<Id>,
         available: usize,
     ) -> Result<Option<CatalogSnapshot>> {
+        let CatalogSelection {
+            scope,
+            search,
+            deadline,
+        } = selection;
+        let history = search.is_some_and(|search| search.history);
         let mut snapshot = CatalogSnapshot {
             scope,
+            search: search.cloned(),
             page_size,
             token: [0; 32],
             deadline: Instant::now(),
@@ -284,16 +345,28 @@ impl RecordStore {
         let mut visible = tx.prepare(
             "SELECT DISTINCT knowledge_id, genesis
              FROM disclosure_records INDEXED BY disclosure_catalog_scopes
-             WHERE visible_scope=?1 AND (?2 IS NULL OR genesis=?2)
+             WHERE visible_scope=?1 AND (?2 IS NULL OR genesis=?2) AND (?3 IS NULL OR knowledge_id=?3)
              ORDER BY knowledge_id, genesis",
         )?;
-        let mut scopes = visible.query(params![key, requested_genesis.map(|id| id.bytes)])?;
-        let mut heads = tx.prepare(
+        let mut scopes = visible.query(params![
+            key,
+            requested_genesis.map(|id| id.bytes),
+            search
+                .and_then(|query| query.terms.knowledge_id())
+                .map(|id| id.bytes),
+        ])?;
+        let mut remaining_records = self.limits.scan_records;
+        let mut remaining_bytes = self.limits.scan_bytes;
+        let sql = if history {
+            "SELECT record_id, 1 FROM disclosure_records WHERE knowledge_id=?1 AND visible_scope=?2
+             AND genesis=?3 AND record_id<>genesis ORDER BY record_id"
+        } else {
             "SELECT h.record_id, r.record_id IS NOT NULL FROM disclosure_heads h
              LEFT JOIN disclosure_records r ON r.record_id=h.record_id AND r.knowledge_id=h.knowledge_id
                 AND r.visible_scope=h.scope_genesis AND r.genesis=?3
-             WHERE h.knowledge_id=?1 AND h.scope_genesis=?2 ORDER BY h.record_id",
-        )?;
+             WHERE h.knowledge_id=?1 AND h.scope_genesis=?2 ORDER BY h.record_id"
+        };
+        let mut records = tx.prepare(sql)?;
         while let Some(row) = scopes.next()? {
             if snapshot.scopes.len() >= max_ids {
                 return Err(StorageError::BudgetExceeded);
@@ -302,29 +375,50 @@ impl RecordStore {
                 kind: Kind::Knowledge,
                 bytes: row.get(0)?,
             };
-            let Some(current) = self.catalog_scope(tx, knowledge, scope, key)? else {
+            let Some(current) = self.catalog_scope(tx, knowledge, scope, key, history)? else {
                 return Err(StorageError::EvaluationInputPending);
             };
             if current.genesis.bytes != row.get::<_, Token>(1)? {
                 return Err(StorageError::EvaluationInputPending);
             }
             let mut candidates =
-                heads.query(params![knowledge.bytes, key, current.genesis.bytes])?;
+                records.query(params![knowledge.bytes, key, current.genesis.bytes])?;
             while let Some(candidate) = candidates.next()? {
-                if snapshot.items.len() >= max_ids {
-                    return Err(StorageError::BudgetExceeded);
-                }
                 if !candidate.get::<_, bool>(1)? {
                     return Err(StorageError::EvaluationInputPending);
                 }
-                snapshot.items.push(CatalogRowId {
+                let id = CatalogRowId {
                     knowledge_id: knowledge,
                     genesis_record_id: current.genesis,
                     revision_id: Id {
                         kind: Kind::Record,
                         bytes: candidate.get(0)?,
                     },
-                });
+                };
+                if let Some(query) = search {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return Err(StorageError::BudgetExceeded);
+                    }
+                    remaining_records = remaining_records
+                        .checked_sub(1)
+                        .ok_or(StorageError::BudgetExceeded)?;
+                    if history && !self.history_record_available(tx, id.revision_id)? {
+                        continue;
+                    }
+                    let record = self.catalog_record(id, &mut remaining_bytes)?;
+                    if query
+                        .terms
+                        .match_revision(&record)
+                        .map_err(|_| StorageError::Corrupt)?
+                        .is_none()
+                    {
+                        continue;
+                    }
+                }
+                if snapshot.items.len() >= max_ids {
+                    return Err(StorageError::BudgetExceeded);
+                }
+                snapshot.items.push(id);
                 if snapshot.bytes() > available {
                     return Err(StorageError::BudgetExceeded);
                 }
@@ -739,5 +833,162 @@ mod tests {
             get_catalog(&mut writer, DistributionGate::Closed, "GET", "/v1/catalog").0,
             503
         );
+    }
+
+    #[test]
+    fn search_http_keeps_matching_versions_and_cursors_in_their_scope() {
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let root = rev(&[], 14, "Ｓtraße old");
+        let left = rev(&[root.id()], 14, "Straße branch");
+        let right = rev(&[root.id()], 14, "STRASSE branch");
+        let private = rev(&[left.id()], 14, "STRASSE private");
+        for record in [&genesis, &root, &left, &right, &private] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        allow(&mut writer, &genesis, &root);
+        for record in [&left, &right] {
+            writer
+                .save_manual_publication_change(
+                    record.id(),
+                    ManualPublicationChange::ApprovePublic,
+                    "allow",
+                )
+                .unwrap();
+        }
+
+        let open = DistributionGate::Open;
+        let get = |writer: &mut RecordWriter, path: &str| get_catalog(writer, open, "GET", path);
+        for invalid in [
+            "/v1/search",
+            "/v1/search?q=",
+            "/v1/search?q=x&history=TRUE",
+            "/v1/search?language=EN",
+            "/v1/search?q=%ff",
+        ] {
+            assert_eq!(get(&mut writer, invalid).0, 400);
+        }
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let (_, filtered) = get(&mut writer, &format!("/v1/search?knowledge_id={knowledge}"));
+        assert_eq!(filtered["items"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            filtered["items"][0]["matched_fields"],
+            serde_json::json!([])
+        );
+        let (status, page) = get(&mut writer, "/v1/search?q=STRASSE%20branch&page_size=1");
+        assert_eq!(status, 200);
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["candidate_count"], "2");
+        assert_eq!(items[0]["matched_revision_id"], items[0]["revision_id"]);
+        assert_eq!(items[0]["matched_fields"], serde_json::json!(["titles"]));
+        assert_eq!(items[0]["matched_languages"], serde_json::json!(["en"]));
+        let token = page["snapshot_id"].as_str().unwrap();
+        let cursor = page["next_cursor"].as_str().unwrap();
+        let paging = format!("page_size=1&snapshot_id={token}&cursor={cursor}");
+        let next = format!("/v1/search?q=branch%20strasse&{paging}");
+        let (status, second) = get(&mut writer, &next);
+        assert_eq!(status, 200);
+        assert_ne!(second["items"][0]["revision_id"], items[0]["revision_id"]);
+        assert_eq!(
+            get(&mut writer, &format!("/v1/search?q=private&{paging}")).0,
+            409
+        );
+        assert_eq!(
+            get(
+                &mut writer,
+                &format!("/v1/search?q=branch%20strasse&history=true&{paging}")
+            )
+            .0,
+            409
+        );
+        assert_eq!(get(&mut writer, &format!("/v1/catalog?{paging}")).0, 409);
+        let (_, historical) = get(&mut writer, "/v1/search?history=true&q=strasse");
+        assert_eq!(historical["items"].as_array().unwrap().len(), 3);
+        assert!(
+            historical["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["revision_id"] == root.id().to_string())
+        );
+        let first_id = Id::parse(Kind::Record, items[0]["revision_id"].as_str().unwrap()).unwrap();
+        writer
+            .save_manual_publication_change(first_id, ManualPublicationChange::Revoke, "hide")
+            .unwrap();
+        assert_eq!(get(&mut writer, &next).0, 409);
+    }
+
+    #[test]
+    fn history_search_can_read_an_independent_version_while_other_evaluation_is_pending() {
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let payload = crate::storage::evaluation::tests::bytes();
+        let mut body = rev(&[], payload.len() as u64, "old verified")
+            .body()
+            .clone();
+        let Value::Map(fields) = &mut body else {
+            unreachable!()
+        };
+        let signed_payload = &mut fields
+            .iter_mut()
+            .find(|(key, _)| key == "payload")
+            .unwrap()
+            .1;
+        set(
+            signed_payload,
+            "blob_id",
+            Value::Bytes(crate::id::blob_id(b"independent").bytes.to_vec()),
+        );
+        set(signed_payload, "byte_length", Value::Int(11));
+        let first = LocalRecord::sign(body, &key()).unwrap();
+        let blocked = rev(&[], payload.len() as u64 + 1, "blocked sibling");
+        for record in [&genesis, &first, &blocked] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        allow(&mut writer, &genesis, &first);
+        writer
+            .save_manual_publication_change(
+                blocked.id(),
+                ManualPublicationChange::ApprovePublic,
+                "allow",
+            )
+            .unwrap();
+        let open = DistributionGate::Open;
+        let get = |writer: &mut RecordWriter, path: &str| get_catalog(writer, open, "GET", path);
+        let (status, history) = get(&mut writer, "/v1/search?history=true&q=blocked");
+        assert_eq!(status, 200);
+        assert_eq!(history["items"].as_array().unwrap().len(), 1);
+        writer
+            .put_blob(crate::id::blob_id(&payload), payload.as_slice())
+            .unwrap();
+        assert_eq!(get(&mut writer, "/v1/search?q=old").0, 503);
+        let token = history["snapshot_id"].as_str().unwrap();
+        assert_eq!(
+            get(
+                &mut writer,
+                &format!("/v1/search?history=true&q=blocked&snapshot_id={token}")
+            )
+            .0,
+            409
+        );
+        let (status, unavailable) = get(&mut writer, "/v1/search?history=true&q=blocked");
+        assert_eq!(status, 200);
+        assert_eq!(unavailable["items"], serde_json::json!([]));
+        let (status, safe_history) = get(&mut writer, "/v1/search?history=true&q=old");
+        assert_eq!(status, 200);
+        assert_eq!(
+            safe_history["items"][0]["revision_id"],
+            first.id().to_string()
+        );
+        assert_eq!(safe_history["items"][0]["payload_status"], "missing");
+        assert!(safe_history["items"][0]["candidate_count"].is_null());
     }
 }
