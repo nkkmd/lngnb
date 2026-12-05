@@ -598,6 +598,141 @@ mod tests {
     }
 
     #[test]
+    fn browser_follows_only_public_parents_and_lists_each_scoped_branch() {
+        use crate::fixed_record_http::FixedRecordLoopbackListener;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::{Duration, Instant};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let root = rev(&[], 14, "元の版");
+        let left = rev(&[root.id()], 14, "公開の左分岐");
+        let right = rev(&[root.id()], 14, "公開の右分岐");
+        let merge = rev(&[left.id(), right.id()], 14, "統合版");
+        for record in [&genesis, &root, &left, &right, &merge] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "pin")
+            .unwrap();
+        let publish = |writer: &mut RecordWriter, id| {
+            writer
+                .save_manual_publication_change(id, ManualPublicationChange::ApprovePublic, "allow")
+                .unwrap();
+        };
+        for record in [&genesis, &root, &left, &right] {
+            publish(&mut writer, record.id());
+        }
+
+        let mut listener = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let mut get = |writer: &mut RecordWriter, target: &str| -> String {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            write!(client, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let timeout = Duration::from_secs(2);
+            assert_eq!(
+                listener
+                    .serve_ready(writer, DistributionGate::Open, Instant::now() + timeout)
+                    .unwrap(),
+                Some(true)
+            );
+            client.set_read_timeout(Some(timeout)).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+        let path = |id| format!("/view/{knowledge}/{}/{id}", genesis.id());
+        let parent_link = |id| format!(r#"href="{id}""#);
+        let branches = format!("/?knowledge_id={knowledge}&genesis_id={}", genesis.id());
+        let page = get(&mut writer, &path(left.id()));
+        assert!(page.starts_with("HTTP/1.1 200 "));
+        assert!(page.contains(&parent_link(root.id())));
+        assert!(page.contains(&branches[1..].replace('&', "&amp;")));
+        assert!(!page.contains(&merge.id().to_string()));
+
+        let page = get(&mut writer, &branches);
+        assert!(page.starts_with("HTTP/1.1 200 "));
+        assert!(page.contains("このリレーの公開候補"));
+        for id in [left.id(), right.id()] {
+            assert!(page.contains(&format!(r#"href="{}""#, &path(id)[1..])));
+        }
+        for id in [root.id(), merge.id()] {
+            assert!(!page.contains(&id.to_string()));
+        }
+        let mismatched = format!("/?knowledge_id={knowledge}&genesis_id={}", root.id());
+        let page = get(&mut writer, &mismatched);
+        assert!(page.starts_with("HTTP/1.1 404 "));
+        assert!(!page.contains(&left.id().to_string()));
+        assert!(
+            get(&mut writer, &format!("/?knowledge_id={knowledge}")).starts_with("HTTP/1.1 400 ")
+        );
+
+        publish(&mut writer, merge.id());
+        let page = get(&mut writer, &branches);
+        assert!(page.contains(&format!(r#"href="{}""#, &path(merge.id())[1..])));
+        assert!(!page.contains(&left.id().to_string()));
+        let page = get(&mut writer, &path(merge.id()));
+        assert!(page.contains(&parent_link(left.id())));
+        assert!(page.contains(&parent_link(right.id())));
+
+        let scan_records = writer.store.limits.scan_records;
+        writer.store.limits.scan_records = 1;
+        let page = get(&mut writer, &path(merge.id()));
+        assert!(page.starts_with("HTTP/1.1 200 "));
+        assert!(page.contains("親履歴を確認できませんでした。"));
+        assert!(!page.contains(&parent_link(left.id())));
+        assert!(!page.contains(&parent_link(right.id())));
+        writer.store.limits.scan_records = scan_records;
+
+        writer
+            .save_manual_publication_change(right.id(), ManualPublicationChange::Revoke, "hide")
+            .unwrap();
+        let page = get(&mut writer, &path(merge.id()));
+        assert!(page.starts_with("HTTP/1.1 200 "));
+        assert!(page.contains(&parent_link(left.id())));
+        assert!(page.contains(&format!(
+            "<code>{}</code>（親Recordを公開経路から取得できません）",
+            right.id()
+        )));
+        assert!(!page.contains(&parent_link(right.id())));
+        assert!(!page.contains("公開の右分岐"));
+        assert!(get(&mut writer, &path(right.id())).starts_with("HTTP/1.1 404 "));
+
+        let mut tips = Vec::new();
+        for index in 0..21 {
+            let tip = rev(&[merge.id()], 14, &format!("公開分岐 {index}"));
+            writer.insert(&tip).unwrap();
+            tips.push(tip.id());
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        for &id in &tips {
+            publish(&mut writer, id);
+        }
+        tips.sort_by_key(|id| id.bytes);
+        let page = get(&mut writer, &branches);
+        let link = page
+            .split(r#"<nav aria-label="ページ"><a href=""#)
+            .nth(1)
+            .unwrap();
+        let link = link.split('"').next().unwrap().replace("&amp;", "&");
+        assert!(link.starts_with(&branches[1..]));
+        let next = format!("/{link}");
+        let page = get(&mut writer, &next);
+        assert!(page.starts_with("HTTP/1.1 200 "));
+        assert!(page.contains(&format!(r#"href="{}""#, &path(tips[20])[1..])));
+        writer
+            .save_manual_publication_change(tips[0], ManualPublicationChange::Revoke, "hide")
+            .unwrap();
+        assert!(get(&mut writer, &next).starts_with("HTTP/1.1 409 "));
+    }
+
+    #[test]
     fn browser_does_not_accept_an_api_snapshot() {
         let temp = Temp::new();
         let mut writer = temp.store().begin().unwrap();
