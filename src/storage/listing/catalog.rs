@@ -35,12 +35,14 @@ pub(crate) struct SearchQuery {
 pub(crate) struct CatalogSelection<'a> {
     pub scope: FixedRecordScope,
     pub search: Option<&'a SearchQuery>,
+    pub browser: bool,
     pub deadline: Option<Instant>,
 }
 
 pub(in crate::storage) struct CatalogSnapshot {
     scope: FixedRecordScope,
     search: Option<SearchQuery>,
+    browser: bool,
     page_size: usize,
     token: Token,
     deadline: Instant,
@@ -100,6 +102,7 @@ impl RecordWriter {
             CatalogSelection {
                 scope,
                 search: None,
+                browser: false,
                 deadline: None,
             },
             page_size,
@@ -154,6 +157,7 @@ impl RecordWriter {
         let CatalogSelection {
             scope,
             search,
+            browser,
             deadline,
         } = selection;
         let history = search.is_some_and(|search| search.history);
@@ -180,6 +184,7 @@ impl RecordWriter {
                     && saved.scope == scope
                     && saved.page_size == page_size
                     && saved.search.as_ref() == search
+                    && saved.browser == browser
             }) else {
                 return Ok(None);
             };
@@ -325,12 +330,14 @@ impl RecordStore {
         let CatalogSelection {
             scope,
             search,
+            browser,
             deadline,
         } = selection;
         let history = search.is_some_and(|search| search.history);
         let mut snapshot = CatalogSnapshot {
             scope,
             search: search.cloned(),
+            browser,
             page_size,
             token: [0; 32],
             deadline: Instant::now(),

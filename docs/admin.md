@@ -145,6 +145,8 @@ HTTPS待受けは既定で閲覧専用です。投稿を受け付けるには、
 
 `GET /v1/info` で有効なAPI版・Recordプロファイル・検証規則・機能と、Record・Blob・一覧の公開上限を確認できます。 `staged_upload` は投稿を明示したHTTPSにだけ表示し、 `receipt_status` はHTTPSで表示します。
 
+待受けのルート `/` から、通常公開の目録・メタデータ検索と固定版の概要を閲覧できます。基底パス付きの公開URLでは、リバースプロキシがそのパスを取り除いて待受けへ接続し、ブラウザーには末尾のスラッシュまで含む公開入口を案内してください。
+
 Catalogは `GET /v1/catalog` で取得できます。既定は通常公開の現在候補で、一ページ100件、最大500件です。未確認公開を閲覧する場合は `scope=untrusted&genesis_id=ID` を指定します。続きは同じ条件で `snapshot_id` と応答の `next_cursor` を `cursor` に指定します。公開範囲の縮小や期限切れで409になったら初回ページを取り直してください。再評価待ちで最新の状態を確認できない場合は503を返します。
 
 メタデータ検索は `GET /v1/search` を使います。たとえば `q=図書館` をUTF-8でpercent encodeして送ると、公開候補のタイトル・要約・タグを照合します。`knowledge_id`、`information_type`、`resource_type`、`language` の厳密指定だけでも検索できます。`history=true` を指定すると公開されている過去の版も検索します。次ページでは検索条件を維持し、応答の `snapshot_id` と `next_cursor` を使います。

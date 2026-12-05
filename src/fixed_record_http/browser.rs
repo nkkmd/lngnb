@@ -1,0 +1,291 @@
+//! 公開目録・検索結果と、完全固定IDで指定した版の閲覧。
+use super::*;
+use crate::record::{LocalRecord, RecordKind};
+use std::fmt::Write as _;
+
+pub(super) const HTML: &str = "text/html; charset=utf-8";
+pub(super) const CSS: &str = "text/css; charset=utf-8";
+pub(super) const HEADERS: &str = concat!(
+    "Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n",
+    "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n",
+);
+const STYLE: &str = include_str!("browser.css");
+
+pub(super) fn handles(path: &str) -> bool {
+    matches!(path, "/" | "/web.css") || path.starts_with("/view/")
+}
+
+pub(super) fn route(
+    writer: &mut RecordWriter,
+    gate: DistributionGate,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    deadline: Option<Instant>,
+    send: impl FnOnce(u16, &'static str, &[u8], Option<&FixedRecordState>) -> io::Result<()>,
+) -> Result<(), StorageError> {
+    if method != "GET" {
+        return send(405, JSON, METHOD_NOT_ALLOWED, None).map_err(StorageError::Io);
+    }
+    if path == "/web.css" && query.is_none() {
+        return send(200, CSS, STYLE.as_bytes(), None).map_err(StorageError::Io);
+    }
+    if path == "/" {
+        let (status, page) = catalog(writer, gate, query, deadline)?;
+        return send(status, HTML, page.as_bytes(), None).map_err(StorageError::Io);
+    }
+    let Some((knowledge, genesis, revision)) = fixed_path(path).filter(|_| query.is_none()) else {
+        return unavailable(send);
+    };
+    let scope = FixedRecordScope::Public {
+        genesis_id: Some(genesis),
+    };
+    let mut send = Some(send);
+    let found = writer.send_fixed_representation(revision, gate, scope, false, |bytes, state| {
+        if !state.is_some_and(|state| state.knowledge == knowledge && state.genesis == genesis) {
+            return Ok(());
+        }
+        let record = LocalRecord::check(bytes, Some(revision)).map_err(|_| io::ErrorKind::InvalidData)?;
+        if record.kind() != RecordKind::Revision {
+            return Ok(());
+        }
+        let metadata = record.catalog_metadata().map_err(|_| io::ErrorKind::InvalidData)?;
+        let heading = title(metadata.get("titles"), "固定版");
+        let body = format!(
+            r#"<main><p><a href="../../../">目録</a></p><h1>{}</h1>{}
+            <dl><dt>資料ID</dt><dd><code>{knowledge}</code></dd>
+            <dt>起点ID</dt><dd><code>{genesis}</code></dd>
+            <dt>版ID</dt><dd><code>{revision}</code></dd></dl>
+            <p><a href="../../../v1/records/{revision}?genesis_id={genesis}">署名済みRecord</a></p></main>"#,
+            escape(heading), summary(metadata.get("summaries")),
+        );
+        let page = html(heading, "../../../web.css", &body);
+        send.take().expect("single response")(200, HTML, page.as_bytes(), state)
+    })?;
+    if !found || send.is_some() {
+        unavailable(send.expect("response not sent"))?;
+    }
+    Ok(())
+}
+
+fn unavailable(
+    send: impl FnOnce(u16, &'static str, &[u8], Option<&FixedRecordState>) -> io::Result<()>,
+) -> Result<(), StorageError> {
+    // 不存在・非公開・三ID不一致で同じ表示を使う。
+    send(404, JSON, UNAVAILABLE, None).map_err(StorageError::Io)
+}
+
+fn fixed_path(path: &str) -> Option<(Id, Id, Id)> {
+    let mut parts = path.strip_prefix("/view/")?.split('/');
+    let knowledge = Id::parse(Kind::Knowledge, parts.next()?).ok()?;
+    let genesis = Id::parse(Kind::Record, parts.next()?).ok()?;
+    let revision = Id::parse(Kind::Record, parts.next()?).ok()?;
+    parts
+        .next()
+        .is_none()
+        .then_some((knowledge, genesis, revision))
+}
+
+fn catalog(
+    writer: &mut RecordWriter,
+    gate: DistributionGate,
+    query: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<(u16, String), StorageError> {
+    // HTMLフォームによる application/x-www-form-urlencoded を受ける。
+    let query = query.unwrap_or_default().replace('+', "%20");
+    let mut fields = if query.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        let Some(fields) = listing_fields(&query) else {
+            return Ok((400, catalog_html("", "<p>検索条件を確認してください。</p>")));
+        };
+        fields
+    };
+    let q = fields.remove("q").unwrap_or_default();
+    let search = if q.is_empty() {
+        None
+    } else {
+        match MetadataQuery::parse(Some(&q), None, None, None, None) {
+            Ok(terms) => Some(SearchQuery {
+                terms,
+                history: false,
+            }),
+            Err(_) => return Ok((400, catalog_html("", "<p>検索語を確認してください。</p>"))),
+        }
+    };
+    if fields.contains_key("page_size") {
+        return Ok((400, catalog_html(&q, "<p>検索条件を確認してください。</p>")));
+    }
+    let Some((_, snapshot, cursor)) = parse_pagination(fields) else {
+        return Ok((400, catalog_html(&q, "<p>検索条件を確認してください。</p>")));
+    };
+    let selection = CatalogSelection {
+        scope: FixedRecordScope::Public { genesis_id: None },
+        search: search.as_ref(),
+        browser: true,
+        deadline,
+    };
+    match writer.catalog_page(selection, 20, snapshot, cursor, gate) {
+        Ok(Some(json)) => {
+            let page: serde_json::Value =
+                serde_json::from_str(&json).map_err(|_| StorageError::Corrupt)?;
+            Ok((200, catalog_html(&q, &results(&page, &q)?)))
+        }
+        Ok(None) => Ok((
+            409,
+            catalog_html(
+                &q,
+                "<p>このページの有効期限が切れたか、公開範囲が変わりました。もう一度検索してください。</p>",
+            ),
+        )),
+        Err(
+            StorageError::BudgetExceeded
+            | StorageError::EvaluationInputPending
+            | StorageError::RandomUnavailable
+            | StorageError::UnresolvedFailure,
+        ) => Ok((
+            503,
+            catalog_html(
+                &q,
+                "<p>目録を取得できません。少し待ってから再度お試しください。</p>",
+            ),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+fn results(page: &serde_json::Value, q: &str) -> Result<String, StorageError> {
+    let items = page["items"].as_array().ok_or(StorageError::Corrupt)?;
+    if items.is_empty() {
+        return Ok("<p>表示できる資料はありません。</p>".into());
+    }
+    let mut body = String::from(r#"<ul class="catalog">"#);
+    for item in items {
+        let get_id = |key: &str, kind| {
+            Id::parse(kind, item[key].as_str().ok_or(StorageError::Corrupt)?)
+                .map_err(|_| StorageError::Corrupt)
+        };
+        let knowledge = get_id("knowledge_id", Kind::Knowledge)?;
+        let genesis = get_id("genesis_record_id", Kind::Record)?;
+        let revision = get_id("revision_id", Kind::Record)?;
+        let status = match item["payload_status"].as_str() {
+            Some("verified") => "本文あり",
+            Some("missing") => "本文未取得",
+            Some("unavailable") => "本文取得不可",
+            _ => return Err(StorageError::Corrupt),
+        };
+        let title = title(item.get("titles"), "無題");
+        write!(
+            body,
+            r#"<li><h2><a href="view/{knowledge}/{genesis}/{revision}">{}</a></h2>{}
+            <p class="status">{status} · <code>{revision}</code></p></li>"#,
+            escape(title),
+            summary(item.get("summaries")),
+        )
+        .expect("writing to String cannot fail");
+    }
+    body.push_str("</ul>");
+    if let Some(cursor) = page["next_cursor"].as_str() {
+        let token = page["snapshot_id"].as_str().ok_or(StorageError::Corrupt)?;
+        let link = format!(
+            "?q={}&snapshot_id={}&cursor={}",
+            encode_query_value(q),
+            encode_query_value(token),
+            encode_query_value(cursor)
+        );
+        write!(
+            body,
+            r#"<nav aria-label="ページ"><a href="{}">次のページ</a></nav>"#,
+            escape(&link)
+        )
+        .expect("writing to String cannot fail");
+    }
+    Ok(body)
+}
+
+fn title<'a>(value: Option<&'a serde_json::Value>, fallback: &'a str) -> &'a str {
+    value
+        .and_then(serde_json::Value::as_object)
+        .and_then(|values| {
+            values
+                .get("ja")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .or_else(|| {
+                    values
+                        .values()
+                        .filter_map(serde_json::Value::as_str)
+                        .find(|text| !text.is_empty())
+                })
+        })
+        .unwrap_or(fallback)
+}
+
+fn summary(value: Option<&serde_json::Value>) -> String {
+    let text = title(value, "");
+    if text.is_empty() {
+        String::new()
+    } else {
+        // 長い要約は目録で抄録表示し、行の表示量を抑える。
+        let mut preview = text.chars().take(300).collect::<String>();
+        if preview.len() < text.len() {
+            preview.push('…');
+        }
+        format!("<p>{}</p>", escape(&preview))
+    }
+}
+
+fn catalog_html(q: &str, result: &str) -> String {
+    let content = format!(
+        r#"<main><h1>資料を探す</h1>
+        <form method="get"><label for="q">タイトル・要約・タグ</label>
+        <div class="search"><input id="q" name="q" type="search" value="{}" maxlength="4096">
+        <button type="submit">検索</button></div></form>
+        <section aria-labelledby="results"><h2 id="results">{}</h2>{result}</section></main>"#,
+        escape(q),
+        if q.is_empty() {
+            "目録"
+        } else {
+            "検索結果"
+        },
+    );
+    html("資料を探す", "web.css", &content)
+}
+
+fn html(title: &str, stylesheet: &str, content: &str) -> String {
+    format!(
+        r#"<!doctype html><html lang="ja"><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>{} · lngnb</title><link rel="stylesheet" href="{stylesheet}">
+        <body><header>lngnb</header>{content}</body></html>"#,
+        escape(title),
+    )
+}
+
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn encode_query_value(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            write!(encoded, "%{byte:02X}").expect("writing to String cannot fail");
+        }
+    }
+    encoded
+}
