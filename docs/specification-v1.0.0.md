@@ -3,7 +3,7 @@
 - **文書ID:** LNGNB-SPEC-001
 - **仕様版:** 1.0.0（初期プロファイルと実装契約の基準）
 - **初版作成日:** 2026-10-23
-- **最終改訂日:** 2026-12-04
+- **最終改訂日:** 2026-12-06
 - **対象:** Rust製の軽量な分散図書館・汎用知識基盤 lngnb
 - **位置付け:** 初期構想を維持し、Record・署名・ID・API・公開・同期・保存・復元・安全条件・受入基準を確定した実装用仕様。v0.1.5とその仕様確定記録を統合し、同版に代わる。仕様の確定と、製品実装・相互運用・性能試験の合格は区別する。
 - **実施範囲:** 仕様設計・統合レビュー・仕様計算例の確認。製品実装、性能計測、暗号安全性の証明、製品適合試験、GitHub変更、配信は行っていない。
@@ -471,7 +471,7 @@ HTTP(S)は公開閲覧・検索、投稿受付、選択的複製に用いる。�
 
 未確認公開・過去の保存版の取得にはGenesisと公開区分を明示するscopeを用い、通常検索と区別する。Record IDを知っているだけで未公開Recordを取得できてはならない。正確なクエリ・URL・token構造は付録A4〜A6に定める。
 
-固定版の引用先・引用元・件数を公開読取りAPIで照会できるようにする（§7.4）。経路、照会キー、応答・エラー、上限とページング、機能の識別方法は、工程⑦の被引用索引の実装前に付録A4で確定する。
+固定版の引用先・引用元・件数は、付録A4.5の公開読取りAPIで照会する（§7.4）。
 
 ### 12.1 受付・応答
 
@@ -950,7 +950,18 @@ schemaは任意キー `name`、`version`（各1〜256 UTF-8 bytes）、`referenc
 
 extensions内部は付録A1の値と上限に従い、配列や入れ子mapも使える。キーを予約の共通フィールドとして解釈しない。接頭辞等による衝突回避は作成者の運用とし、中央登録・DNS到達性を必須にしない。
 
-§7.4の引用記述には、署名対象の `metadata.extensions` 内の版付き拡張を候補とする。キー、対応版、対象Record、完全固定参照と引用意図の書式・上限は工程⑦の被引用索引の実装前に本付録で確定する。既存の共通Recordの受理条件と引用拡張の解釈条件を区別する。
+#### A2.4.1 署名付き引用
+
+Revisionが明示する引用（§7.4）は、署名対象の `metadata.extensions` のキー `lngnb:citations` に次のmapを保持する。
+
+| キー | 値 |
+|---|---|
+| version | 必須。整数 `1` |
+| items | 必須。1〜128件の引用mapの配列 |
+
+一つの引用mapは必須キー `knowledge_id`、`genesis_record_id`、`revision_record_id`（いずれもb32）と任意キー `intent`（1〜256 UTF-8 bytesのtext）だけを持つ。三IDは引用先の完全固定参照であり、`intent` は発行者の記述として扱う。配列は生Knowledge ID、生Genesis Record ID、生Revision Record IDの順に比較した三IDの昇順とし、同じ三IDを重複させない。作成・改訂で引用がない場合は拡張キーを省略する。作成ツールは同じ参照先の重複を入力エラーとし、受信側は署名済み文字列と順序を保持する。
+
+本拡張の解釈に引用先の保持・取得は不要。同一資料内の参照は引用先一覧で表示できる。被引用の一覧と資料数は別資料からの引用を対象とする。未知版、型・キー・値・順序・上限がこの節に適合しない値は、この拡張全体を引用索引の対象外とする。付録A1と共通スキーマに適合するRecordについては、通常どおり元の署名・IDで局所検査・保存・配信を続ける。資料の同一性はプロファイル・Knowledge ID・Genesis IDの組で判定する。
 
 ### A2.5 originsと参照map
 
@@ -1089,6 +1100,23 @@ CLIが自分のBlob受付とRevision登録を結び付けるため、PUT /v1/rec
 Restricted投稿トークンはpt1_ + CSPRNG32 bytes Base32。照合はASCII `lngnb:submission-token:1` + NUL + 生32 bytesのSHA-256で保持し、失効・有効期限・許可Knowledge ID集合を管理する。範囲付きトークンでBlobを投稿する場合はrequest header LNGNB-Knowledge-IDを必須にし、指定範囲を検査する。このheaderはアップロード資格の文脈であり、Blobを当該Knowledgeだけに暗号学的に所属させない。Record投稿ではbodyのKnowledge IDを検査し、tokenの文脈で書き換えない。範囲外投稿は403、未知・失効・期限切れtokenは401。
 
 エラーbodyは `{api_version, error:{code, message, retry_after_seconds}}`。messageは人向けでクライアントの分岐はcodeを使う。retry_after_secondsは不明/不要ならnull。非公開・不存在は同じ404/not_availableと同じ一般message。一覧失効は409/snapshot_invalid。その他の主要codeはinvalid_request、invalid_format、invalid_signature、unsupported_profile、unsupported_kind、unsupported_media_type、policy_limit、rate_limited、storage_unavailable、index_unavailable、authentication_required、forbidden。個別IDの秘密状態から異なる503/404を選ばず、全体停止503と個別対象の非開示を分ける。
+
+### A4.5 固定版の引用先と引用元
+
+通常公開で取得できるRevisionについて、次の二経路を提供する。両経路を利用できるリレーは `GET /v1/info` の `features` に `citation_index` を出す。
+
+| メソッド・経路 | 固定版 | 一覧の各行 |
+|---|---|---|
+| GET /v1/records/{record_id}/citations | 引用元Revision | 通常公開の引用先Revisionと、その関係の引用意図 |
+| GET /v1/records/{record_id}/cited-by | 引用先Revision | 通常公開の引用元Revisionと、その関係の引用意図 |
+
+queryは `knowledge_id` と `genesis_id` が必須。任意の `page_size`、`snapshot_id`、`cursor` はA4.2と同じ値域とし、既定ページサイズは100。経路・三ID・ページサイズに束縛し、一覧開始時に生Knowledge ID、生Genesis ID、生Revision IDの昇順で行を固定する。通常公開の範囲は固定であり、別scopeの指定や不正なqueryは400/invalid_request。
+
+応答の必須欄は `api_version`、 `knowledge_id`、 `genesis_record_id`、 `revision_record_id`、 `items`、 `count`、 `complete`、 `snapshot_id`、 `next_cursor`。各行の必須欄は関連する版の `knowledge_id`、 `genesis_record_id`、 `revision_record_id` と `intent`（省略されていた場合はnull）。両端の三IDと現在の通常公開条件を照合し、公開可能な過去版も含める。`count` は全ページを通した十進文字列で、引用先では固定版数、引用元では（プロファイル、Knowledge ID、Genesis ID）で重複排除した資料数を表す。一覧自体は版ごとの行を保持する。
+
+初回応答で、公開条件を照合済みの部分集合を固定できるが索引の調査が未完了なら、`complete=false`、`count=null` を返す。空の部分集合も未完了として扱う。全件の公開照合と調査が完了したときだけ `complete=true` と確定件数を返す。`complete` と `count` は同じスナップショットの各ページで共通とする。`next_cursor` は固定した行の次ページを指し、索引の完成度とは独立する。非公開対象だけの索引進捗を `complete` や件数に反映しない。結果の公開整合を確かめられない初回要求には503/index_unavailableを返す。
+
+照会対象の不存在、三ID不一致、現在の非公開・隔離は同じ404/not_availableとする。照会対象が公開中でも、保持した応答に含まれる引用関係のいずれかが公開縮小によって提供できなくなった場合、保持済みページの件数と一覧を失効させる。後続要求は照会対象の公開条件を照合してからトークンを調べ、照会対象が引き続き公開中で有効なトークンを確認できなければ409/snapshot_invalidを返す。ページ保持にはA6の期限・件数・容量予算を適用する。非公開情報を失効理由や件数の差として応答に含めない。
 
 ## 付録A5 検索・固定引用
 
