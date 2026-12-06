@@ -9,6 +9,7 @@ pub mod fixed_record_http;
 pub mod id;
 pub mod keyfile;
 pub mod record;
+pub mod replication;
 #[cfg(target_os = "linux")]
 pub mod secret_terminal;
 #[cfg(target_os = "linux")]
