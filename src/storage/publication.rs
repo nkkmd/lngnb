@@ -3,6 +3,8 @@
 use super::*;
 
 mod catalog;
+mod citation_index;
+pub use citation_index::{CitationDirection, CitationIndexResult, PublicCitation};
 
 const CURRENT_CANDIDATE_STATES: &str = "SELECT h.record_id,r.visible_payload,r.visible_reason,
                        CASE WHEN b.id IS NULL THEN
