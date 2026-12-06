@@ -14,6 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
+| 停止中に同期元を登録・確認する | `admin source-register` / `source-show` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -92,6 +93,19 @@
 送信前の接続・認証失敗は終了1、送信開始後の通信失敗・不正/不一致応答は終了3「確定不明」、保存・適用確認後の出力失敗は終了1で区別します。終了3や中断では保存済みの可能性があります。領域とsocketを保全して確認し、自動再送・直接DB保存・旧endpointへの代替接続・残存物削除はしません。受理側は不正通信・保存失敗・応答喪失で正常停止を禁止します。成功も正常停止・全資料検査・公開・復旧完了ではなく、手動待ちは解除しません。`config-save`は稼働中に自動でこの経路へ切り替えません。
 
 設定4項目の共通保存と、保存成功後に受理側の実行時予算を変更する内部APIを追加しています。通信期限・新規Recordのsession全体上限・診断件数は次操作から、起動分割件数は次回起動に使います。保存済み件数を下回る設定は拒否し、counterはresetしません。失敗では適用を先行させず、正常停止を禁止します。この共通処理は専用管理IPCと`admin config-change`へ接続しています。既存`admin config-save`は停止中の保存だけを行い、その操作中の予算へ適用しません。
+
+## 同期元の登録
+
+停止中の保存領域で、同期元のURLにローカル名を付けて登録します。名前は小文字ASCII英数字と `-` の1〜64文字です。既定の接続方式はHTTPSです。同期元ごとに、内部IPには `--allow-internal-ip` を、開発用ループバックには `--allow-loopback-ip` を個別指定します。平文HTTPを登録する場合は開発用ループバックの明示許可が必要です。許可IPは合計32件、同期元は1,024件までです。
+
+```sh
+./target/release/lngnb admin source-register --data-dir /path/to/data --name library --url https://relay.example/library
+./target/release/lngnb admin source-show --data-dir /path/to/data --name library
+```
+
+出力はローカル管理用のJSONです。`registered` は新規登録、`unchanged` は同じ名前と設定の再実行、`saved` は照会を示します。同じ名前の別設定は拒否します。未登録・排他競合・名前の競合では終了1、入力不正では終了2です。保存・照会時のSQLiteやI/Oのエラーでは終了3を返し、保存結果は `source-show` で確認できます。登録はネットワーク接続、pin採用、複製開始から独立しています。
+
+新しく初期化する領域はschema 40です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
 
 ## Restricted投稿トークンの管理
 

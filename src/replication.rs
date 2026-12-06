@@ -69,6 +69,33 @@ impl SourceEndpoint {
         self.tls
     }
 
+    pub(crate) fn canonical_base_url(&self) -> String {
+        let (scheme, default_port) = if self.tls {
+            ("https", 443)
+        } else {
+            ("http", 80)
+        };
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let port = if self.port == default_port {
+            String::new()
+        } else {
+            format!(":{}", self.port)
+        };
+        let path = self
+            .api_base_path
+            .strip_suffix("/v1")
+            .expect("checked API path");
+        format!("{scheme}://{host}{port}{path}")
+    }
+
+    pub(crate) fn permitted_ips(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.permitted.iter().copied()
+    }
+
     /// この登録元の名前解決結果一件を照合し、直接接続に渡せる数値宛先を返す。
     pub fn authorize(&self, candidate: SocketAddr) -> Option<SocketAddr> {
         if candidate.port() != self.port

@@ -46,6 +46,8 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb admin status --data-dir PATH
   lngnb admin evaluate --data-dir PATH
   lngnb admin config-show --data-dir PATH
+  lngnb admin source-register --data-dir PATH --name NAME --url URL [--allow-internal-ip IP]... [--allow-loopback-ip IP]...
+  lngnb admin source-show --data-dir PATH --name NAME
   lngnb admin config-save --data-dir PATH --request-timeout-ms N --max-new-records N --max-diagnostic-records N --startup-records-per-step N
   lngnb admin token-issue --data-dir PATH --expires-at UNIX_SECONDS|never (--scope all | --knowledge-id ID [--knowledge-id ID]...)
   lngnb admin token-reissue --data-dir PATH --token-id ID --expires-at UNIX_SECONDS|never

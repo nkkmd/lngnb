@@ -73,6 +73,13 @@ impl RecordStore {
     /// 起動検査、設定補完、履歴/cursor/起動印の更新、正常停止/手動解除をしない。
     /// SQLiteのWAL/SHM補助I/Oまで全ファイル不変とは保証しない。
     pub fn read_saved_admin_config(path: &Path) -> Result<Option<AdminConfig>> {
+        Self::read_stopped_snapshot(path, load)
+    }
+
+    pub(super) fn read_stopped_snapshot<T>(
+        path: &Path,
+        read: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         let dir = directory(path)?;
         check_area(&dir)?;
         check_files(&dir)?;
@@ -86,10 +93,10 @@ impl RecordStore {
         }
         let tx = conn.transaction()?;
         check_format(&tx, SqlInspectionBudget::default())?;
-        let config = load(&tx)?;
+        let value = read(&tx)?;
         tx.commit()?;
         conn.close().map_err(|(_, e)| StorageError::Sql(e))?;
-        Ok(config)
+        Ok(value)
     }
     /// 保存値だけを返す。未保存はNone。起動への適用や既定値補完をしない。
     pub fn saved_admin_config(&self) -> Result<Option<AdminConfig>> {

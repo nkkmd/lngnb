@@ -20,7 +20,8 @@ mod get_rate;
 pub const MAX_GET_RATE: u16 = 4096;
 pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 39;
+pub const SCHEMA_VERSION: i64 = 40;
+const PRE_REGISTRY_SCHEMA_VERSION: i64 = 39;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE storage_state (
@@ -486,6 +487,7 @@ pub enum StorageError {
     InvalidRecoveryReview,
     ProtectionChanged,
     CleanupPending,
+    SourceNameConflict,
 }
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -511,6 +513,7 @@ impl std::fmt::Display for StorageError {
             Self::InvalidRecoveryReview => "invalid_recovery_review",
             Self::ProtectionChanged => "protection_snapshot_changed",
             Self::CleanupPending => "blob_cleanup_pending",
+            Self::SourceNameConflict => "source_name_conflict",
         })
     }
 }
@@ -726,9 +729,10 @@ fn connection(fd: &OwnedFd, readonly: bool) -> Result<Connection> {
 }
 fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version != SCHEMA_VERSION {
+    if !matches!(version, PRE_REGISTRY_SCHEMA_VERSION | SCHEMA_VERSION) {
         return Err(StorageError::UnsupportedFormat);
     }
+    source_registry::check_schema(conn, version)?;
     admin_config::load(conn)?;
     blobs::validate_holds(conn, budget)?;
     let (implementation, namespace, generation, state): (String, Vec<u8>, i64, String) = conn
@@ -879,7 +883,9 @@ pub struct RecordStore {
 mod admin_config;
 pub mod admin_transport;
 pub mod management;
+mod source_registry;
 pub use admin_config::AdminConfig;
+pub use source_registry::{SourceName, SourceRegistration};
 impl RecordStore {
     /// 新しい最終ディレクトリだけを作る。既存/未完了領域を上書きしない。
     /// 管理CLIの初期化手順は工程⑤で接続する。
@@ -916,6 +922,7 @@ impl RecordStore {
         configure(&conn)?;
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(source_registry::SCHEMA)?;
         let mut namespace = [0u8; 32];
         getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
         tx.execute(
