@@ -1129,6 +1129,7 @@ pub struct RecordWriter {
     listings: Vec<listing::Snapshot>,
     candidate_listings: Vec<listing::CandidateSnapshot>,
     catalog_listings: Vec<listing::CatalogSnapshot>,
+    citation_listings: Vec<publication::CitationSnapshot>,
     open_clock: (Option<i64>, std::time::Instant),
     rate_clock: submission_rate::RateClock,
     get_rate: get_rate::GetRate,
@@ -1162,6 +1163,7 @@ impl RecordWriter {
             listings: Vec::new(),
             candidate_listings: Vec::new(),
             catalog_listings: Vec::new(),
+            citation_listings: Vec::new(),
             open_clock: (None, std::time::Instant::now()),
             rate_clock: submission_rate::RateClock::default(),
             get_rate: get_rate::GetRate::default(),
@@ -1338,6 +1340,7 @@ pub(crate) mod listing;
 pub use listing::{CatalogIdPage, CatalogRowId};
 mod publication;
 mod search_index;
+pub(crate) use publication::CitationQuery;
 pub use publication::{
     CitationDirection, CitationIndexResult, DistributionGate, FixedRecordScope,
     ManualPublicationChange, PublicCitation, PublicationAnchor, PublicationPermission,

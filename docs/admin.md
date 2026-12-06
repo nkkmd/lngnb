@@ -153,6 +153,8 @@ HTTPS待受けは既定で閲覧専用です。投稿を受け付けるには、
 
 固定版の「固定引用」から可搬文字列をコピーできます。`--public-base-url` を設定したHTTPS待受けでは閲覧URLも表示します。基底URLが未設定の場合は可搬文字列だけを表示します。別の既知リレーで同じ版を開くには、そのリレーの目録にある「完全固定参照」欄へ可搬文字列を貼り付けます。公開経路で取得できない場合は404になります。
 
+公開固定版の引用先は `GET /v1/records/{revision_id}/citations`、引用元は `GET /v1/records/{revision_id}/cited-by` で取得できます。両方に `knowledge_id` と `genesis_id` を指定します。引用元の一覧は版単位、件数は資料単位です。調査途中の応答は `complete: false` と `count: null` です。継続ページでは `snapshot_id` と `next_cursor` を使います。公開縮小による409の後は、最初のページから取得し直してください。
+
 Catalogは `GET /v1/catalog` で取得できます。既定は通常公開の現在候補で、一ページ100件、最大500件です。未確認公開を閲覧する場合は `scope=untrusted&genesis_id=ID` を指定します。続きは同じ条件で `snapshot_id` と応答の `next_cursor` を `cursor` に指定します。公開範囲の縮小や期限切れで409になったら初回ページを取り直してください。再評価待ちで最新の状態を確認できない場合は503を返します。
 
 メタデータ検索は `GET /v1/search` を使います。たとえば `q=図書館` をUTF-8でpercent encodeして送ると、公開候補のタイトル・要約・タグを照合します。`knowledge_id`、`information_type`、`resource_type`、`language` の厳密指定だけでも検索できます。`history=true` を指定すると公開されている過去の版も検索します。次ページでは検索条件を維持し、応答の `snapshot_id` と `next_cursor` を使います。
