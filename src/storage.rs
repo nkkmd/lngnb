@@ -1339,8 +1339,9 @@ pub use listing::{CatalogIdPage, CatalogRowId};
 mod publication;
 mod search_index;
 pub use publication::{
-    DistributionGate, FixedRecordScope, ManualPublicationChange, PublicationAnchor,
-    PublicationPermission, RecordPublication, SavedPublicationPermission,
+    CitationDirection, CitationIndexResult, DistributionGate, FixedRecordScope,
+    ManualPublicationChange, PublicCitation, PublicationAnchor, PublicationPermission,
+    RecordPublication, SavedPublicationPermission,
 };
 pub(crate) use publication::{FixedRecordState, FixedView};
 
