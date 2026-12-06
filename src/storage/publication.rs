@@ -657,7 +657,7 @@ impl RecordStore {
         tx: &Transaction<'_>,
         record: &LocalRecord,
         state: &FixedRecordState,
-        gate: DistributionGate,
+        (gate, scope): (DistributionGate, FixedRecordScope),
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<(Id, bool)>> {
         let parents = record.parents().map_err(|_| StorageError::Corrupt)?;
@@ -669,11 +669,16 @@ impl RecordStore {
         if let Some(deadline) = deadline {
             budget = budget.within(now, deadline.saturating_duration_since(now));
         }
+        let (publication, _) = scope.publication_target();
+        let visible_scope: &[u8] = match scope {
+            FixedRecordScope::Public { .. } => &[],
+            FixedRecordScope::Untrusted { ref genesis_id } => &genesis_id.bytes,
+        };
         sql_inspection::run(tx, budget, || {
             let mut remaining_bytes = self.limits.scan_bytes;
             let mut visibility = tx.prepare(
                 "SELECT EXISTS(SELECT 1 FROM disclosure_records
-                 WHERE record_id=?1 AND knowledge_id=?2 AND genesis=?3 AND visible_scope=X'')",
+                 WHERE record_id=?1 AND knowledge_id=?2 AND genesis=?3 AND visible_scope=?4)",
             )?;
             parents
                 .into_iter()
@@ -683,7 +688,12 @@ impl RecordStore {
                         bytes,
                     };
                     let visible = visibility.query_row(
-                        params![bytes, state.knowledge.bytes, state.genesis.bytes],
+                        params![
+                            bytes,
+                            state.knowledge.bytes,
+                            state.genesis.bytes,
+                            visible_scope
+                        ],
                         |row| row.get::<_, bool>(0),
                     )?;
                     if !visible {
@@ -691,7 +701,7 @@ impl RecordStore {
                     }
                     let available =
                         match self.assess_record_publication(id, gate, Some(state.genesis))? {
-                            Some((RecordPublication::Public, parent)) => {
+                            Some((class, parent)) if class == publication => {
                                 remaining_bytes = remaining_bytes
                                     .checked_sub(parent.bytes().len() as u64)
                                     .ok_or(StorageError::BudgetExceeded)?;
@@ -1020,7 +1030,7 @@ impl RecordWriter {
     pub(crate) fn prepare_fixed_view(
         &mut self,
         ids: (Id, Id, Id),
-        gate: DistributionGate,
+        (gate, scope): (DistributionGate, FixedRecordScope),
         preview_limit: Option<u64>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Option<FixedView>> {
@@ -1034,9 +1044,6 @@ impl RecordWriter {
         }
         let result = (|| {
             let tx = self.store.conn.unchecked_transaction()?;
-            let scope = FixedRecordScope::Public {
-                genesis_id: Some(genesis),
-            };
             let Some(FixedRepresentation {
                 record,
                 state,
@@ -1071,7 +1078,7 @@ impl RecordWriter {
             let parents = if preview_limit.is_some() && self.publication_block.is_none() {
                 match self
                     .store
-                    .fixed_view_parents(&tx, &record, &state, gate, deadline)
+                    .fixed_view_parents(&tx, &record, &state, (gate, scope), deadline)
                 {
                     Ok(parents) => Some(parents),
                     Err(StorageError::BudgetExceeded) => None,
