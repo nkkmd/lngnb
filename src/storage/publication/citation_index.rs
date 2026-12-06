@@ -228,7 +228,7 @@ impl RecordStore {
     ) -> Result<()> {
         let (mut cache_left, candidates) = sql_inspection::run(
             tx,
-            self.limits.sql_inspection,
+            budget.within(started, budget.elapsed),
             || {
                 let (count, charge): (u64, u64) = tx.query_row(
                     "SELECT count(*),coalesce(sum(charge),0) FROM temp.citation_sources",
@@ -547,6 +547,20 @@ mod tests {
                 count: None
             }
         );
+        {
+            let tx = writer.store.conn.unchecked_transaction().unwrap();
+            let elapsed = std::time::Duration::from_millis(5);
+            let budget = SqlInspectionBudget {
+                elapsed,
+                ..writer.store.limits.sql_inspection
+            };
+            assert!(matches!(
+                writer
+                    .store
+                    .extend_citation_index(&tx, Instant::now() - elapsed, budget),
+                Err(StorageError::BudgetExceeded)
+            ));
+        }
         writer.store.limits.scan_records = 2;
         assert_eq!(
             get(&mut writer),
