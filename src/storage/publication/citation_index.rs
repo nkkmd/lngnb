@@ -6,6 +6,10 @@ use crate::{
 };
 use std::time::Instant;
 
+mod pages;
+pub(crate) use pages::CitationQuery;
+pub(in crate::storage) use pages::CitationSnapshot;
+
 const TEMP_SCHEMA: &str = "
 CREATE TEMP TABLE IF NOT EXISTS citation_sources (
     revision BLOB PRIMARY KEY NOT NULL, charge INTEGER NOT NULL
@@ -48,12 +52,7 @@ impl RecordWriter {
         gate: DistributionGate,
         deadline: Option<Instant>,
     ) -> Result<Option<CitationIndexResult>> {
-        if gate == DistributionGate::Closed
-            || !self.began_clean
-            || self.failed
-            || self.publication_block.is_some()
-            || self.store.blob_recovery.needs_review()
-        {
+        if self.citation_index_blocked(gate) {
             return Ok(None);
         }
         let started = Instant::now();
@@ -64,19 +63,12 @@ impl RecordWriter {
                 .min(deadline.saturating_duration_since(started));
         }
         let tx = self.store.conn.unchecked_transaction()?;
-        let (knowledge, genesis, revision) = reference.ids();
-        let scope = FixedRecordScope::Public {
-            genesis_id: Some(genesis),
-        };
         let Some(target) = sql_inspection::run(&tx, budget, || {
-            self.store.fixed_representation(&tx, revision, gate, scope)
+            self.store.citation_target(&tx, reference, gate)
         })?
         else {
             return Ok(None);
         };
-        if target.state.knowledge != knowledge || target.record.kind() != RecordKind::Revision {
-            return Ok(None);
-        }
         let result = match direction {
             CitationDirection::Outgoing => self.store.outgoing_citations(
                 &tx,
@@ -90,9 +82,33 @@ impl RecordWriter {
         tx.commit()?;
         Ok(Some(result))
     }
+    fn citation_index_blocked(&self, gate: DistributionGate) -> bool {
+        gate == DistributionGate::Closed
+            || !self.began_clean
+            || self.failed
+            || self.publication_block.is_some()
+            || self.store.blob_recovery.needs_review()
+    }
 }
 
 impl RecordStore {
+    fn citation_target(
+        &self,
+        tx: &Transaction<'_>,
+        reference: FixedReference,
+        gate: DistributionGate,
+    ) -> Result<Option<FixedRepresentation>> {
+        let (knowledge, genesis, revision) = reference.ids();
+        let scope = FixedRecordScope::Public {
+            genesis_id: Some(genesis),
+        };
+        Ok(self
+            .fixed_representation(tx, revision, gate, scope)?
+            .filter(|view| {
+                view.state.knowledge == knowledge && view.record.kind() == RecordKind::Revision
+            }))
+    }
+
     fn outgoing_citations(
         &self,
         tx: &Transaction<'_>,
@@ -384,6 +400,41 @@ mod tests {
             .unwrap();
     }
 
+    fn http(writer: &mut RecordWriter, method: &str, path: &str) -> (u16, String) {
+        use crate::fixed_record_http::FixedRecordLoopbackListener;
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            time::Duration,
+        };
+
+        let mut listener = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        write!(
+            client,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(2);
+        assert_eq!(
+            listener
+                .serve_ready(writer, DistributionGate::Open, Instant::now() + timeout)
+                .unwrap(),
+            Some(true)
+        );
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let code = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (code, body.to_owned())
+    }
+
+    fn citation_url(reference: FixedReference, endpoint: &str) -> String {
+        let (k, g, r) = reference.ids();
+        format!("/v1/records/{r}/{endpoint}?knowledge_id={k}&genesis_id={g}&page_size=1")
+    }
+
     #[test]
     fn index_counts_distinct_public_documents_and_rebuilds_after_reopen() {
         let temp = Temp::new();
@@ -475,6 +526,68 @@ mod tests {
         );
         assert!(incoming(&mut writer, &hidden).is_none());
 
+        let path = citation_url(reference(&second), "cited-by");
+        let outgoing_path = citation_url(reference(&second), "citations");
+        let (status, initial) = http(&mut writer, "GET", &path);
+        assert_eq!(status, 200);
+        let first_page: serde_json::Value = serde_json::from_str(&initial).unwrap();
+        assert_eq!(first_page["revision_record_id"], second.id().to_string());
+        assert!(first_page.get("revision_id").is_none());
+        assert_eq!(first_page["count"], "2");
+        assert_eq!(first_page["complete"], true);
+        assert_eq!(
+            first_page["items"][0]["revision_record_id"],
+            branches[0].ids().2.to_string()
+        );
+        assert_eq!(first_page["items"][0]["intent"], "追試");
+        let page_params = format!(
+            "&snapshot_id={}&cursor={}",
+            first_page["snapshot_id"].as_str().unwrap(),
+            first_page["next_cursor"].as_str().unwrap()
+        );
+        let next = format!("{path}{page_params}");
+        let (status, second_page) = http(&mut writer, "GET", &next);
+        assert_eq!(status, 200);
+        let second_page: serde_json::Value = serde_json::from_str(&second_page).unwrap();
+        assert_eq!(second_page["count"], "2");
+        assert_eq!(
+            second_page["items"][0]["revision_record_id"],
+            branches[1].ids().2.to_string()
+        );
+        assert_eq!(
+            http(&mut writer, "GET", &format!("{outgoing_path}{page_params}")).0,
+            409
+        );
+        assert_eq!(
+            http(&mut writer, "GET", &format!("{path}&scope=untrusted")).0,
+            400
+        );
+        assert_eq!(http(&mut writer, "POST", &path).0, 405);
+        let (status, cited) = http(&mut writer, "GET", &outgoing_path);
+        assert_eq!(status, 200);
+        let cited: serde_json::Value = serde_json::from_str(&cited).unwrap();
+        assert_eq!(cited["count"], "1");
+        assert_eq!(
+            cited["items"][0]["revision_record_id"],
+            reference(&first).ids().2.to_string()
+        );
+
+        // 一覧の後方にある引用元を取り消して再公開しても、旧ページを復活させない。
+        published(&mut writer, &c1, ManualPublicationChange::Revoke);
+        published(&mut writer, &c1, ManualPublicationChange::ApprovePublic);
+        assert_eq!(http(&mut writer, "GET", &next).0, 409);
+        let (_, renewed) = http(&mut writer, "GET", &path);
+        let renewed: serde_json::Value = serde_json::from_str(&renewed).unwrap();
+        let renewed = format!(
+            "{path}&snapshot_id={}",
+            renewed["snapshot_id"].as_str().unwrap()
+        );
+        published(&mut writer, &second, ManualPublicationChange::Revoke);
+        let hidden_response = http(&mut writer, "GET", &citation_url(wrong, "cited-by"));
+        assert_eq!(hidden_response.0, 404);
+        assert_eq!(http(&mut writer, "GET", &renewed), hidden_response);
+        published(&mut writer, &second, ManualPublicationChange::ApprovePublic);
+
         writer.finish().unwrap();
         let mut writer = RecordStore::open(&temp.data(), Limits::default())
             .unwrap()
@@ -547,6 +660,15 @@ mod tests {
                 count: None
             }
         );
+        let (status, body) = http(
+            &mut writer,
+            "GET",
+            &citation_url(reference(&old), "cited-by"),
+        );
+        assert_eq!(status, 200);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(body["count"].is_null());
+        assert_eq!(body["complete"], false);
         {
             let tx = writer.store.conn.unchecked_transaction().unwrap();
             let elapsed = std::time::Duration::from_millis(5);

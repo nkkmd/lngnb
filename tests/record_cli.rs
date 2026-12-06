@@ -1241,7 +1241,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
             "api_version": "lngnb-http-1",
             "record_profiles": ["lngnb-library-core-1"],
             "validation_rules": "lngnb-validation-1",
-            "features": ["fixed_reference", "pull_listing", "catalog", "metadata_search", "staged_upload", "receipt_status"],
+            "features": ["fixed_reference", "pull_listing", "catalog", "metadata_search", "citation_index", "staged_upload", "receipt_status"],
             "limits": {
                 "max_record_bytes": "2097152", "max_blob_bytes": "16777216",
                 "max_page_size": 500, "snapshot_ttl_seconds": 600
@@ -1723,6 +1723,7 @@ fn foreground_https_serves_verified_record_after_failed_connections() {
             "pull_listing",
             "catalog",
             "metadata_search",
+            "citation_index",
             "receipt_status"
         ])
     );
