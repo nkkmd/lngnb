@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::citation::PublicBaseUrl;
+use crate::citation::{FixedReference, PublicBaseUrl};
 use crate::id::{Id, Kind};
 use crate::record::metadata_search::MetadataQuery;
 use crate::storage::FixedRecordState;
@@ -1040,6 +1040,7 @@ fn relay_info(max_blob_bytes: u64, receipts: bool, staged_upload: bool) -> Strin
         "pull_listing",
         "catalog",
         "metadata_search",
+        "citation_index",
     ];
     if staged_upload {
         features.push("staged_upload");
@@ -1333,6 +1334,44 @@ fn route_record(
     let Some(record_id) = path.strip_prefix("/v1/records/") else {
         return Ok(false);
     };
+    if let Some((revision, operation)) = record_id.split_once('/') {
+        let direction = match operation {
+            "citations" => Some(crate::storage::CitationDirection::Outgoing),
+            "cited-by" => Some(crate::storage::CitationDirection::Incoming),
+            _ => None,
+        };
+        if let Some(direction) = direction.filter(|_| !revision.is_empty()) {
+            if method != "GET" {
+                send(405, JSON, METHOD_NOT_ALLOWED, None)?;
+            } else if let Some((reference, (page_size, token, cursor))) =
+                parse_citation_page(revision, query)
+            {
+                use crate::storage::listing::Page;
+                let request = crate::storage::CitationQuery {
+                    reference,
+                    direction,
+                    page_size,
+                };
+                match writer.citation_page(request, token, cursor, gate, deadline) {
+                    Ok(Page::Available(body)) => send(200, JSON, body.as_bytes(), None)?,
+                    Ok(Page::Hidden) => send(404, JSON, UNAVAILABLE, None)?,
+                    Ok(Page::Invalid) => send(409, JSON, SNAPSHOT_INVALID, None)?,
+                    Err(
+                        StorageError::BudgetExceeded
+                        | StorageError::EvaluationInputPending
+                        | StorageError::Corrupt,
+                    ) => send(503, JSON, INDEX_UNAVAILABLE, None)?,
+                    Err(StorageError::RandomUnavailable) => {
+                        send(503, JSON, STORAGE_UNAVAILABLE, None)?
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                send(400, JSON, INVALID, None)?;
+            }
+            return Ok(true);
+        }
+    }
     let verification = record_id.strip_suffix("/verification");
     let record_id = verification.unwrap_or(record_id);
     if record_id.is_empty() || record_id.contains('/') {
@@ -1619,6 +1658,20 @@ fn parse_pagination(mut fields: std::collections::BTreeMap<&str, String>) -> Opt
         return None;
     }
     Some((page_size, token, cursor))
+}
+
+fn parse_citation_page(
+    revision: &str,
+    query: Option<&str>,
+) -> Option<(FixedReference, Pagination)> {
+    let mut fields = listing_fields(query?)?;
+    let knowledge = Id::parse(Kind::Knowledge, &fields.remove("knowledge_id")?).ok()?;
+    let genesis = Id::parse(Kind::Record, &fields.remove("genesis_id")?).ok()?;
+    let revision = Id::parse(Kind::Record, revision).ok()?;
+    Some((
+        FixedReference::new(knowledge, genesis, revision)?,
+        parse_pagination(fields)?,
+    ))
 }
 
 type CandidateRequest = (

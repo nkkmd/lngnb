@@ -11,11 +11,11 @@ pub(super) use catalog::CatalogSnapshot;
 pub use catalog::{CatalogIdPage, CatalogRowId};
 pub(crate) use catalog::{CatalogSelection, SearchQuery};
 
-type Token = [u8; 32];
+pub(super) type Token = [u8; 32];
 pub(crate) const MAX_PAGE_SIZE: usize = 500;
 pub(crate) const TTL: Duration = Duration::from_secs(600);
 // 固定欄、Vec台帳の空き枠、期限文字列を含む一一覧あたりの予約。
-const SNAPSHOT_OVERHEAD: usize = 1024;
+pub(super) const SNAPSHOT_OVERHEAD: usize = 1024;
 
 pub(crate) fn parse_token(s: &str, prefix: &str) -> Option<Token> {
     let raw = s.strip_prefix(prefix)?;
@@ -28,13 +28,13 @@ pub(crate) fn parse_token(s: &str, prefix: &str) -> Option<Token> {
         .try_into()
         .ok()
 }
-fn encode(prefix: &str, token: &Token) -> String {
+pub(super) fn encode(prefix: &str, token: &Token) -> String {
     format!(
         "{prefix}{}",
         BASE32_NOPAD.encode(token).to_ascii_lowercase()
     )
 }
-fn random() -> Result<Token> {
+pub(super) fn random() -> Result<Token> {
     let mut bytes = [0; 32];
     getrandom::getrandom(&mut bytes).map_err(|_| StorageError::RandomUnavailable)?;
     Ok(bytes)
@@ -72,17 +72,22 @@ pub(crate) enum Page {
 }
 
 impl RecordWriter {
-    fn expire_listings(&mut self) {
+    pub(super) fn expire_listings(&mut self) {
         let now = Instant::now();
         self.listings.retain(|snapshot| now < snapshot.deadline);
         self.candidate_listings
             .retain(|snapshot| snapshot.is_live(now));
         self.catalog_listings
             .retain(|snapshot| snapshot.is_live(now));
+        self.citation_listings
+            .retain(|snapshot| snapshot.is_live(now));
     }
 
-    fn remaining_listing_budget(&self) -> Result<usize> {
-        if self.listings.len() + self.candidate_listings.len() + self.catalog_listings.len()
+    pub(super) fn remaining_listing_budget(&self) -> Result<usize> {
+        if self.listings.len()
+            + self.candidate_listings.len()
+            + self.catalog_listings.len()
+            + self.citation_listings.len()
             >= self.store.limits.listing_snapshots as usize
         {
             return Err(StorageError::BudgetExceeded);
@@ -97,6 +102,11 @@ impl RecordWriter {
                 .catalog_listings
                 .iter()
                 .map(CatalogSnapshot::bytes)
+                .sum::<usize>()
+            + self
+                .citation_listings
+                .iter()
+                .map(|snapshot| snapshot.retained_bytes())
                 .sum::<usize>();
         Ok((self.store.limits.listing_bytes as usize).saturating_sub(used))
     }
@@ -124,6 +134,7 @@ impl RecordWriter {
             self.listings.clear();
             self.candidate_listings.clear();
             self.catalog_listings.clear();
+            self.citation_listings.clear();
             return Ok(hidden());
         }
         if !(1..=MAX_PAGE_SIZE).contains(&listing.page_size)
