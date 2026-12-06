@@ -49,8 +49,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let [action, rest @ ..] = args else {
         return Err(usage());
     };
-    if matches!(action.to_str(), Some("source-register" | "source-show")) {
-        return source::parse(action == "source-register", rest);
+    if let Some(action @ ("source-register" | "source-show" | "source-probe")) = action.to_str() {
+        return source::parse(action, rest);
     }
     if matches!(
         action.to_str(),
@@ -588,6 +588,7 @@ pub enum Error {
     BlobCleanupOutput,
     Source(lngnb::storage::StorageError),
     SourceMissing,
+    SourceConnection,
     SourceOutput,
 }
 impl Error {
@@ -640,7 +641,8 @@ impl fmt::Display for Error {
             Self::BlobCleanupOutput => "Blob整理操作の結果出力に失敗しました。再実行前に保存状態を確認してください。",
             Self::Source(error) => return write!(f, "同期元の操作を確認できません（{error}）。保存状態は source-show で確認できます。"),
             Self::SourceMissing => "指定した名前の同期元は登録されていません。",
-            Self::SourceOutput => "同期元の保存または照合は確定しましたが、結果出力に失敗しました。",
+            Self::SourceConnection => "登録済み同期元への接続を確認できません。接続許可、証明書、待受けを確認してください。",
+            Self::SourceOutput => "同期元の操作結果の出力に失敗しました。",
             Self::TokenUnknown => "指定の投稿トークンは未知または失効済みです。",
             Self::ChangeOutput => "設定の保存・次操作への適用を確認後、結果出力に失敗しました。起動分割件数は次回起動用です。再送せず確認してください。正常停止・復旧完了の判定ではありません。",
             Self::ConfigRead => "保存設定を取得・照合できません。領域を保全して確認してください。設定の補完・修復・起動・IPC接続・手動待ち解除は行いません。",
