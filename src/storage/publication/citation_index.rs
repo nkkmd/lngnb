@@ -244,7 +244,7 @@ impl RecordStore {
     ) -> Result<()> {
         let (mut cache_left, candidates) = sql_inspection::run(
             tx,
-            self.limits.sql_inspection,
+            budget.within(started, budget.elapsed),
             || {
                 let (count, charge): (u64, u64) = tx.query_row(
                     "SELECT count(*),coalesce(sum(charge),0) FROM temp.citation_sources",
@@ -531,10 +531,12 @@ mod tests {
         let (status, initial) = http(&mut writer, "GET", &path);
         assert_eq!(status, 200);
         let first_page: serde_json::Value = serde_json::from_str(&initial).unwrap();
+        assert_eq!(first_page["revision_record_id"], second.id().to_string());
+        assert!(first_page.get("revision_id").is_none());
         assert_eq!(first_page["count"], "2");
         assert_eq!(first_page["complete"], true);
         assert_eq!(
-            first_page["items"][0]["revision_id"],
+            first_page["items"][0]["revision_record_id"],
             branches[0].ids().2.to_string()
         );
         assert_eq!(first_page["items"][0]["intent"], "追試 <注記>");
@@ -549,7 +551,7 @@ mod tests {
         let second_page: serde_json::Value = serde_json::from_str(&second_page).unwrap();
         assert_eq!(second_page["count"], "2");
         assert_eq!(
-            second_page["items"][0]["revision_id"],
+            second_page["items"][0]["revision_record_id"],
             branches[1].ids().2.to_string()
         );
         assert_eq!(
@@ -566,7 +568,7 @@ mod tests {
         let cited: serde_json::Value = serde_json::from_str(&cited).unwrap();
         assert_eq!(cited["count"], "1");
         assert_eq!(
-            cited["items"][0]["revision_id"],
+            cited["items"][0]["revision_record_id"],
             reference(&first).ids().2.to_string()
         );
 
@@ -699,6 +701,20 @@ mod tests {
         assert_eq!(status, 200);
         assert!(html.contains("件数は未確定です"));
         assert!(!html.contains("0資料"));
+        {
+            let tx = writer.store.conn.unchecked_transaction().unwrap();
+            let elapsed = std::time::Duration::from_millis(5);
+            let budget = SqlInspectionBudget {
+                elapsed,
+                ..writer.store.limits.sql_inspection
+            };
+            assert!(matches!(
+                writer
+                    .store
+                    .extend_citation_index(&tx, Instant::now() - elapsed, budget),
+                Err(StorageError::BudgetExceeded)
+            ));
+        }
         writer.store.limits.scan_records = 2;
         assert_eq!(
             get(&mut writer),
