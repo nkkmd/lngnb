@@ -1351,6 +1351,7 @@ fn route_record(
                     reference,
                     direction,
                     page_size,
+                    browser: false,
                 };
                 match writer.citation_page(request, token, cursor, gate, deadline) {
                     Ok(Page::Available(body)) => send(200, JSON, body.as_bytes(), None)?,

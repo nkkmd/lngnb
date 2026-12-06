@@ -1,6 +1,9 @@
 //! 公開目録・検索結果と、完全固定IDで指定した版の閲覧。
 use super::*;
-use crate::{citation::FixedReference, storage::FixedView};
+use crate::{
+    citation::FixedReference,
+    storage::{CitationDirection, CitationQuery, FixedView, listing::Page},
+};
 use std::fmt::Write as _;
 
 pub(super) const HTML: &str = "text/html; charset=utf-8";
@@ -33,6 +36,13 @@ pub(super) fn route(
     if path == "/" {
         let (status, page) = catalog(writer, gate, query, deadline)?;
         return send(status, HTML, page.as_bytes(), None).map_err(StorageError::Io);
+    }
+    if let Some((fixed, direction)) = citation_path(path) {
+        let (status, page) = citation_page(writer, gate, fixed, direction, query, deadline)?;
+        return match page {
+            Some(page) => send(status, HTML, page.as_bytes(), None).map_err(StorageError::Io),
+            None => unavailable(send),
+        };
     }
     let pasted = path == "/view";
     let reference = if pasted {
@@ -77,12 +87,129 @@ pub(super) fn route(
         <dt>起点ID</dt><dd><code>{genesis}</code></dd>
         <dt>版ID</dt><dd><code>{revision}</code></dd></dl>
         <p><a href="{root}v1/records/{revision}?genesis_id={genesis}">署名済みRecord</a></p>
-        {citation}{payload}{history}</main>"#,
+        {citation}
+        <nav aria-label="引用関係"><a href="{revision_prefix}{revision}/citations">引用先</a>
+        <a href="{revision_prefix}{revision}/cited-by">引用元</a></nav>
+        {payload}{history}</main>"#,
         escape(heading),
         summary(metadata.get("summaries")),
     );
     let page = html(heading, &format!("{root}web.css"), &body);
     send(200, HTML, page.as_bytes(), Some(&view.state)).map_err(StorageError::Io)
+}
+
+fn citation_path(path: &str) -> Option<(FixedReference, CitationDirection)> {
+    let (fixed, suffix) = path.rsplit_once('/')?;
+    let direction = match suffix {
+        "citations" => CitationDirection::Outgoing,
+        "cited-by" => CitationDirection::Incoming,
+        _ => return None,
+    };
+    Some((fixed_path(fixed)?, direction))
+}
+
+fn citation_page(
+    writer: &mut RecordWriter,
+    gate: DistributionGate,
+    reference: FixedReference,
+    direction: CitationDirection,
+    query: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<(u16, Option<String>), StorageError> {
+    let (heading, label, suffix) = match direction {
+        CitationDirection::Outgoing => ("引用先", "版", "citations"),
+        CitationDirection::Incoming => ("引用元", "資料", "cited-by"),
+    };
+    let (_, _, revision) = reference.ids();
+    let render = |status, content: &str| {
+        let main = format!(
+            r#"<main><p><a href="../{revision}">固定版に戻る</a></p>
+            <h1>{heading}</h1>{content}</main>"#,
+        );
+        (status, Some(html(heading, "../../../../web.css", &main)))
+    };
+    let (token, cursor) = match query {
+        None => (None, None),
+        Some(query) => {
+            let Some(fields) = listing_fields(query) else {
+                return Ok(render(400, "<p>ページの指定を確認してください。</p>"));
+            };
+            if fields.contains_key("page_size") {
+                return Ok(render(400, "<p>ページの指定を確認してください。</p>"));
+            }
+            let Some((_, token, cursor)) = parse_pagination(fields) else {
+                return Ok(render(400, "<p>ページの指定を確認してください。</p>"));
+            };
+            (token, cursor)
+        }
+    };
+    let request = CitationQuery {
+        reference,
+        direction,
+        page_size: 20,
+        browser: true,
+    };
+    match writer.citation_page(request, token, cursor, gate, deadline) {
+        Ok(Page::Available(json)) => {
+            let page = serde_json::from_str(&json).map_err(|_| StorageError::Corrupt)?;
+            Ok(render(200, &citation_results(page, label)?))
+        }
+        Ok(Page::Hidden) => Ok((404, None)),
+        Ok(Page::Invalid) => Ok(render(
+            409,
+            &format!(
+                r#"<p>公開範囲が変わったか、ページの有効期限が切れました。<a href="{suffix}">最初のページに戻る</a></p>"#
+            ),
+        )),
+        Err(
+            StorageError::BudgetExceeded
+            | StorageError::EvaluationInputPending
+            | StorageError::Corrupt
+            | StorageError::RandomUnavailable,
+        ) => Ok(render(
+            503,
+            "<p>引用関係を確認できません。少し待ってから再度お試しください。</p>",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+fn citation_results(page: serde_json::Value, label: &str) -> Result<String, StorageError> {
+    let mut out = match page["count"].as_str() {
+        Some(count) => format!("<p>このリレーの通常公開範囲で {}{label}</p>", escape(count)),
+        None => "<p>このリレーの通常公開範囲を調査中です。件数は未確定です。</p>".to_owned(),
+    };
+    let items = page["items"].as_array().ok_or(StorageError::Corrupt)?;
+    if !items.is_empty() {
+        out.push_str(r#"<ul class="catalog">"#);
+        for item in items {
+            let id = |name: &str, kind| {
+                Id::parse(kind, item[name].as_str().ok_or(StorageError::Corrupt)?)
+                    .map_err(|_| StorageError::Corrupt)
+            };
+            let knowledge = id("knowledge_id", Kind::Knowledge)?;
+            let genesis = id("genesis_record_id", Kind::Record)?;
+            let revision = id("revision_id", Kind::Record)?;
+            write!(out, r#"<li><a href="../../../{knowledge}/{genesis}/{revision}"><code>{revision}</code></a>"#)
+                .expect("writing to String cannot fail");
+            if let Some(intent) = item["intent"].as_str() {
+                write!(out, "<p>引用意図（発行者の記述） {}</p>", escape(intent))
+                    .expect("writing to String cannot fail");
+            }
+            out.push_str("</li>");
+        }
+        out.push_str("</ul>");
+    }
+    if let Some(cursor) = page["next_cursor"].as_str() {
+        let token = page["snapshot_id"].as_str().ok_or(StorageError::Corrupt)?;
+        write!(
+            out,
+            r#"<nav aria-label="ページ"><a href="?snapshot_id={}&amp;cursor={}">次のページ</a></nav>"#,
+            encode_query_value(token),
+            encode_query_value(cursor),
+        ).expect("writing to String cannot fail");
+    }
+    Ok(out)
 }
 
 fn citation_html(reference: FixedReference, base: Option<&PublicBaseUrl>) -> String {
