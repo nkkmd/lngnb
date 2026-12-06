@@ -53,7 +53,7 @@ impl CitationSnapshot {
                 serde_json::json!({
                     "knowledge_id": knowledge.to_string(),
                     "genesis_record_id": genesis.to_string(),
-                    "revision_id": revision.to_string(),
+                    "revision_record_id": revision.to_string(),
                     "intent": row.intent,
                 })
             })
@@ -64,7 +64,7 @@ impl CitationSnapshot {
                 "api_version": "lngnb-http-1",
                 "knowledge_id": knowledge.to_string(),
                 "genesis_record_id": genesis.to_string(),
-                "revision_id": revision.to_string(),
+                "revision_record_id": revision.to_string(),
                 "items": items,
                 "count": self.count.map(|n| n.to_string()),
                 "complete": self.count.is_some(),
