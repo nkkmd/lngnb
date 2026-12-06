@@ -9,6 +9,8 @@ use lngnb::storage::{
 };
 use std::{ffi::OsString, fmt, io::Write, path::PathBuf, time::Duration};
 
+mod source;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Command {
     data: PathBuf,
@@ -26,6 +28,7 @@ enum Action {
     PruneReceipts,
     BlobCleanup(BlobCleanup),
     SubmissionToken(SubmissionTokenChange),
+    Source(source::Action),
     Serve(Overrides),
     SaveConfig(Config),
     ChangeConfig(Config),
@@ -46,6 +49,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let [action, rest @ ..] = args else {
         return Err(usage());
     };
+    if matches!(action.to_str(), Some("source-register" | "source-show")) {
+        return source::parse(action == "source-register", rest);
+    }
     if matches!(
         action.to_str(),
         Some("token-issue" | "token-reissue" | "token-revoke")
@@ -580,12 +586,18 @@ pub enum Error {
     BlobCleanup(lngnb::storage::StorageError),
     BlobCleanupUnknown,
     BlobCleanupOutput,
+    Source(lngnb::storage::StorageError),
+    SourceMissing,
+    SourceOutput,
 }
 impl Error {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Server(e) => e.exit_code(),
             Self::ConfigUnconfirmed | Self::ChangeUnknown | Self::TokenUnconfirmed => 3,
+            Self::Source(
+                lngnb::storage::StorageError::Sql(_) | lngnb::storage::StorageError::Io(_),
+            ) => 3,
             Self::ReceiptPrune(
                 lngnb::storage::StorageError::Sql(_)
                 | lngnb::storage::StorageError::Io(_)
@@ -626,6 +638,9 @@ impl fmt::Display for Error {
             }
             Self::BlobCleanupUnknown => "指定された整理予定または未完了の整理実行が見つかりません。",
             Self::BlobCleanupOutput => "Blob整理操作の結果出力に失敗しました。再実行前に保存状態を確認してください。",
+            Self::Source(error) => return write!(f, "同期元の操作を確認できません（{error}）。保存状態は source-show で確認できます。"),
+            Self::SourceMissing => "指定した名前の同期元は登録されていません。",
+            Self::SourceOutput => "同期元の保存または照合は確定しましたが、結果出力に失敗しました。",
             Self::TokenUnknown => "指定の投稿トークンは未知または失効済みです。",
             Self::ChangeOutput => "設定の保存・次操作への適用を確認後、結果出力に失敗しました。起動分割件数は次回起動用です。再送せず確認してください。正常停止・復旧完了の判定ではありません。",
             Self::ConfigRead => "保存設定を取得・照合できません。領域を保全して確認してください。設定の補完・修復・起動・IPC接続・手動待ち解除は行いません。",
@@ -646,6 +661,9 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 pub fn run(command: Command, output: &mut impl Write) -> Result<(), Error> {
+    if let Action::Source(action) = command.action {
+        return source::run(&command.data, action, output);
+    }
     if let Action::SubmissionToken(change) = command.action {
         return submission_token_report(&command.data, change, output);
     }

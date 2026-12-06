@@ -52,6 +52,143 @@ fn reject(out: Output, code: i32) {
     assert_eq!(out.status.code(), Some(code));
     assert!(out.stdout.is_empty());
 }
+
+fn source_cli(data: &Path, action: &str, options: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lngnb"))
+        .args(["admin", action, "--data-dir"])
+        .arg(data)
+        .args(["--name", "branch-library"])
+        .args(options)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn source_registration_is_local_exact_and_idempotent() {
+    let temp = Temp::new();
+    let data = temp.data();
+    let options = [
+        "--url",
+        "https://Relay.Example:443/lib",
+        "--allow-internal-ip",
+        "::ffff:10.0.0.5",
+    ];
+    reject(source_cli(&data, "source-register", &options), 3);
+    assert!(!data.exists());
+    success(cli("init", &data));
+    let before = snapshot(&data);
+    reject(
+        source_cli(
+            &data,
+            "source-register",
+            &[
+                "--url",
+                "https://relay.example",
+                "--allow-internal-ip",
+                "fd00:ec2::254",
+            ],
+        ),
+        2,
+    );
+    reject(source_cli(&data, "source-show", &[]), 1);
+    assert_eq!(snapshot(&data), before);
+    let register = |options: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&success(source_cli(&data, "source-register", options))).unwrap()
+    };
+    assert_eq!(
+        register(&options),
+        serde_json::json!({
+            "outcome": "registered", "name": "branch-library", "url": "https://relay.example/lib",
+            "allowed_ips": ["10.0.0.5"],
+        })
+    );
+    let saved = snapshot(&data);
+    assert_eq!(
+        register(&[
+            "--url",
+            "https://relay.example/lib",
+            "--allow-internal-ip",
+            "10.0.0.5"
+        ])["outcome"],
+        "unchanged"
+    );
+    reject(
+        source_cli(
+            &data,
+            "source-register",
+            &["--url", "https://relay.example:8443/lib"],
+        ),
+        1,
+    );
+    let shown: serde_json::Value =
+        serde_json::from_str(&success(source_cli(&data, "source-show", &[]))).unwrap();
+    assert_eq!(shown["outcome"], "saved");
+    assert_eq!(shown["allowed_ips"], serde_json::json!(["10.0.0.5"]));
+    assert_eq!(snapshot(&data), saved);
+    let held = RecordStore::open(&data, Limits::default()).unwrap();
+    reject(source_cli(&data, "source-register", &options), 1);
+    reject(source_cli(&data, "source-show", &[]), 1);
+    let writer = held.begin().unwrap();
+    drop(writer);
+    reject(source_cli(&data, "source-register", &options), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&success(source_cli(&data, "source-show", &[])))
+            .unwrap(),
+        shown
+    );
+    let conn = Connection::open(data.join("database.sqlite")).unwrap();
+    conn.execute("UPDATE replication_sources SET permitted='10.0.0.6'", [])
+        .unwrap();
+    reject(source_cli(&data, "source-show", &[]), 1);
+    reject(source_cli(&data, "source-register", &options), 1);
+}
+
+#[test]
+fn source_registration_upgrades_schema_39_only_on_commit() {
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    assert!(writer.insert(&record("genesis")).unwrap());
+    writer.finish().unwrap();
+    let conn = Connection::open(data.join("database.sqlite")).unwrap();
+    conn.execute_batch("DROP TABLE replication_sources; PRAGMA user_version=39;
+        CREATE TRIGGER reject_source_history BEFORE INSERT ON history
+        WHEN NEW.reason LIKE 'source_registered_local_only:%' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    drop(conn);
+    success(cli("status", &data));
+    reject(source_cli(&data, "source-show", &[]), 1);
+    let previous = snapshot(&data);
+    let options = [
+        "--url",
+        "http://[::1]:8080/dev",
+        "--allow-loopback-ip",
+        "::1",
+    ];
+    reject(source_cli(&data, "source-register", &options), 3);
+    assert_eq!(snapshot(&data), previous);
+    let conn = Connection::open(data.join("database.sqlite")).unwrap();
+    let version = || {
+        conn.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 39);
+    conn.execute_batch("DROP TRIGGER reject_source_history;")
+        .unwrap();
+    success(source_cli(&data, "source-register", &options));
+    assert_eq!(version(), 40);
+    success(cli("status", &data));
+    let after = snapshot(&data);
+    for (table, rows) in previous
+        .into_iter()
+        .filter(|(table, _)| !matches!(table.as_str(), "history" | "storage_state"))
+    {
+        assert!(after.contains(&(table, rows)));
+    }
+}
 fn snapshot(path: &Path) -> Vec<(String, Vec<String>)> {
     let c = Connection::open(path.join("database.sqlite")).unwrap();
     let names = c
