@@ -50,41 +50,7 @@ impl PublicBaseUrl {
     /// HTTPSのauthorityと、空または正規の基底パスを受け入れる。
     pub fn parse(value: &str) -> Option<Self> {
         let rest = value.strip_prefix("https://")?;
-        let (authority, path) = rest
-            .split_once('/')
-            .map_or((rest, None), |(host, path)| (host, Some(path)));
-        let (host, port) = parse_host_authority(authority)?;
-        let host_text = if authority.starts_with('[') {
-            authority.split_once(']')?.0.strip_prefix('[')?
-        } else {
-            authority.split(':').next()?
-        };
-        if host_text != host || port == Some(0) {
-            return None;
-        }
-        // 数値で終わる名前はブラウザーがIPv4として解釈し得る。
-        if !host.contains(':') && host.parse::<Ipv4Addr>().is_err() {
-            let last = host.rsplit('.').next()?;
-            if last.bytes().all(|byte| byte.is_ascii_digit())
-                || last
-                    .to_ascii_lowercase()
-                    .strip_prefix("0x")
-                    .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            {
-                return None;
-            }
-        }
-        if path.is_some_and(|path| {
-            path.split('/').any(|segment| {
-                segment.is_empty()
-                    || matches!(segment, "." | "..")
-                    || !segment
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte))
-            })
-        }) {
-            return None;
-        }
+        parse_base_url_parts(rest)?;
         Some(Self(value.to_owned()))
     }
 
@@ -105,6 +71,46 @@ impl PublicBaseUrl {
             url: format!("{}/view/{knowledge}/{genesis}/{revision}", self.0),
         })
     }
+}
+
+/// schemeを除いた基底URL。公開引用と同期元で同じ曖昧な表記を拒否する。
+pub(crate) fn parse_base_url_parts(rest: &str) -> Option<(&str, Option<u16>, Option<&str>)> {
+    let (authority, path) = rest
+        .split_once('/')
+        .map_or((rest, None), |(host, path)| (host, Some(path)));
+    let (host, port) = parse_host_authority(authority)?;
+    let host_text = if authority.starts_with('[') {
+        authority.split_once(']')?.0.strip_prefix('[')?
+    } else {
+        authority.split(':').next()?
+    };
+    if host_text != host || port == Some(0) {
+        return None;
+    }
+    // 数値で終わる名前はブラウザーがIPv4として解釈し得る。
+    if !host.contains(':') && host.parse::<Ipv4Addr>().is_err() {
+        let last = host.rsplit('.').next()?;
+        if last.bytes().all(|byte| byte.is_ascii_digit())
+            || last
+                .to_ascii_lowercase()
+                .strip_prefix("0x")
+                .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return None;
+        }
+    }
+    if path.is_some_and(|path| {
+        path.split('/').any(|segment| {
+            segment.is_empty()
+                || matches!(segment, "." | "..")
+                || !segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte))
+        })
+    }) {
+        return None;
+    }
+    Some((host, port, path))
 }
 
 #[cfg(test)]

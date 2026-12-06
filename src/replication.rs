@@ -1,6 +1,98 @@
-//! 選択的複製の接続先判定（仕様付録A10.4、lngnb-egress-1）。
+//! 選択的複製の同期元と接続先判定（仕様付録A10.1・A10.4）。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use crate::citation::parse_base_url_parts;
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
+
+/// 同期元一件のorigin・API基底パス・個別の接続許可。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceEndpoint {
+    host: String,
+    port: u16,
+    api_base_path: String,
+    tls: bool,
+    permitted: BTreeSet<IpAddr>,
+}
+
+impl SourceEndpoint {
+    pub fn check(url: &str, internal: &[IpAddr], development: &[IpAddr]) -> Option<Self> {
+        let (scheme, rest) = url.split_once("://")?;
+        let (tls, default_port) = match scheme {
+            "https" => (true, 443),
+            "http" if internal.is_empty() && !development.is_empty() => (false, 80),
+            _ => return None,
+        };
+        let (host, port, path) = parse_base_url_parts(rest)?;
+        let literal = host.parse::<IpAddr>().ok();
+        let host = literal.map_or_else(|| host.to_ascii_lowercase(), |ip| ip.to_string());
+        let mut permitted = BTreeSet::new();
+        for (addresses, required_class) in [
+            (internal, AddressClass::Internal),
+            (development, AddressClass::Loopback),
+        ] {
+            for address in addresses {
+                if AddressClass::classify(*address) != required_class {
+                    return None;
+                }
+                permitted.insert(address.to_canonical());
+            }
+        }
+        let source = Self {
+            host,
+            port: port.unwrap_or(default_port),
+            api_base_path: path.map_or_else(|| "/v1".to_owned(), |path| format!("/{path}/v1")),
+            tls,
+            permitted,
+        };
+        if let Some(ip) = literal {
+            source.authorize(SocketAddr::new(ip, source.port))?;
+        }
+        Some(source)
+    }
+
+    /// TLS検証やHTTP Hostに用いる登録名。IPv6 literalの括弧は含まない。
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn api_base_path(&self) -> &str {
+        &self.api_base_path
+    }
+
+    pub fn uses_tls(&self) -> bool {
+        self.tls
+    }
+
+    /// この登録元の名前解決結果一件を照合し、直接接続に渡せる数値宛先を返す。
+    pub fn authorize(&self, candidate: SocketAddr) -> Option<SocketAddr> {
+        if candidate.port() != self.port
+            || matches!(candidate, SocketAddr::V6(address) if address.scope_id() != 0)
+        {
+            return None;
+        }
+        let ip = candidate.ip().to_canonical();
+        if self
+            .host
+            .parse::<IpAddr>()
+            .is_ok_and(|literal| literal.to_canonical() != ip)
+        {
+            return None;
+        }
+        let allowed = match AddressClass::classify(ip) {
+            AddressClass::Denied => false,
+            AddressClass::Internal => self.tls && self.permitted.contains(&ip),
+            AddressClass::Loopback => self.permitted.contains(&ip),
+            AddressClass::Public => self.tls,
+        };
+        allowed.then(|| SocketAddr::new(ip, self.port))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddressClass {
@@ -102,7 +194,140 @@ fn classify_v6(address: Ipv6Addr) -> AddressClass {
 #[cfg(test)]
 mod tests {
     use super::AddressClass::{self, Denied, Internal, Loopback, Public};
+    use super::SourceEndpoint;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn source_url_fixes_normalized_host_port_and_api_path() {
+        let source =
+            SourceEndpoint::check("https://XN--BCHER-KVA.example:8443/library/a._~-", &[], &[])
+                .unwrap();
+        assert_eq!(source.host(), "xn--bcher-kva.example");
+        assert_eq!(source.port(), 8443);
+        assert_eq!(source.api_base_path(), "/library/a._~-/v1");
+        assert!(source.uses_tls());
+        assert_eq!(
+            SourceEndpoint::check("https://Relay.Example", &[], &[]),
+            SourceEndpoint::check("https://relay.example:443", &[], &[])
+        );
+        assert_eq!(
+            SourceEndpoint::check("https://[2001:4860:0:0::1]", &[], &[])
+                .unwrap()
+                .host(),
+            "2001:4860::1"
+        );
+        for url in [
+            "ftp://relay.example",
+            "https://user@relay.example",
+            "https://relay.example.",
+            "https://bûcher.example",
+            "https://relay%2eexample",
+            "https://relay.example:0",
+            "https://relay.example:65536",
+            "https://relay.example?x=1",
+            "https://relay.example/#x",
+            "https://relay.example/",
+            "https://relay.example/a//b",
+            "https://relay.example/a/",
+            "https://relay.example/./b",
+            "https://relay.example/../b",
+            "https://relay.example/%2e",
+            "https://relay.example/a\\b",
+            "https://0x7f000001",
+            "https://0177.0.0.1",
+            "https://127.1",
+            "https://2130706433",
+            "https://[fe80::1%25eth0]",
+        ] {
+            assert!(SourceEndpoint::check(url, &[], &[]).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn source_checks_individual_ips_and_ports_on_each_resolution() {
+        let inside = "10.0.0.5".parse().unwrap();
+        let ipv6 = "fd00::5".parse().unwrap();
+        let source =
+            SourceEndpoint::check("https://in.example:9443", &[inside, ipv6], &[]).unwrap();
+        let other = SourceEndpoint::check("https://other.example:9443", &[], &[]).unwrap();
+        for (candidate, expected) in [
+            ("10.0.0.5:9443", Some("10.0.0.5:9443")),
+            ("[::ffff:10.0.0.5]:9443", Some("10.0.0.5:9443")),
+            ("[fd00::5]:9443", Some("[fd00::5]:9443")),
+            ("[fd00::5%3]:9443", None),
+            ("10.0.0.6:9443", None),
+            ("10.0.0.5:443", None),
+            ("[fd00:ec2::254]:9443", None),
+            ("[::ffff:169.254.169.254]:9443", None),
+            ("127.0.0.1:9443", None),
+            ("8.8.8.8:9443", Some("8.8.8.8:9443")),
+        ] {
+            assert_eq!(
+                source.authorize(candidate.parse().unwrap()),
+                expected.map(|s| s.parse().unwrap()),
+                "{candidate}"
+            );
+        }
+        assert!(other.authorize("10.0.0.5:9443".parse().unwrap()).is_none());
+        let literal = SourceEndpoint::check("https://[::ffff:10.0.0.5]", &[inside], &[]).unwrap();
+        assert_eq!(
+            literal.authorize("10.0.0.5:443".parse().unwrap()),
+            Some("10.0.0.5:443".parse().unwrap())
+        );
+        assert!(literal.authorize("8.8.8.8:443".parse().unwrap()).is_none());
+        assert!(SourceEndpoint::check("https://10.0.0.5", &[], &[]).is_none());
+        for address in [
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "100.64.0.1",
+            "127.0.0.1",
+        ] {
+            assert!(
+                SourceEndpoint::check("https://in.example", &[address.parse().unwrap()], &[])
+                    .is_none(),
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn development_http_uses_only_explicit_loopback_ips() {
+        let loopback = "127.0.0.1".parse().unwrap();
+        let source = SourceEndpoint::check("http://dev.example", &[], &[loopback]).unwrap();
+        assert!(!source.uses_tls());
+        assert_eq!(source.port(), 80);
+        assert_eq!(source.api_base_path(), "/v1");
+        assert_eq!(
+            source.authorize("[::ffff:127.0.0.1]:80".parse().unwrap()),
+            Some("127.0.0.1:80".parse().unwrap())
+        );
+        for address in [
+            "8.8.8.8:80",
+            "10.0.0.5:80",
+            "127.0.0.2:80",
+            "127.0.0.1:443",
+            "[::1]:80",
+        ] {
+            assert!(
+                source.authorize(address.parse().unwrap()).is_none(),
+                "{address}"
+            );
+        }
+        assert!(SourceEndpoint::check("http://dev.example", &[], &[]).is_none());
+        assert!(SourceEndpoint::check("http://8.8.8.8", &[], &[loopback]).is_none());
+        assert!(
+            SourceEndpoint::check(
+                "http://dev.example",
+                &["10.0.0.5".parse().unwrap()],
+                &[loopback]
+            )
+            .is_none()
+        );
+        assert!(
+            SourceEndpoint::check("https://dev.example", &[], &["8.8.8.8".parse().unwrap()])
+                .is_none()
+        );
+    }
 
     #[test]
     fn ipv4_ranges_and_mapped_addresses_have_the_same_class() {
