@@ -189,7 +189,7 @@ fn citation_results(page: serde_json::Value, label: &str) -> Result<String, Stor
             };
             let knowledge = id("knowledge_id", Kind::Knowledge)?;
             let genesis = id("genesis_record_id", Kind::Record)?;
-            let revision = id("revision_id", Kind::Record)?;
+            let revision = id("revision_record_id", Kind::Record)?;
             write!(out, r#"<li><a href="../../../{knowledge}/{genesis}/{revision}"><code>{revision}</code></a>"#)
                 .expect("writing to String cannot fail");
             if let Some(intent) = item["intent"].as_str() {
