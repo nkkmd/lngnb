@@ -770,6 +770,123 @@ mod tests {
     }
 
     #[test]
+    fn browser_untrusted_fixed_view_requires_the_explicit_scope_for_html_and_download() {
+        use crate::fixed_record_http::FixedRecordLoopbackListener;
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            time::{Duration, Instant},
+        };
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let parent = rev(&[], 14, "未確認の親");
+        let child = rev(&[parent.id()], 14, "未確認の版");
+        let private = rev(&[], 14, "非公開の版");
+        let payload = bytes();
+        for record in [&genesis, &parent, &child, &private] {
+            writer.insert(record).unwrap();
+        }
+        writer
+            .put_blob(crate::id::blob_id(&payload), payload.as_slice())
+            .unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        for record in [&genesis, &parent, &child] {
+            writer
+                .save_manual_publication_change(
+                    record.id(),
+                    ManualPublicationChange::ApproveUntrusted,
+                    "allow untrusted",
+                )
+                .unwrap();
+        }
+
+        let mut listener = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let mut get = |writer: &mut RecordWriter, target: &str| {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            write!(client, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let timeout = Duration::from_secs(2);
+            assert_eq!(
+                listener
+                    .serve_ready(writer, DistributionGate::Open, Instant::now() + timeout)
+                    .unwrap(),
+                Some(true)
+            );
+            client.set_read_timeout(Some(timeout)).unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).unwrap();
+            let end = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap();
+            let headers = std::str::from_utf8(&response[..end]).unwrap().to_owned();
+            (headers, response.split_off(end + 4))
+        };
+        let path = format!("{knowledge}/{}/{}", genesis.id(), child.id());
+        let unavailable = get(&mut writer, &format!("/view/{path}"));
+        assert!(unavailable.0.starts_with("HTTP/1.1 404 "));
+        assert_eq!(
+            get(&mut writer, &format!("/view/{path}?download=1")),
+            unavailable
+        );
+        assert_eq!(
+            get(
+                &mut writer,
+                &format!("/untrusted/{knowledge}/{}/{}", genesis.id(), private.id())
+            ),
+            unavailable
+        );
+        assert_eq!(
+            get(&mut writer, &format!("/untrusted/{path}/citations")),
+            unavailable
+        );
+        let (_, catalog) = get(&mut writer, "/");
+        assert!(!String::from_utf8(catalog).unwrap().contains("未確認の版"));
+        let (_, entry) = get(&mut writer, "/untrusted");
+        assert!(
+            String::from_utf8(entry)
+                .unwrap()
+                .contains(r#"action="untrusted""#)
+        );
+        let (headers, body) = get(&mut writer, &format!("/untrusted/{path}"));
+        assert!(headers.starts_with("HTTP/1.1 200 "));
+        assert!(headers.contains("LNGNB-State-Scope: untrusted"));
+        let page = String::from_utf8(body).unwrap();
+        assert!(page.contains("<strong>起点未確認</strong>"));
+        assert!(page.contains("未確認の版"));
+        assert!(page.contains("&amp;scope=untrusted"));
+        assert!(page.contains(&format!(r#"href="{}""#, parent.id())));
+        let target = format!(
+            "/untrusted?reference=lngnb%3A1%3A{knowledge}%3A{}%3A{}",
+            genesis.id(),
+            child.id()
+        );
+        let (headers, body) = get(&mut writer, &target);
+        assert!(headers.starts_with("HTTP/1.1 200 "));
+        assert!(
+            String::from_utf8(body)
+                .unwrap()
+                .contains(&format!(r#"href="untrusted/{path}?download=1""#))
+        );
+        let (headers, body) = get(&mut writer, &format!("/untrusted/{path}?download=1"));
+        assert!(headers.contains("Content-Disposition: attachment"));
+        assert_eq!(body, payload);
+        writer
+            .save_manual_publication_change(child.id(), ManualPublicationChange::Revoke, "hide")
+            .unwrap();
+        assert_eq!(get(&mut writer, &target), unavailable);
+        assert_eq!(
+            get(&mut writer, &format!("/untrusted/{path}?download=1")),
+            unavailable
+        );
+    }
+
+    #[test]
     fn browser_does_not_accept_an_api_snapshot() {
         let temp = Temp::new();
         let mut writer = temp.store().begin().unwrap();

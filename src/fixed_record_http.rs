@@ -937,7 +937,7 @@ fn serve_request_head(
             )?;
             return Ok(true);
         }
-        if method == "GET" && path.starts_with("/view/") && query == Some("download=1") {
+        if method == "GET" && browser::download_path(path) && query == Some("download=1") {
             let stream = reader.get_mut();
             match browser::prepare_download(writer, gate, path, write_deadline) {
                 Ok(Some((file, length, blob))) => {

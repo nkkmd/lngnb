@@ -16,7 +16,11 @@ const INLINE_TEXT_LIMIT: u64 = 256 * 1024;
 const STYLE: &str = include_str!("browser.css");
 
 pub(super) fn handles(path: &str) -> bool {
-    matches!(path, "/" | "/web.css" | "/view") || path.starts_with("/view/")
+    matches!(path, "/" | "/web.css" | "/view" | "/untrusted") || download_path(path)
+}
+
+pub(super) fn download_path(path: &str) -> bool {
+    path.starts_with("/view/") || path.starts_with("/untrusted/")
 }
 
 pub(super) fn route(
@@ -44,27 +48,48 @@ pub(super) fn route(
             None => unavailable(send),
         };
     }
-    let pasted = path == "/view";
+    let untrusted = path == "/untrusted" || path.starts_with("/untrusted/");
+    let prefix = if untrusted { "untrusted" } else { "view" };
+    let pasted = matches!(path, "/view" | "/untrusted");
+    if untrusted && pasted && query.is_none() {
+        let page = html(
+            "起点未確認の資料",
+            "web.css",
+            &format!(
+                r#"<main><p><a href="./">通常公開の目録</a></p>
+            <h1>起点未確認の資料</h1>
+            <p>このリレーが未確認公開を許可した版を、完全固定参照で開きます。</p>
+            {}</main>"#,
+                reference_form(prefix),
+            ),
+        );
+        return send(200, HTML, page.as_bytes(), None).map_err(StorageError::Io);
+    }
     let reference = if pasted {
         query
             .and_then(listing_fields)
             .filter(|fields| fields.len() == 1)
             .and_then(|fields| FixedReference::parse(fields.get("reference")?))
     } else {
-        fixed_path(path).filter(|_| query.is_none())
+        fixed_path(path, prefix).filter(|_| query.is_none())
     };
     let Some(reference) = reference else {
         return unavailable(send);
     };
-    let Some(view) =
-        writer.prepare_fixed_view(reference.ids(), gate, Some(INLINE_TEXT_LIMIT), deadline)?
+    let (knowledge, genesis, revision) = reference.ids();
+    let scope = fixed_scope(genesis, untrusted);
+    let Some(view) = writer.prepare_fixed_view(
+        reference.ids(),
+        (gate, scope),
+        Some(INLINE_TEXT_LIMIT),
+        deadline,
+    )?
     else {
         return unavailable(send);
     };
-    let (knowledge, genesis, revision) = reference.ids();
     let root = if pasted { "./" } else { "../../../" };
     let revision_prefix = if pasted {
-        format!("view/{knowledge}/{genesis}/")
+        format!("{prefix}/{knowledge}/{genesis}/")
     } else {
         String::new()
     };
@@ -78,19 +103,34 @@ pub(super) fn route(
         .catalog_metadata()
         .map_err(|_| StorageError::Corrupt)?;
     let heading = title(metadata.get("titles"), "固定版");
-    let citation = citation_html(reference, base);
+    let (navigation, information, record_scope, citation) = if untrusted {
+        (
+            format!(r#"<a href="{root}untrusted">起点未確認の資料</a>"#),
+            "<p><strong>起点未確認</strong> このリレーで発行元の起点は採用されていません。</p>",
+            "&amp;scope=untrusted",
+            String::new(),
+        )
+    } else {
+        (
+            format!(r#"<a href="{root}">目録</a>"#),
+            "",
+            "",
+            format!(
+                r#"{}<nav aria-label="引用関係"><a href="{revision_prefix}{revision}/citations">引用先</a>
+                <a href="{revision_prefix}{revision}/cited-by">引用元</a></nav>"#,
+                citation_html(reference, base)
+            ),
+        )
+    };
     let payload = payload_html(&view, &download)?;
-    let history = history_html(&view, root, &revision_prefix);
+    let history = history_html(&view, root, &revision_prefix, untrusted);
     let body = format!(
-        r#"<main><p><a href="{root}">目録</a></p><h1>{}</h1>{}
+        r#"<main><p>{navigation}</p><h1>{}</h1>{information}{}
         <dl><dt>資料ID</dt><dd><code>{knowledge}</code></dd>
         <dt>起点ID</dt><dd><code>{genesis}</code></dd>
         <dt>版ID</dt><dd><code>{revision}</code></dd></dl>
-        <p><a href="{root}v1/records/{revision}?genesis_id={genesis}">署名済みRecord</a></p>
-        {citation}
-        <nav aria-label="引用関係"><a href="{revision_prefix}{revision}/citations">引用先</a>
-        <a href="{revision_prefix}{revision}/cited-by">引用元</a></nav>
-        {payload}{history}</main>"#,
+        <p><a href="{root}v1/records/{revision}?genesis_id={genesis}{record_scope}">署名済みRecord</a></p>
+        {citation}{payload}{history}</main>"#,
         escape(heading),
         summary(metadata.get("summaries")),
     );
@@ -105,7 +145,7 @@ fn citation_path(path: &str) -> Option<(FixedReference, CitationDirection)> {
         "cited-by" => CitationDirection::Incoming,
         _ => return None,
     };
-    Some((fixed_path(fixed)?, direction))
+    Some((fixed_path(fixed, "view")?, direction))
 }
 
 fn citation_page(
@@ -231,14 +271,16 @@ fn citation_html(reference: FixedReference, base: Option<&PublicBaseUrl>) -> Str
     )
 }
 
-fn history_html(view: &FixedView, root: &str, revision_prefix: &str) -> String {
+fn history_html(view: &FixedView, root: &str, revision_prefix: &str, untrusted: bool) -> String {
     let FixedRecordState {
         knowledge, genesis, ..
     } = view.state;
-    let mut out = format!(
-        r#"<section aria-labelledby="history"><h2 id="history">親履歴と分岐</h2>
-        <p><a href="{root}?knowledge_id={knowledge}&amp;genesis_id={genesis}">このリレーの公開候補を見る</a></p>"#,
-    );
+    let mut out =
+        String::from(r#"<section aria-labelledby="history"><h2 id="history">親履歴と分岐</h2>"#);
+    if !untrusted {
+        write!(out, r#"<p><a href="{root}?knowledge_id={knowledge}&amp;genesis_id={genesis}">このリレーの公開候補を見る</a></p>"#)
+            .expect("writing to String cannot fail");
+    }
     match &view.parents {
         None => out.push_str("<p>親履歴を確認できませんでした。</p>"),
         Some(parents) if parents.is_empty() => out.push_str("<p>この版に親はありません。</p>"),
@@ -304,10 +346,15 @@ pub(super) fn prepare_download(
     path: &str,
     deadline: Instant,
 ) -> Result<Option<(std::fs::File, u64, Id)>, StorageError> {
-    let Some(reference) = fixed_path(path) else {
+    let untrusted = path.starts_with("/untrusted/");
+    let prefix = if untrusted { "untrusted" } else { "view" };
+    let Some(reference) = fixed_path(path, prefix) else {
         return Ok(None);
     };
-    let Some(view) = writer.prepare_fixed_view(reference.ids(), gate, None, Some(deadline))? else {
+    let scope = fixed_scope(reference.ids().1, untrusted);
+    let Some(view) =
+        writer.prepare_fixed_view(reference.ids(), (gate, scope), None, Some(deadline))?
+    else {
         return Ok(None);
     };
     let Some((file, length)) = view.file else {
@@ -328,8 +375,22 @@ fn unavailable(
     send(404, JSON, UNAVAILABLE, None).map_err(StorageError::Io)
 }
 
-fn fixed_path(path: &str) -> Option<FixedReference> {
-    let mut parts = path.strip_prefix("/view/")?.split('/');
+fn fixed_scope(genesis_id: Id, untrusted: bool) -> FixedRecordScope {
+    if untrusted {
+        FixedRecordScope::Untrusted { genesis_id }
+    } else {
+        FixedRecordScope::Public {
+            genesis_id: Some(genesis_id),
+        }
+    }
+}
+
+fn fixed_path(path: &str, prefix: &str) -> Option<FixedReference> {
+    let (route, rest) = path.strip_prefix('/')?.split_once('/')?;
+    if route != prefix {
+        return None;
+    }
+    let mut parts = rest.split('/');
     let knowledge = Id::parse(Kind::Knowledge, parts.next()?).ok()?;
     let genesis = Id::parse(Kind::Record, parts.next()?).ok()?;
     let revision = Id::parse(Kind::Record, parts.next()?).ok()?;
@@ -538,6 +599,14 @@ fn summary(value: Option<&serde_json::Value>) -> String {
     }
 }
 
+fn reference_form(action: &str) -> String {
+    format!(
+        r#"<form method="get" action="{action}"><label for="reference">完全固定参照</label>
+        <div class="search"><input id="reference" name="reference" type="text" maxlength="178" autocapitalize="none" spellcheck="false" required>
+        <button type="submit">固定版を開く</button></div></form>"#,
+    )
+}
+
 fn catalog_html(q: &str, branch: Option<(Id, Id)>, result: &str) -> String {
     if let Some((knowledge, genesis)) = branch {
         let content = format!(
@@ -552,11 +621,10 @@ fn catalog_html(q: &str, branch: Option<(Id, Id)>, result: &str) -> String {
         <form method="get"><label for="q">タイトル・要約・タグ</label>
         <div class="search"><input id="q" name="q" type="search" value="{}" maxlength="4096">
         <button type="submit">検索</button></div></form>
-        <form method="get" action="view"><label for="reference">完全固定参照</label>
-        <div class="search"><input id="reference" name="reference" type="text" maxlength="178" autocapitalize="none" spellcheck="false" required>
-        <button type="submit">固定版を開く</button></div></form>
+        {}<p><a href="untrusted">起点未確認の資料を開く</a></p>
         <section aria-labelledby="results"><h2 id="results">{}</h2>{result}</section></main>"#,
         escape(q),
+        reference_form("view"),
         if q.is_empty() {
             "目録"
         } else {
