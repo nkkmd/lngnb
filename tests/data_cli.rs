@@ -64,6 +64,49 @@ fn source_cli(data: &Path, action: &str, options: &[&str]) -> Output {
 }
 
 #[test]
+fn source_probe_connects_to_the_saved_endpoint_without_sending_http() {
+    use std::{io::Read, net::TcpListener, time::Duration};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    reject(source_cli(&data, "source-probe", &[]), 1);
+    success(source_cli(
+        &data,
+        "source-register",
+        &[
+            "--url",
+            &format!("http://localhost:{}/library", peer.port()),
+            "--allow-loopback-ip",
+            "127.0.0.1",
+        ],
+    ));
+    let before = snapshot(&data);
+    reject(
+        source_cli(
+            &data,
+            "source-probe",
+            &["--url", "https://elsewhere.example"],
+        ),
+        2,
+    );
+    let result: serde_json::Value =
+        serde_json::from_str(&success(source_cli(&data, "source-probe", &[]))).unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({"name": "branch-library", "outcome": "connected", "peer": peer.to_string(), "tls": false})
+    );
+    let (mut server, _) = listener.accept().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    assert_eq!(snapshot(&data), before);
+}
+
+#[test]
 fn source_registration_is_local_exact_and_idempotent() {
     let temp = Temp::new();
     let data = temp.data();

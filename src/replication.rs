@@ -6,6 +6,9 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
+#[cfg(target_os = "linux")]
+pub mod transport;
+
 /// 同期元一件のorigin・API基底パス・個別の接続許可。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceEndpoint {

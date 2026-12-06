@@ -174,6 +174,65 @@ mod tests {
     }
 
     #[test]
+    fn replication_tls_requires_the_registered_name_and_a_trusted_certificate() {
+        use crate::replication::{
+            SourceEndpoint,
+            transport::{Timeouts, connect},
+        };
+        use std::{net::TcpListener, time::Duration};
+
+        let temp = TempDir::new();
+        let (cert, key) = temp.certificate("replication");
+        let config = Arc::new(load_server_config(&cert, &key).unwrap());
+        for (host, ca, accepted) in [
+            ("localhost", Some(cert.as_path()), true),
+            ("127.0.0.1", Some(cert.as_path()), false),
+            ("localhost", None, false),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let peer = listener.local_addr().unwrap();
+            let source = SourceEndpoint::check(
+                &format!("https://{host}:{}", peer.port()),
+                &[],
+                &[peer.ip()],
+            )
+            .unwrap();
+            let config = Arc::clone(&config);
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                socket
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut tls = rustls::ServerConnection::new(config).unwrap();
+                let result = tls.complete_io(&mut socket);
+                if accepted {
+                    result.unwrap();
+                    assert_eq!(tls.server_name(), Some("localhost"));
+                    assert_eq!(
+                        tls.protocol_version(),
+                        Some(rustls::ProtocolVersion::TLSv1_3)
+                    );
+                }
+            });
+            let result = connect(&source, ca, Timeouts::default());
+            match result {
+                Ok(connection) => {
+                    assert!(accepted, "{host}");
+                    assert_eq!(connection.peer_addr(), peer);
+                }
+                Err(error) => {
+                    assert!(!accepted, "{host}: {error}");
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                }
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn matching_pem_negotiates_tls13_with_verified_certificate_and_http11() {
         let temp = TempDir::new();
         let (cert, key) = temp.certificate("server");

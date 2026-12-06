@@ -11,19 +11,22 @@ use std::{
 pub(super) enum Action {
     Register(SourceRegistration),
     Show(SourceName),
+    Probe(SourceName, Option<PathBuf>),
 }
 
-pub(super) fn parse(register: bool, args: &[OsString]) -> Result<Command, AppError> {
+pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppError> {
     let usage = || {
         AppError::Usage(
-            "admin source-register/source-show の領域・登録名・接続条件を確認してください",
+            "admin source-register/source-show/source-probe の領域・登録名・接続条件を確認してください",
         )
     };
+    let register = command == "source-register";
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
     }
     let (mut data, mut name, mut url) = (None, None, None);
+    let mut ca = None;
     let (mut internal, mut loopback) = (Vec::new(), Vec::new());
     for pair in pairs {
         let value = &pair[1];
@@ -41,6 +44,9 @@ pub(super) fn parse(register: bool, args: &[OsString]) -> Result<Command, AppErr
             }
             Some("--url") if register && url.is_none() => {
                 url = Some(value.to_str().ok_or_else(usage)?)
+            }
+            Some("--ca-file") if command == "source-probe" && ca.is_none() && !value.is_empty() => {
+                ca = Some(PathBuf::from(value))
             }
             Some("--allow-internal-ip") if register => internal.push(
                 value
@@ -63,6 +69,8 @@ pub(super) fn parse(register: bool, args: &[OsString]) -> Result<Command, AppErr
             SourceRegistration::check(name, url.ok_or_else(usage)?, &internal, &loopback)
                 .ok_or_else(usage)?,
         )
+    } else if command == "source-probe" {
+        Action::Probe(name, ca)
     } else {
         Action::Show(name)
     };
@@ -85,6 +93,26 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 .ok_or(Error::SourceMissing)?,
             "saved",
         ),
+        Action::Probe(name, ca) => {
+            let source = SourceRegistration::read_stopped(path, &name)
+                .map_err(Error::Source)?
+                .ok_or(Error::SourceMissing)?;
+            let endpoint = source.endpoint();
+            let connection =
+                lngnb::replication::transport::connect(endpoint, ca.as_deref(), Default::default())
+                    .map_err(|_| Error::SourceConnection)?;
+            let peer = connection.peer_addr();
+            drop(connection);
+            let report = serde_json::json!({
+                "outcome": "connected",
+                "name": source.name().as_str(),
+                "peer": peer.to_string(),
+                "tls": endpoint.uses_tls(),
+            });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
     };
     let allowed_ips: Vec<_> = source.permitted_ips().map(|ip| ip.to_string()).collect();
     let report = serde_json::json!({

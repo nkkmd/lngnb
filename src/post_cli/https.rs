@@ -1,10 +1,9 @@
 //! 明示したリレーへの固定長HTTP/1.1要求。TLS、証明書・ホスト照合はrustlsへ任せる。
 use super::{Error, Ticket};
 use lngnb::{cbor::MAX_RECORD, citation::PublicBaseUrl, id::Id};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
+use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     fmt::Write as _,
-    fs::File,
     io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::Path,
@@ -32,37 +31,7 @@ pub(crate) struct Response {
 
 impl Client {
     pub fn new(url: PublicBaseUrl, ca: Option<&Path>) -> Result<Self, Error> {
-        let mut roots = RootCertStore::empty();
-        let system = Path::new("/etc/ssl/certs/ca-certificates.crt");
-        match File::open(system) {
-            Ok(file) => add_roots(&mut roots, file)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && ca.is_some() => (),
-            Err(_) => return Err(Error::Input),
-        }
-        if let Some(ca) = ca {
-            let fd = rustix::fs::openat(
-                rustix::fs::CWD,
-                ca,
-                super::READ_PRIVATE,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(|_| Error::Input)?;
-            let file = File::from(fd);
-            if !file.metadata().map_err(|_| Error::Input)?.is_file() {
-                return Err(Error::Input);
-            }
-            add_roots(&mut roots, file)?;
-        }
-        if roots.is_empty() {
-            return Err(Error::Input);
-        }
-        let mut tls =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|_| Error::Input)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = lngnb::client_tls::load_client_config(ca).map_err(|_| Error::Input)?;
         let authority = url.authority().to_owned();
         let (name, port) = if let Some(value) = authority.strip_prefix('[') {
             let (name, port) = value.split_once(']').ok_or(Error::Input)?;
@@ -99,7 +68,7 @@ impl Client {
             host,
             addresses,
             prefix,
-            tls: Arc::new(tls),
+            tls,
         })
     }
 
@@ -209,21 +178,6 @@ impl Client {
             .map_err(|_| Error::Network)?;
         read_response(&mut BufReader::new(stream), format)
     }
-}
-
-fn add_roots(roots: &mut RootCertStore, file: File) -> Result<(), Error> {
-    const MAX_CA: u64 = 4 * 1024 * 1024;
-    let mut reader = BufReader::new(file.take(MAX_CA + 1));
-    let before = roots.len();
-    for certificate in rustls_pemfile::certs(&mut reader) {
-        roots
-            .add(certificate.map_err(|_| Error::Input)?)
-            .map_err(|_| Error::Input)?;
-    }
-    if reader.get_ref().limit() == 0 || roots.len() == before {
-        return Err(Error::Input);
-    }
-    Ok(())
 }
 
 struct Deadline {
