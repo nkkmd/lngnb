@@ -10,6 +10,7 @@ pub(crate) struct CitationQuery {
     pub reference: FixedReference,
     pub direction: CitationDirection,
     pub page_size: usize,
+    pub browser: bool,
 }
 
 pub(in crate::storage) struct CitationSnapshot {

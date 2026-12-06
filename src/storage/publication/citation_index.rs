@@ -381,7 +381,7 @@ mod tests {
                 .iter()
                 .map(|&target| CitationEntry {
                     target,
-                    intent: Some("追試".into()),
+                    intent: Some("追試 <注記>".into()),
                 })
                 .collect(),
         )
@@ -539,7 +539,7 @@ mod tests {
             first_page["items"][0]["revision_record_id"],
             branches[0].ids().2.to_string()
         );
-        assert_eq!(first_page["items"][0]["intent"], "追試");
+        assert_eq!(first_page["items"][0]["intent"], "追試 <注記>");
         let page_params = format!(
             "&snapshot_id={}&cursor={}",
             first_page["snapshot_id"].as_str().unwrap(),
@@ -572,6 +572,32 @@ mod tests {
             reference(&first).ids().2.to_string()
         );
 
+        let (ka, ga, ra) = reference(&second).ids();
+        let fixed = format!("/view/{ka}/{ga}/{ra}");
+        let (_, fixed_html) = http(&mut writer, "GET", &fixed);
+        assert!(fixed_html.contains(&format!(r#"href="{ra}/cited-by""#)));
+        let (_, pasted_html) = http(
+            &mut writer,
+            "GET",
+            &format!("/view?reference={}", reference(&second)),
+        );
+        assert!(pasted_html.contains(&format!(r#"href="view/{ka}/{ga}/{ra}/cited-by""#)));
+        let web = format!("{fixed}/cited-by");
+        let (status, web_content) = http(&mut writer, "GET", &web);
+        assert_eq!(status, 200);
+        assert!(web_content.contains("このリレーの通常公開範囲で 2資料"));
+        assert!(web_content.contains("追試 &lt;注記&gt;"));
+        assert!(!web_content.contains("追試 <注記>"));
+        assert!(!web_content.contains(&hidden.id().to_string()));
+        let (kb, gb, rb) = branches[0].ids();
+        assert!(web_content.contains(&format!(r#"href="../../../{kb}/{gb}/{rb}""#)));
+        assert_eq!(
+            http(&mut writer, "GET", &format!("{web}?{}", &page_params[1..])).0,
+            409
+        );
+        let (status, web_cited) = http(&mut writer, "GET", &format!("{fixed}/citations"));
+        assert_eq!(status, 200);
+        assert!(web_cited.contains("このリレーの通常公開範囲で 1版"));
         // 一覧の後方にある引用元を取り消して再公開しても、旧ページを復活させない。
         published(&mut writer, &c1, ManualPublicationChange::Revoke);
         published(&mut writer, &c1, ManualPublicationChange::ApprovePublic);
@@ -586,6 +612,7 @@ mod tests {
         let hidden_response = http(&mut writer, "GET", &citation_url(wrong, "cited-by"));
         assert_eq!(hidden_response.0, 404);
         assert_eq!(http(&mut writer, "GET", &renewed), hidden_response);
+        assert_eq!(http(&mut writer, "GET", &web), hidden_response);
         published(&mut writer, &second, ManualPublicationChange::ApprovePublic);
 
         writer.finish().unwrap();
@@ -669,6 +696,11 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(body["count"].is_null());
         assert_eq!(body["complete"], false);
+        let (k, g, r) = reference(&old).ids();
+        let (status, html) = http(&mut writer, "GET", &format!("/view/{k}/{g}/{r}/cited-by"));
+        assert_eq!(status, 200);
+        assert!(html.contains("件数は未確定です"));
+        assert!(!html.contains("0資料"));
         {
             let tx = writer.store.conn.unchecked_transaction().unwrap();
             let elapsed = std::time::Duration::from_millis(5);
