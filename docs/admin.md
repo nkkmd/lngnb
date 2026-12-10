@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録・照会・確認する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録・照会し、一覧を確定する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -120,6 +120,8 @@
 ```
 
 全ページを同じsnapshotで照合できた場合に、`inspected` とRecord IDの配列を出力します。この操作の範囲は一覧の照会までです。通信失敗、snapshot無効、形式違反、予算超過は終了1となり、途中の配列は出力しません。一回に扱う上限は10,000 ID、JSON本文の合計64 MiB、60秒です。
+
+`source-save-listing` は同じ引数を取り、停止中の保存領域で照合から保存まで排他を保持します。全ページの照合と保存が確定すると `listing_saved` とRecord IDの配列を出力します。一覧には同期元の登録世代、プロファイル、Knowledge、Genesis、公開範囲、modeと照合時刻を記録します。保存できる範囲は最大1,024件で、同じ範囲の一覧は完全な照合結果で更新します。通信・照合・書込みの失敗時は前回の確定一覧を保持します。この操作が保存するのは一覧のみです。
 
 ## Restricted投稿トークンの管理
 

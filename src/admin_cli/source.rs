@@ -1,7 +1,7 @@
 use super::{AppError, Command, Error};
 use lngnb::id::{Id, Kind};
 use lngnb::replication::{info, listing, transport};
-use lngnb::storage::{SourceName, SourceRegistration};
+use lngnb::storage::{RecordStore, SourceName, SourceRegistration};
 use std::{
     ffi::OsString,
     io::Write,
@@ -24,13 +24,18 @@ pub(super) enum Action {
 pub(super) enum Operation {
     Probe,
     Info,
-    Records(listing::Selection, usize),
+    Records {
+        selection: listing::Selection,
+        page_size: usize,
+        save: bool,
+    },
 }
 
 pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppError> {
     let usage = || AppError::Usage("admin source-* の領域・登録名・対象範囲を確認してください");
     let register = command == "source-register";
-    let records = command == "source-records";
+    let save = command == "source-save-listing";
+    let records = save || command == "source-records";
     let contact = records || matches!(command, "source-probe" | "source-info");
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
@@ -126,15 +131,16 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             ca,
             operation: match command {
                 "source-info" => Operation::Info,
-                "source-records" => Operation::Records(
-                    listing::Selection {
+                "source-records" | "source-save-listing" => Operation::Records {
+                    selection: listing::Selection {
                         knowledge: knowledge.ok_or_else(usage)?,
                         genesis: genesis.ok_or_else(usage)?,
                         scope: scope.unwrap_or(listing::Scope::Public),
                         mode: mode.unwrap_or(listing::Mode::Metadata),
                     },
-                    page_size.unwrap_or(100),
-                ),
+                    page_size: page_size.unwrap_or(100),
+                    save,
+                },
                 _ => Operation::Probe,
             },
         }
@@ -165,9 +171,17 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
             ca,
             operation,
         } => {
-            let source = SourceRegistration::read_stopped(path, &name)
-                .map_err(Error::Source)?
-                .ok_or(Error::SourceMissing)?;
+            let mut store = if matches!(operation, Operation::Records { save: true, .. }) {
+                Some(RecordStore::open(path, Default::default()).map_err(Error::Source)?)
+            } else {
+                None
+            };
+            let source = match &store {
+                Some(store) => store.source_for_listing(&name),
+                None => SourceRegistration::read_stopped(path, &name),
+            }
+            .map_err(Error::Source)?
+            .ok_or(Error::SourceMissing)?;
             let endpoint = source.endpoint();
             let report = match operation {
                 Operation::Info => {
@@ -187,8 +201,12 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                         },
                     })
                 }
-                Operation::Records(selection, page_size) => {
-                    let ids = listing::fetch(
+                Operation::Records {
+                    selection,
+                    page_size,
+                    ..
+                } => {
+                    let observation = listing::observe(
                         endpoint,
                         ca.as_deref(),
                         Default::default(),
@@ -196,9 +214,17 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                         page_size,
                     )
                     .map_err(Error::SourceListing)?;
-                    let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
+                    let outcome = if let Some(store) = &mut store {
+                        store
+                            .save_source_listing(&name, &observation)
+                            .map_err(Error::Source)?;
+                        "listing_saved"
+                    } else {
+                        "inspected"
+                    };
+                    let ids: Vec<_> = observation.ids().iter().map(ToString::to_string).collect();
                     serde_json::json!({
-                        "outcome": "inspected",
+                        "outcome": outcome,
                         "name": source.name().as_str(),
                         "knowledge_id": selection.knowledge.to_string(),
                         "genesis_record_id": selection.genesis.to_string(),

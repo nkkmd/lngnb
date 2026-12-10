@@ -51,7 +51,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     };
     if let Some(
         action @ ("source-register" | "source-show" | "source-probe" | "source-info"
-        | "source-records"),
+        | "source-records"
+        | "source-save-listing"),
     ) = action.to_str()
     {
         return source::parse(action, rest);

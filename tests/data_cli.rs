@@ -226,6 +226,10 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     let path = format!(
         "/library/v1/knowledge/{knowledge}/records?genesis_id={genesis}&scope=untrusted&mode=with_payloads&page_size=1"
     );
+    Connection::open(data.join("database.sqlite"))
+        .unwrap()
+        .execute_batch("DROP TABLE replication_listings; PRAGMA user_version=40;")
+        .unwrap();
     let before = snapshot(&data);
 
     let server = std::thread::spawn(move || {
@@ -259,6 +263,9 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
             json_response(&last_page),
             json_response(&wrong_snapshot),
             "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            json_response(&last_page),
+            json_response(&wrong_snapshot),
+            json_response(&last_page),
         ] {
             for (target, reply) in [
                 ("/library/v1/info", json_response(&info)),
@@ -299,8 +306,39 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     let expired = source_cli(&data, "source-records", &options);
     assert!(String::from_utf8_lossy(&expired.stderr).contains("HTTP 409"));
     reject(expired, 1);
-    server.join().unwrap();
     assert_eq!(snapshot(&data), before);
+
+    let raw = success(source_cli(&data, "source-save-listing", &options));
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(report["outcome"], "listing_saved");
+    assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
+    let saved = snapshot(&data);
+    let conn = Connection::open(data.join("database.sqlite")).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 41);
+    let ids: Vec<u8> = conn
+        .query_row(
+            "SELECT l.record_ids FROM replication_listings l
+             JOIN replication_sources s ON s.generation=l.source_generation
+             WHERE s.name='branch-library' AND l.profile=?1 AND l.knowledge=?2 AND l.genesis=?3
+             AND l.scope='untrusted' AND l.mode='with_payloads'",
+            rusqlite::params![lngnb::record::PROFILE, &knowledge.bytes, &genesis.bytes],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ids, [genesis.bytes, revision.bytes].concat());
+    reject(source_cli(&data, "source-save-listing", &options), 1);
+    assert_eq!(snapshot(&data), saved);
+    conn.execute_batch(
+        "CREATE TRIGGER reject_listing_update BEFORE UPDATE ON replication_listings
+         BEGIN SELECT RAISE(ABORT, 'test'); END;",
+    )
+    .unwrap();
+    reject(source_cli(&data, "source-save-listing", &options), 3);
+    assert_eq!(snapshot(&data), saved);
+    server.join().unwrap();
 }
 
 #[test]
@@ -395,7 +433,7 @@ fn source_registration_upgrades_schema_39_only_on_commit() {
     assert!(writer.insert(&record("genesis")).unwrap());
     writer.finish().unwrap();
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE replication_sources; PRAGMA user_version=39;
+    conn.execute_batch("DROP TABLE replication_listings; DROP TABLE replication_sources; PRAGMA user_version=39;
         CREATE TRIGGER reject_source_history BEFORE INSERT ON history
         WHEN NEW.reason LIKE 'source_registered_local_only:%' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
     drop(conn);

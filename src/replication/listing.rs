@@ -77,6 +77,20 @@ pub struct Selection {
     pub mode: Mode,
 }
 
+pub struct Observation {
+    pub(crate) endpoint: SourceEndpoint,
+    pub(crate) selection: Selection,
+    pub(crate) snapshot: String,
+    pub(crate) expiry: String,
+    pub(crate) ids: Vec<Id>,
+}
+
+impl Observation {
+    pub fn ids(&self) -> &[Id] {
+        &self.ids
+    }
+}
+
 pub fn fetch(
     source: &SourceEndpoint,
     ca: Option<&Path>,
@@ -84,6 +98,16 @@ pub fn fetch(
     selection: Selection,
     page_size: usize,
 ) -> Result<Vec<Id>, Error> {
+    Ok(observe(source, ca, timeouts, selection, page_size)?.ids)
+}
+
+pub fn observe(
+    source: &SourceEndpoint,
+    ca: Option<&Path>,
+    timeouts: Timeouts,
+    selection: Selection,
+    page_size: usize,
+) -> Result<Observation, Error> {
     if selection.knowledge.kind != Kind::Knowledge
         || selection.genesis.kind != Kind::Record
         || !(1..=MAX_PAGE_SIZE).contains(&page_size)
@@ -131,7 +155,13 @@ pub fn fetch(
         ids.extend(page.ids);
         remaining(deadline)?;
         let Some(next) = page.next else {
-            return Ok(ids);
+            return Ok(Observation {
+                endpoint: source.clone(),
+                selection,
+                snapshot: page.snapshot.to_owned(),
+                expiry: page.expiry.to_owned(),
+                ids,
+            });
         };
         if ids.len() == MAX_IDS || total_bytes == MAX_BYTES {
             return Err(Error::PolicyLimit);
