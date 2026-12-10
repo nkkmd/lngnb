@@ -216,32 +216,41 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                         "mode": selection.mode.as_str(),
                     });
                     let ids = if let Some(store) = &mut store {
-                        match store.run_source_listing(&source, ca.as_deref(), selection, page_size) {
+                        let start = std::time::Instant::now();
+                        match store.run_source_listing(&source, ca.as_deref(), selection, page_size)
+                        {
                             Ok(ListingOutcome::Complete(ids)) => {
                                 report["outcome"] = "listing_saved".into();
                                 report["listing_complete"] = true.into();
                                 Some(ids)
                             }
-                            Ok(ListingOutcome::Partial(count)) => {
+                            Ok(ListingOutcome::Partial { count, expires_at }) => {
                                 report["outcome"] = "listing_partial".into();
                                 report["listing_complete"] = false.into();
                                 report["record_id_count"] = count.into();
+                                report["snapshot_expires_at"] = expires_at.into();
+                                report["elapsed_ms"] = (start.elapsed().as_millis() as u64).into();
                                 None
                             }
-                            Err(ListingRunError::Storage(error)) => return Err(Error::Source(error)),
+                            Err(ListingRunError::Storage(error)) => {
+                                return Err(Error::Source(error));
+                            }
                             Err(ListingRunError::Remote(error)) => {
                                 return Err(Error::SourceListing(error));
                             }
                         }
                     } else {
                         report["outcome"] = "inspected".into();
-                        Some(listing::fetch(
-                            endpoint,
-                            ca.as_deref(),
-                            Default::default(),
-                            selection,
-                            page_size,
-                        ).map_err(Error::SourceListing)?)
+                        Some(
+                            listing::fetch(
+                                endpoint,
+                                ca.as_deref(),
+                                Default::default(),
+                                selection,
+                                page_size,
+                            )
+                            .map_err(Error::SourceListing)?,
+                        )
                     };
                     if let Some(ids) = ids {
                         report["record_ids"] = serde_json::json!(

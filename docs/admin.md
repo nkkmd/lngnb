@@ -123,7 +123,7 @@
 
 `source-save-listing` は同じ引数を取り、停止中の保存領域で照合から保存まで排他を保持します。全ページの照合と保存が確定すると、`listing_saved`、`listing_complete: true`、Record IDの配列を出力します。確定一覧は同期元の登録世代、プロファイル、Knowledge、Genesis、scope、modeごとに保存します。照合中や書込み失敗時も前回の確定一覧を保持します。
 
-ページを照合するたびに、同じ範囲の途中状態を保存します。次回の同じ範囲の実行では、期限内なら保存時のページ件数とcursorから続けます。期限切れ、または続きの要求に対するHTTP 409では、新しいsnapshotの先頭から照合します。1実行の上限は10,000 ID、JSON本文合計64 MiB、60秒で、予算内に完了できない場合は `listing_partial`、`listing_complete: false`、`record_id_count` を出力します。途中のID配列・snapshot・cursorは表示しません。1範囲の保持上限は100,000 ID、確定一覧と途中一覧はそれぞれ最大1,024範囲です。
+ページを照合するたびに、同じ範囲の途中状態を保存します。次回の同じ範囲の実行では、期限内なら保存時のページ件数とcursorから続けます。期限切れ、または続きの要求に対するHTTP 409では、新しいsnapshotの先頭から照合します。1実行の上限は10,000 ID、JSON本文合計64 MiB、60秒で、予算内に完了できない場合は `listing_partial`、`listing_complete: false`、`record_id_count`、`snapshot_expires_at`、`elapsed_ms` を出力します。途中のID配列・snapshot・cursorは表示しません。1範囲の保持上限は100,000 ID、確定一覧と途中一覧はそれぞれ最大1,024範囲です。
 
 ## Restricted投稿トークンの管理
 

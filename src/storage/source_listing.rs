@@ -92,7 +92,7 @@ fn upgrade(tx: &Transaction<'_>, version: i64) -> Result<()> {
 
 pub enum ListingOutcome {
     Complete(Vec<Id>),
-    Partial(usize),
+    Partial { count: usize, expires_at: String },
 }
 
 pub enum ListingRunError {
@@ -142,9 +142,11 @@ struct Progress {
 }
 
 fn clock(conn: &Connection) -> Result<String> {
-    Ok(conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
-        r.get(0)
-    })?)
+    Ok(
+        conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 fn progress_key(conn: &Connection, key: &ScopeKey) -> Result<Option<i64>> {
@@ -251,17 +253,26 @@ impl RecordStore {
             return Err(StorageError::SourceNameConflict.into());
         }
         let key = ScopeKey {
-            source_generation: self.conn.query_row(
-                "SELECT generation FROM replication_sources WHERE name=?1",
-                [source.name().as_str()],
-                |row| row.get(0),
-            ).map_err(StorageError::from)?,
+            source_generation: self
+                .conn
+                .query_row(
+                    "SELECT generation FROM replication_sources WHERE name=?1",
+                    [source.name().as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(StorageError::from)?,
             selection,
             scope: selection.scope.as_str(),
             mode: selection.mode.as_str(),
         };
         let version = source_registry::schema_version(&self.conn)?;
-        let mut requests = Requests::start(source.endpoint(), ca, Timeouts::default(), selection, page_size)?;
+        let mut requests = Requests::start(
+            source.endpoint(),
+            ca,
+            Timeouts::default(),
+            selection,
+            page_size,
+        )?;
         let mut progress = None;
         if version == SCHEMA_VERSION {
             if let Some(id) = progress_key(&self.conn, &key)? {
@@ -277,18 +288,24 @@ impl RecordStore {
         loop {
             let now = clock(&self.conn)?;
             if progress.as_ref().is_some_and(|saved| {
-                now >= saved.position.expiry || now < saved.started_at
+                now >= saved.position.expiry
+                    || now < saved.started_at
                     || saved.page_size > requests.max_page_size
             }) {
                 let saved = progress.take().expect("checked progress");
                 self.discard_listing_progress(saved.key)?;
             }
-            let size = progress.as_ref().map_or(requests.page_size, |saved| saved.page_size);
+            let size = progress
+                .as_ref()
+                .map_or(requests.page_size, |saved| saved.page_size);
             if seen_this_job + size > listing::MAX_IDS || requests.budget_reached() {
                 return partial(progress.as_ref());
             }
             let after = progress.as_ref().map(|saved| &saved.position);
-            let previous = progress.as_ref().and_then(|saved| saved.ids.last()).map(|id| id.bytes);
+            let previous = progress
+                .as_ref()
+                .and_then(|saved| saved.ids.last())
+                .map(|id| id.bytes);
             let page = match requests.page(size, after, previous) {
                 Ok(page) => page,
                 Err(info::Error::HttpStatus(409)) if progress.is_some() => {
@@ -310,12 +327,14 @@ impl RecordStore {
             seen_this_job += page.ids.len();
             let now = clock(&self.conn)?;
             if now >= page.expiry
-                || progress.as_ref().is_some_and(|saved| now < saved.started_at)
+                || progress
+                    .as_ref()
+                    .is_some_and(|saved| now < saved.started_at)
             {
                 if let Some(saved) = progress {
                     self.discard_listing_progress(saved.key)?;
                 }
-                return Err(info::Error::HttpStatus(409).into());
+                return Err(info::Error::Malformed.into());
             }
             let offset = progress.as_ref().map_or(0, |saved| saved.ids.len());
             let total = offset + page.ids.len();
@@ -323,7 +342,9 @@ impl RecordStore {
                 return Err(info::Error::PolicyLimit.into());
             }
             if page.next.as_ref().is_some_and(|cursor| {
-                progress.as_ref().is_some_and(|saved| saved.cursors.contains(cursor))
+                progress
+                    .as_ref()
+                    .is_some_and(|saved| saved.cursors.contains(cursor))
             }) {
                 return Err(info::Error::Malformed.into());
             }
@@ -334,7 +355,8 @@ impl RecordStore {
                 self.commit_listing(&key, &page, &ids, progress_id)?;
                 return Ok(ListingOutcome::Complete(ids));
             };
-            let id = self.save_listing_page(&key, &page, now.as_str(), size, progress.as_ref(), next)?;
+            let id =
+                self.save_listing_page(&key, &page, now.as_str(), size, progress.as_ref(), next)?;
             let saved = progress.get_or_insert_with(|| Progress {
                 key: id,
                 page_size: size,
@@ -372,7 +394,8 @@ impl RecordStore {
     }
 
     fn discard_listing_progress(&mut self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM replication_listing_progress WHERE id=?1", [id])?;
+        self.conn
+            .execute("DELETE FROM replication_listing_progress WHERE id=?1", [id])?;
         Ok(())
     }
 
@@ -482,7 +505,10 @@ impl RecordStore {
 
 fn partial(progress: Option<&Progress>) -> std::result::Result<ListingOutcome, ListingRunError> {
     match progress {
-        Some(saved) => Ok(ListingOutcome::Partial(saved.ids.len())),
+        Some(saved) => Ok(ListingOutcome::Partial {
+            count: saved.ids.len(),
+            expires_at: saved.position.expiry.clone(),
+        }),
         None => Err(info::Error::PolicyLimit.into()),
     }
 }

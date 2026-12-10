@@ -184,8 +184,12 @@ impl<'a> Requests<'a> {
             selection.mode.as_str(),
         );
         if let Some(after) = after {
-            write!(route, "&snapshot_id={}&cursor={}", after.snapshot, after.cursor)
-                .expect("String write");
+            write!(
+                route,
+                "&snapshot_id={}&cursor={}",
+                after.snapshot, after.cursor
+            )
+            .expect("String write");
         }
         if self.total_bytes == MAX_BYTES {
             return Err(Error::PolicyLimit);

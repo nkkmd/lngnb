@@ -368,7 +368,12 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     assert_eq!(read_ids(), complete);
     let pending = snapshot(&data);
     assert_eq!(
-        pending.iter().find(|(name, _)| name == "replication_listing_pages").unwrap().1.len(),
+        pending
+            .iter()
+            .find(|(name, _)| name == "replication_listing_pages")
+            .unwrap()
+            .1
+            .len(),
         1
     );
     conn.execute_batch(
@@ -378,14 +383,22 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     .unwrap();
     reject(source_cli(&data, "source-save-listing", &options), 3);
     assert_eq!(snapshot(&data), pending);
-    conn.execute_batch("DROP TRIGGER reject_listing_update;").unwrap();
+    conn.execute_batch("DROP TRIGGER reject_listing_update;")
+        .unwrap();
     let raw = success(source_cli(&data, "source-save-listing", &options));
     let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(report["listing_complete"], true);
-    assert_eq!(report["record_ids"], serde_json::json!([genesis.to_string(), revision.to_string()]));
+    assert_eq!(
+        report["record_ids"],
+        serde_json::json!([genesis.to_string(), revision.to_string()])
+    );
     let page_count = || -> u32 {
-        conn.query_row("SELECT count(*) FROM replication_listing_pages", [], |row| row.get(0))
-            .unwrap()
+        conn.query_row(
+            "SELECT count(*) FROM replication_listing_pages",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
     };
     assert_eq!(page_count(), 0);
 
@@ -420,7 +433,12 @@ fn source_save_listing_continues_after_the_job_id_budget() {
     success(source_cli(
         &data,
         "source-register",
-        &["--url", &format!("http://{peer}"), "--allow-loopback-ip", "127.0.0.1"],
+        &[
+            "--url",
+            &format!("http://{peer}"),
+            "--allow-loopback-ip",
+            "127.0.0.1",
+        ],
     ));
     let knowledge = Id {
         kind: Kind::Knowledge,
@@ -429,7 +447,11 @@ fn source_save_listing_continues_after_the_job_id_budget() {
     let record_id = |n: u32| {
         let mut bytes = [0; 32];
         bytes[..4].copy_from_slice(&n.to_be_bytes());
-        Id { kind: Kind::Record, bytes }.to_string()
+        Id {
+            kind: Kind::Record,
+            bytes,
+        }
+        .to_string()
     };
     let genesis = record_id(0);
     let options = [
@@ -462,7 +484,12 @@ fn source_save_listing_continues_after_the_job_id_budget() {
             "limits":{"max_record_bytes":"2097152","max_blob_bytes":"16777216","max_page_size":500,"snapshot_ttl_seconds":600}
         });
         let cursor = |page: u8| {
-            format!("cu1_{}", data_encoding::BASE32_NOPAD.encode(&[page;32]).to_ascii_lowercase())
+            format!(
+                "cu1_{}",
+                data_encoding::BASE32_NOPAD
+                    .encode(&[page; 32])
+                    .to_ascii_lowercase()
+            )
         };
         let snapshot_id = format!("st1_{}", "a".repeat(52));
         for page in 0..=20 {
@@ -477,13 +504,16 @@ fn source_save_listing_continues_after_the_job_id_budget() {
             let start = u32::from(page) * 500;
             let end = (start + 500).min(10_001);
             let ids: Vec<_> = (start..end).map(record_id).collect();
-            send(&target, serde_json::json!({
-                "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
-                "knowledge_id":knowledge.to_string(),"genesis_record_id":response_genesis,
-                "scope":"public","mode":"metadata","snapshot_id":snapshot_id,
-                "expires_at":"2099-12-10T10:10:00.000Z","record_ids":ids,
-                "next_cursor":(page < 20).then(|| cursor(page + 1)),"listing_complete":page == 20
-            }));
+            send(
+                &target,
+                serde_json::json!({
+                    "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
+                    "knowledge_id":knowledge.to_string(),"genesis_record_id":response_genesis,
+                    "scope":"public","mode":"metadata","snapshot_id":snapshot_id,
+                    "expires_at":"2099-12-10T10:10:00.000Z","record_ids":ids,
+                    "next_cursor":(page < 20).then(|| cursor(page + 1)),"listing_complete":page == 20
+                }),
+            );
         }
     });
     let raw = success(source_cli(&data, "source-save-listing", &options));
