@@ -50,7 +50,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         return Err(usage());
     };
     if let Some(
-        action @ ("source-register" | "source-show" | "source-probe" | "source-info"
+        action @ ("source-register"
+        | "source-show"
+        | "source-probe"
+        | "source-info"
         | "source-records"
         | "source-save-listing"),
     ) = action.to_str()

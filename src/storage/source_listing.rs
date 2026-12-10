@@ -50,7 +50,9 @@ impl RecordStore {
 
     /// 全ページの照合結果を一つのトランザクションで確定する。
     pub fn save_source_listing(&mut self, name: &SourceName, listing: &Observation) -> Result<()> {
-        let source = self.source_for_listing(name)?.ok_or(StorageError::Corrupt)?;
+        let source = self
+            .source_for_listing(name)?
+            .ok_or(StorageError::Corrupt)?;
         if source.endpoint() != &listing.endpoint {
             return Err(StorageError::SourceNameConflict);
         }
