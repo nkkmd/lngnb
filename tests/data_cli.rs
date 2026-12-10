@@ -108,11 +108,7 @@ fn source_probe_connects_to_the_saved_endpoint_without_sending_http() {
 
 #[test]
 fn source_info_uses_saved_authority_and_base_path_and_stops_at_redirects() {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
-        time::Duration,
-    };
+    use std::{io::Write, net::TcpListener};
 
     let temp = Temp::new();
     let data = temp.data();
@@ -152,18 +148,7 @@ fn source_info_uses_saved_authority_and_base_path_and_stops_at_redirects() {
             ),
         ] {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut request = String::new();
-            let mut reader = BufReader::new(&mut stream);
-            loop {
-                let previous = request.len();
-                assert_ne!(reader.read_line(&mut request).unwrap(), 0);
-                if &request[previous..] == "\r\n" {
-                    break;
-                }
-            }
+            let request = read_source_request(&mut stream);
             assert!(request.starts_with("GET /library/v1/info HTTP/1.1\r\n"));
             assert!(request.contains(&format!("\r\nHost: localhost:{}\r\n", peer.port())));
             stream.write_all(reply.as_bytes()).unwrap();
@@ -185,6 +170,136 @@ fn source_info_uses_saved_authority_and_base_path_and_stops_at_redirects() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    assert_eq!(snapshot(&data), before);
+}
+
+fn read_source_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::{BufRead, BufReader};
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut request = String::new();
+    let mut reader = BufReader::new(stream);
+    loop {
+        let previous = request.len();
+        assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+        if &request[previous..] == "\r\n" {
+            return request;
+        }
+    }
+}
+
+#[test]
+fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results() {
+    use lngnb::id::Kind;
+    use std::{io::Write, net::TcpListener};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    success(source_cli(
+        &data,
+        "source-register",
+        &[
+            "--url",
+            &format!("http://{peer}/library"),
+            "--allow-loopback-ip",
+            "127.0.0.1",
+        ],
+    ));
+    let knowledge = Id {
+        kind: Kind::Knowledge,
+        bytes: [3; 32],
+    };
+    let genesis = Id {
+        kind: Kind::Record,
+        bytes: [1; 32],
+    };
+    let revision = Id {
+        kind: Kind::Record,
+        bytes: [240; 32],
+    };
+    let snapshot_id = format!("st1_{}", "a".repeat(52));
+    let cursor = format!("cu1_{}", "a".repeat(52));
+    let path = format!(
+        "/library/v1/knowledge/{knowledge}/records?genesis_id={genesis}&scope=untrusted&mode=with_payloads&page_size=1"
+    );
+    let before = snapshot(&data);
+
+    let server = std::thread::spawn(move || {
+        let info = serde_json::json!({
+            "api_version":"lngnb-http-1", "validation_rules":"lngnb-validation-1",
+            "record_profiles":[lngnb::record::PROFILE], "features":["pull_listing"],
+            "limits":{"max_record_bytes":"2097152","max_blob_bytes":"16777216","max_page_size":1,"snapshot_ttl_seconds":600}
+        });
+        let first_page = serde_json::json!({
+            "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
+            "knowledge_id":knowledge.to_string(),"genesis_record_id":genesis.to_string(),
+            "scope":"untrusted","mode":"with_payloads","snapshot_id":snapshot_id,
+            "expires_at":"2026-12-10T10:10:00.000Z","record_ids":[genesis.to_string()],
+            "next_cursor":cursor,"listing_complete":false
+        });
+        let mut last_page = first_page.clone();
+        last_page["record_ids"] = serde_json::json!([revision.to_string()]);
+        last_page["next_cursor"] = serde_json::Value::Null;
+        last_page["listing_complete"] = true.into();
+        let final_path = format!("{path}&snapshot_id={snapshot_id}&cursor={cursor}");
+        let mut wrong_snapshot = last_page.clone();
+        wrong_snapshot["snapshot_id"] = format!("st1_b{}", "a".repeat(51)).into();
+        let json_response = |value: &serde_json::Value| {
+            let body = value.to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        for ending in [
+            json_response(&last_page),
+            json_response(&wrong_snapshot),
+            "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        ] {
+            for (target, reply) in [
+                ("/library/v1/info", json_response(&info)),
+                (&path, json_response(&first_page)),
+                (&final_path, ending),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_source_request(&mut stream);
+                assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
+                assert!(request.contains(&format!("\r\nHost: {peer}\r\n")));
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        }
+    });
+    let options = [
+        "--knowledge-id",
+        &knowledge.to_string(),
+        "--genesis-id",
+        &genesis.to_string(),
+        "--scope",
+        "untrusted",
+        "--mode",
+        "with_payloads",
+        "--page-size",
+        "10",
+    ];
+    let raw = success(source_cli(&data, "source-records", &options));
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(report["outcome"], "inspected");
+    assert_eq!(
+        report["record_ids"],
+        serde_json::json!([genesis.to_string(), revision.to_string()])
+    );
+    assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
+    let bad = source_cli(&data, "source-records", &options);
+    assert!(!String::from_utf8_lossy(&bad.stderr).contains("st1_"));
+    reject(bad, 1);
+    let expired = source_cli(&data, "source-records", &options);
+    assert!(String::from_utf8_lossy(&expired.stderr).contains("HTTP 409"));
+    reject(expired, 1);
+    server.join().unwrap();
     assert_eq!(snapshot(&data), before);
 }
 

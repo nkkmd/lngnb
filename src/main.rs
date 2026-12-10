@@ -50,6 +50,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb admin source-show --data-dir PATH --name NAME
   lngnb admin source-probe --data-dir PATH --name NAME [--ca-file PEM]
   lngnb admin source-info --data-dir PATH --name NAME [--ca-file PEM]
+  lngnb admin source-records --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--page-size N] [--ca-file PEM]
   lngnb admin config-save --data-dir PATH --request-timeout-ms N --max-new-records N --max-diagnostic-records N --startup-records-per-step N
   lngnb admin token-issue --data-dir PATH --expires-at UNIX_SECONDS|never (--scope all | --knowledge-id ID [--knowledge-id ID]...)
   lngnb admin token-reissue --data-dir PATH --token-id ID --expires-at UNIX_SECONDS|never

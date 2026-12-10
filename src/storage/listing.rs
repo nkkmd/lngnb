@@ -296,6 +296,69 @@ impl RecordWriter {
 mod tests {
     use super::*;
     use crate::fixed_record_http::route_fixed_record_request;
+
+    #[test]
+    fn replication_reads_only_the_publishable_ids_from_a_real_relay() {
+        use crate::fixed_record_http::FixedRecordLoopbackListener;
+        use crate::replication::{
+            SourceEndpoint,
+            listing::{self, Mode, Scope, Selection},
+        };
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = fixture();
+        let public = rev(&[], 14, "public");
+        let private = rev(&[], 14, "private");
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        for record in [&genesis, &public, &private] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "pin for listing")
+            .unwrap();
+        for id in [genesis.id(), public.id()] {
+            writer
+                .save_manual_publication_change(
+                    id,
+                    ManualPublicationChange::ApprovePublic,
+                    "listed",
+                )
+                .unwrap();
+        }
+        let mut listener = FixedRecordLoopbackListener::bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let source =
+            SourceEndpoint::check(&format!("http://{address}"), &[], &[address.ip()]).unwrap();
+        let selection = Selection {
+            knowledge,
+            genesis: genesis.id(),
+            scope: Scope::Public,
+            mode: Mode::Metadata,
+        };
+        let reader = std::thread::spawn(move || {
+            listing::fetch(&source, None, Default::default(), selection, 1)
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reader.is_finished() {
+            assert!(Instant::now() < deadline, "listing did not complete");
+            listener
+                .serve_ready(
+                    &mut writer,
+                    DistributionGate::Open,
+                    Instant::now() + Duration::from_millis(100),
+                )
+                .unwrap();
+        }
+        let mut expected = [genesis.id(), public.id()];
+        expected.sort_by_key(|id| id.bytes);
+        assert_eq!(reader.join().unwrap().unwrap(), expected);
+        writer.finish().unwrap();
+    }
     use crate::storage::evaluation::tests::rev;
     use crate::storage::tests::{Temp, fixture};
 
