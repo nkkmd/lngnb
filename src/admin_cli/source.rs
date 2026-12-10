@@ -1,4 +1,5 @@
 use super::{AppError, Command, Error};
+use lngnb::replication::{info, transport};
 use lngnb::storage::{SourceName, SourceRegistration};
 use std::{
     ffi::OsString,
@@ -11,16 +12,21 @@ use std::{
 pub(super) enum Action {
     Register(SourceRegistration),
     Show(SourceName),
-    Probe(SourceName, Option<PathBuf>),
+    Contact {
+        name: SourceName,
+        ca: Option<PathBuf>,
+        check_info: bool,
+    },
 }
 
 pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppError> {
     let usage = || {
         AppError::Usage(
-            "admin source-register/source-show/source-probe の領域・登録名・接続条件を確認してください",
+            "admin source-register/source-show/source-probe/source-info の領域・登録名・接続条件を確認してください",
         )
     };
     let register = command == "source-register";
+    let contact = matches!(command, "source-probe" | "source-info");
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
@@ -45,7 +51,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             Some("--url") if register && url.is_none() => {
                 url = Some(value.to_str().ok_or_else(usage)?)
             }
-            Some("--ca-file") if command == "source-probe" && ca.is_none() && !value.is_empty() => {
+            Some("--ca-file") if contact && ca.is_none() && !value.is_empty() => {
                 ca = Some(PathBuf::from(value))
             }
             Some("--allow-internal-ip") if register => internal.push(
@@ -69,8 +75,12 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             SourceRegistration::check(name, url.ok_or_else(usage)?, &internal, &loopback)
                 .ok_or_else(usage)?,
         )
-    } else if command == "source-probe" {
-        Action::Probe(name, ca)
+    } else if contact {
+        Action::Contact {
+            name,
+            ca,
+            check_info: command == "source-info",
+        }
     } else {
         Action::Show(name)
     };
@@ -93,14 +103,37 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 .ok_or(Error::SourceMissing)?,
             "saved",
         ),
-        Action::Probe(name, ca) => {
+        Action::Contact {
+            name,
+            ca,
+            check_info,
+        } => {
             let source = SourceRegistration::read_stopped(path, &name)
                 .map_err(Error::Source)?
                 .ok_or(Error::SourceMissing)?;
             let endpoint = source.endpoint();
-            let connection =
-                lngnb::replication::transport::connect(endpoint, ca.as_deref(), Default::default())
-                    .map_err(|_| Error::SourceConnection)?;
+            if check_info {
+                let limits = info::fetch(endpoint, ca.as_deref(), Default::default())
+                    .map_err(Error::SourceInfo)?;
+                let report = serde_json::json!({
+                    "outcome": "compatible",
+                    "name": source.name().as_str(),
+                    "api_version": info::API_VERSION,
+                    "record_profile": lngnb::record::PROFILE,
+                    "validation_rules": info::VALIDATION_RULES,
+                    "limits": {
+                        "max_record_bytes": limits.max_record_bytes.to_string(),
+                        "max_blob_bytes": limits.max_blob_bytes.to_string(),
+                        "max_page_size": limits.max_page_size,
+                        "snapshot_ttl_seconds": limits.snapshot_ttl_seconds,
+                    },
+                });
+                return writeln!(output, "{report}")
+                    .and_then(|()| output.flush())
+                    .map_err(|_| Error::SourceOutput);
+            }
+            let connection = transport::connect(endpoint, ca.as_deref(), Default::default())
+                .map_err(|_| Error::SourceConnection)?;
             let peer = connection.peer_addr();
             drop(connection);
             let report = serde_json::json!({

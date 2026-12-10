@@ -49,7 +49,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
     let [action, rest @ ..] = args else {
         return Err(usage());
     };
-    if let Some(action @ ("source-register" | "source-show" | "source-probe")) = action.to_str() {
+    if let Some(action @ ("source-register" | "source-show" | "source-probe" | "source-info")) =
+        action.to_str()
+    {
         return source::parse(action, rest);
     }
     if matches!(
@@ -589,6 +591,7 @@ pub enum Error {
     Source(lngnb::storage::StorageError),
     SourceMissing,
     SourceConnection,
+    SourceInfo(lngnb::replication::info::Error),
     SourceOutput,
 }
 impl Error {
@@ -642,6 +645,13 @@ impl fmt::Display for Error {
             Self::Source(error) => return write!(f, "同期元の操作を確認できません（{error}）。保存状態は source-show で確認できます。"),
             Self::SourceMissing => "指定した名前の同期元は登録されていません。",
             Self::SourceConnection => "登録済み同期元への接続を確認できません。接続許可、証明書、待受けを確認してください。",
+            Self::SourceInfo(error) => match error {
+                lngnb::replication::info::Error::Transport(_) => "同期元の接続または応答の読取りに失敗しました。",
+                lngnb::replication::info::Error::HttpStatus(status) => return write!(f, "同期元の情報取得に失敗しました（HTTP {status}）。"),
+                lngnb::replication::info::Error::Malformed => "同期元の情報応答が仕様に適合しません。",
+                lngnb::replication::info::Error::Incompatible => "同期元が対応するAPI・プロファイル・検証規則・一覧取得の条件を満たしていません。",
+                lngnb::replication::info::Error::PolicyLimit => "同期元の情報応答が読取り上限を超えています（policy_limit）。",
+            },
             Self::SourceOutput => "同期元の操作結果の出力に失敗しました。",
             Self::TokenUnknown => "指定の投稿トークンは未知または失効済みです。",
             Self::ChangeOutput => "設定の保存・次操作への適用を確認後、結果出力に失敗しました。起動分割件数は次回起動用です。再送せず確認してください。正常停止・復旧完了の判定ではありません。",
