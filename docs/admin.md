@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録・照会・確認する | `admin source-register` / `source-show` / `source-probe` / `source-info` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録・照会・確認する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -112,6 +112,14 @@
 `source-probe` は接続のたびに登録名を解決し、許可済みの数値IPとポートへ直接接続します。HTTPSでは登録ホスト名またはIPに対して、TLS 1.3の証明書を照合します。内部リレーのCAが必要な場合は `--ca-file PEM` を明示します。DNS解決からTLSの完了までの既定期限は10秒です。`connected` はTCP接続と、HTTPSの場合のTLS検証の成功を表します。HTTP要求は送らず、互換性確認、同期、保存設定の変更は行いません。
 
 `source-info` は同じ接続条件で、登録した基底パスの `/v1/info` を取得します。API版、検証規則版、Recordプロファイル、`pull_listing` と四つの配布上限を照合します。成功時の `compatible` と `limits` は、その応答で確認した同期元の能力と公表上限を表します。同期の実行は別操作です。応答不適合や互換性の不一致は終了1となり、応答が65,536 bytesまたはJSONの深さ16を超える場合は `policy_limit` を表示します。HTTPSで追加CAが必要な場合は `--ca-file PEM` を指定できます。
+
+`source-records` は互換性を確認した後、指定したKnowledgeとGenesisのRecord ID一覧を取得します。既定は `--scope public --mode metadata --page-size 100` です。`--scope untrusted` と `--mode with_payloads` は明示指定でき、ページ件数は指定値とリレーの公表上限の小さい方を使います。
+
+```sh
+./target/release/lngnb admin source-records --data-dir /path/to/data --name library --knowledge-id "$KNOWLEDGE_ID" --genesis-id "$GENESIS_ID"
+```
+
+全ページを同じsnapshotで照合できた場合に、`inspected` とRecord IDの配列を出力します。この操作の範囲は一覧の照会までです。通信失敗、snapshot無効、形式違反、予算超過は終了1となり、途中の配列は出力しません。一回に扱う上限は10,000 ID、JSON本文の合計64 MiB、60秒です。
 
 ## Restricted投稿トークンの管理
 

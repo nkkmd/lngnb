@@ -1,5 +1,6 @@
 use super::{AppError, Command, Error};
-use lngnb::replication::{info, transport};
+use lngnb::id::{Id, Kind};
+use lngnb::replication::{info, listing, transport};
 use lngnb::storage::{SourceName, SourceRegistration};
 use std::{
     ffi::OsString,
@@ -15,24 +16,30 @@ pub(super) enum Action {
     Contact {
         name: SourceName,
         ca: Option<PathBuf>,
-        check_info: bool,
+        operation: Operation,
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Operation {
+    Probe,
+    Info,
+    Records(listing::Selection, usize),
+}
+
 pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppError> {
-    let usage = || {
-        AppError::Usage(
-            "admin source-register/source-show/source-probe/source-info の領域・登録名・接続条件を確認してください",
-        )
-    };
+    let usage = || AppError::Usage("admin source-* の領域・登録名・対象範囲を確認してください");
     let register = command == "source-register";
-    let contact = matches!(command, "source-probe" | "source-info");
+    let records = command == "source-records";
+    let contact = records || matches!(command, "source-probe" | "source-info");
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
     }
     let (mut data, mut name, mut url) = (None, None, None);
     let mut ca = None;
+    let (mut knowledge, mut genesis, mut scope, mut mode, mut page_size) =
+        (None, None, None, None, None);
     let (mut internal, mut loopback) = (Vec::new(), Vec::new());
     for pair in pairs {
         let value = &pair[1];
@@ -53,6 +60,44 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             }
             Some("--ca-file") if contact && ca.is_none() && !value.is_empty() => {
                 ca = Some(PathBuf::from(value))
+            }
+            Some("--knowledge-id") if records && knowledge.is_none() => {
+                knowledge = Some(
+                    Id::parse(Kind::Knowledge, value.to_str().ok_or_else(usage)?)
+                        .map_err(|_| usage())?,
+                );
+            }
+            Some("--genesis-id") if records && genesis.is_none() => {
+                genesis = Some(
+                    Id::parse(Kind::Record, value.to_str().ok_or_else(usage)?)
+                        .map_err(|_| usage())?,
+                );
+            }
+            Some("--scope") if records && scope.is_none() => {
+                scope = Some(
+                    value
+                        .to_str()
+                        .and_then(listing::Scope::parse)
+                        .ok_or_else(usage)?,
+                );
+            }
+            Some("--mode") if records && mode.is_none() => {
+                mode = Some(
+                    value
+                        .to_str()
+                        .and_then(listing::Mode::parse)
+                        .ok_or_else(usage)?,
+                );
+            }
+            Some("--page-size") if records && page_size.is_none() => {
+                page_size = Some(
+                    value
+                        .to_str()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| (1..=listing::MAX_PAGE_SIZE).contains(n))
+                        .ok_or_else(usage)?,
+                );
             }
             Some("--allow-internal-ip") if register => internal.push(
                 value
@@ -79,7 +124,19 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         Action::Contact {
             name,
             ca,
-            check_info: command == "source-info",
+            operation: match command {
+                "source-info" => Operation::Info,
+                "source-records" => Operation::Records(
+                    listing::Selection {
+                        knowledge: knowledge.ok_or_else(usage)?,
+                        genesis: genesis.ok_or_else(usage)?,
+                        scope: scope.unwrap_or(listing::Scope::Public),
+                        mode: mode.unwrap_or(listing::Mode::Metadata),
+                    },
+                    page_size.unwrap_or(100),
+                ),
+                _ => Operation::Probe,
+            },
         }
     } else {
         Action::Show(name)
@@ -106,42 +163,64 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
         Action::Contact {
             name,
             ca,
-            check_info,
+            operation,
         } => {
             let source = SourceRegistration::read_stopped(path, &name)
                 .map_err(Error::Source)?
                 .ok_or(Error::SourceMissing)?;
             let endpoint = source.endpoint();
-            if check_info {
-                let limits = info::fetch(endpoint, ca.as_deref(), Default::default())
-                    .map_err(Error::SourceInfo)?;
-                let report = serde_json::json!({
-                    "outcome": "compatible",
-                    "name": source.name().as_str(),
-                    "api_version": info::API_VERSION,
-                    "record_profile": lngnb::record::PROFILE,
-                    "validation_rules": info::VALIDATION_RULES,
-                    "limits": {
-                        "max_record_bytes": limits.max_record_bytes.to_string(),
-                        "max_blob_bytes": limits.max_blob_bytes.to_string(),
-                        "max_page_size": limits.max_page_size,
-                        "snapshot_ttl_seconds": limits.snapshot_ttl_seconds,
-                    },
-                });
-                return writeln!(output, "{report}")
-                    .and_then(|()| output.flush())
-                    .map_err(|_| Error::SourceOutput);
-            }
-            let connection = transport::connect(endpoint, ca.as_deref(), Default::default())
-                .map_err(|_| Error::SourceConnection)?;
-            let peer = connection.peer_addr();
-            drop(connection);
-            let report = serde_json::json!({
-                "outcome": "connected",
-                "name": source.name().as_str(),
-                "peer": peer.to_string(),
-                "tls": endpoint.uses_tls(),
-            });
+            let report = match operation {
+                Operation::Info => {
+                    let limits = info::fetch(endpoint, ca.as_deref(), Default::default())
+                        .map_err(Error::SourceInfo)?;
+                    serde_json::json!({
+                        "outcome": "compatible",
+                        "name": source.name().as_str(),
+                        "api_version": info::API_VERSION,
+                        "record_profile": lngnb::record::PROFILE,
+                        "validation_rules": info::VALIDATION_RULES,
+                        "limits": {
+                            "max_record_bytes": limits.max_record_bytes.to_string(),
+                            "max_blob_bytes": limits.max_blob_bytes.to_string(),
+                            "max_page_size": limits.max_page_size,
+                            "snapshot_ttl_seconds": limits.snapshot_ttl_seconds,
+                        },
+                    })
+                }
+                Operation::Records(selection, page_size) => {
+                    let ids = listing::fetch(
+                        endpoint,
+                        ca.as_deref(),
+                        Default::default(),
+                        selection,
+                        page_size,
+                    )
+                    .map_err(Error::SourceListing)?;
+                    let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
+                    serde_json::json!({
+                        "outcome": "inspected",
+                        "name": source.name().as_str(),
+                        "knowledge_id": selection.knowledge.to_string(),
+                        "genesis_record_id": selection.genesis.to_string(),
+                        "scope": selection.scope.as_str(),
+                        "mode": selection.mode.as_str(),
+                        "record_ids": ids,
+                    })
+                }
+                Operation::Probe => {
+                    let connection =
+                        transport::connect(endpoint, ca.as_deref(), Default::default())
+                            .map_err(|_| Error::SourceConnection)?;
+                    let peer = connection.peer_addr();
+                    drop(connection);
+                    serde_json::json!({
+                        "outcome": "connected",
+                        "name": source.name().as_str(),
+                        "peer": peer.to_string(),
+                        "tls": endpoint.uses_tls(),
+                    })
+                }
+            };
             return writeln!(output, "{report}")
                 .and_then(|()| output.flush())
                 .map_err(|_| Error::SourceOutput);

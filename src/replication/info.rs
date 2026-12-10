@@ -47,16 +47,27 @@ pub fn fetch(
     ca: Option<&Path>,
     timeouts: Timeouts,
 ) -> Result<Limits, Error> {
+    let (root, _) = get_json(source, ca, timeouts, "info", MAX_JSON)?;
+    check_info(&root)
+}
+
+pub(super) fn get_json(
+    source: &SourceEndpoint,
+    ca: Option<&Path>,
+    timeouts: Timeouts,
+    route: &str,
+    body_limit: usize,
+) -> Result<(Value, usize), Error> {
     let mut connection = transport::connect(source, ca, timeouts)?;
     write!(
         connection,
-        "GET {}/info HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        "GET {}/{route} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         source.api_base_path(),
         source.authority(),
     )?;
     connection.flush()?;
-    let body = read_body(&mut BufReader::new(connection))?;
-    check(&body)
+    let body = read_body(&mut BufReader::new(connection), body_limit.min(MAX_JSON))?;
+    Ok((decode_json(&body)?, body.len()))
 }
 
 fn line(reader: &mut impl BufRead) -> Result<String, Error> {
@@ -84,7 +95,7 @@ fn header(line: &str) -> Result<(&str, &str), Error> {
     Ok((key, value.trim_matches([' ', '\t'])))
 }
 
-fn read_body(reader: &mut impl BufRead) -> Result<Vec<u8>, Error> {
+fn read_body(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Error> {
     let mut headers = reader.take(MAX_HEADERS);
     let status = line(&mut headers)?;
     let (version, rest) = status.split_once(' ').ok_or(Error::Malformed)?;
@@ -143,22 +154,27 @@ fn read_body(reader: &mut impl BufRead) -> Result<Vec<u8>, Error> {
         return Err(Error::Malformed);
     }
     if chunked {
-        return read_chunks(reader);
+        return read_chunks(reader, limit);
     }
     let mut body = Vec::new();
     if let Some(length) = length {
-        append(reader, &mut body, length)?;
+        append(reader, &mut body, length, limit)?;
     } else {
-        reader.take(MAX_JSON as u64 + 1).read_to_end(&mut body)?;
-        if body.len() > MAX_JSON {
+        reader.take(limit as u64 + 1).read_to_end(&mut body)?;
+        if body.len() > limit {
             return Err(Error::PolicyLimit);
         }
     }
     Ok(body)
 }
 
-fn append(reader: &mut impl Read, body: &mut Vec<u8>, length: usize) -> Result<(), Error> {
-    if length > MAX_JSON - body.len() {
+fn append(
+    reader: &mut impl Read,
+    body: &mut Vec<u8>,
+    length: usize,
+    limit: usize,
+) -> Result<(), Error> {
+    if length > limit - body.len() {
         return Err(Error::PolicyLimit);
     }
     let offset = body.len();
@@ -167,8 +183,8 @@ fn append(reader: &mut impl Read, body: &mut Vec<u8>, length: usize) -> Result<(
     Ok(())
 }
 
-fn read_chunks(reader: &mut impl BufRead) -> Result<Vec<u8>, Error> {
-    let mut reader = reader.take(MAX_JSON as u64 + MAX_HEADERS);
+fn read_chunks(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Error> {
+    let mut reader = reader.take(limit as u64 + MAX_HEADERS);
     let mut body = Vec::new();
     loop {
         let text = line(&mut reader)?;
@@ -197,7 +213,7 @@ fn read_chunks(reader: &mut impl BufRead) -> Result<Vec<u8>, Error> {
                 }
             }
         }
-        append(&mut reader, &mut body, size)?;
+        append(&mut reader, &mut body, size, limit)?;
         let mut end = [0; 2];
         reader.read_exact(&mut end)?;
         if end != *b"\r\n" {
@@ -206,7 +222,7 @@ fn read_chunks(reader: &mut impl BufRead) -> Result<Vec<u8>, Error> {
     }
 }
 
-fn check(bytes: &[u8]) -> Result<Limits, Error> {
+fn decode_json(bytes: &[u8]) -> Result<Value, Error> {
     let depth_limit = Cell::new(false);
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let root = Json {
@@ -222,6 +238,10 @@ fn check(bytes: &[u8]) -> Result<Limits, Error> {
         }
     })?;
     decoder.end().map_err(|_| Error::Malformed)?;
+    Ok(root)
+}
+
+pub(super) fn check_info(root: &Value) -> Result<Limits, Error> {
     let api = root["api_version"].as_str().ok_or(Error::Malformed)?;
     let rules = root["validation_rules"].as_str().ok_or(Error::Malformed)?;
     let offers = |list: &Value, required: &str| -> Result<bool, Error> {
@@ -351,6 +371,10 @@ impl<'de> Visitor<'de> for Json<'_> {
 mod tests {
     use super::*;
 
+    fn check(bytes: &[u8]) -> Result<Limits, Error> {
+        check_info(&decode_json(bytes)?)
+    }
+
     fn example() -> Value {
         serde_json::json!({
             "api_version": API_VERSION,
@@ -430,7 +454,7 @@ mod tests {
 
     #[test]
     fn bounded_http_framing_and_redirects() {
-        let parse = |bytes: &[u8]| read_body(&mut BufReader::new(bytes));
+        let parse = |bytes: &[u8]| read_body(&mut BufReader::new(bytes), MAX_JSON);
         for raw in [
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n1;foo=bar\r\n{\r\n1\r\n}\r\n0\r\nX-Extra: value\r\n\r\n",
