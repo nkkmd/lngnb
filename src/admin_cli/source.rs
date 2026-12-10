@@ -1,7 +1,9 @@
 use super::{AppError, Command, Error};
 use lngnb::id::{Id, Kind};
 use lngnb::replication::{info, listing, transport};
-use lngnb::storage::{RecordStore, SourceName, SourceRegistration};
+use lngnb::storage::{
+    ListingOutcome, ListingRunError, RecordStore, SourceName, SourceRegistration,
+};
 use std::{
     ffi::OsString,
     io::Write,
@@ -206,32 +208,47 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                     page_size,
                     ..
                 } => {
-                    let observation = listing::observe(
-                        endpoint,
-                        ca.as_deref(),
-                        Default::default(),
-                        selection,
-                        page_size,
-                    )
-                    .map_err(Error::SourceListing)?;
-                    let outcome = if let Some(store) = &mut store {
-                        store
-                            .save_source_listing(&name, &observation)
-                            .map_err(Error::Source)?;
-                        "listing_saved"
-                    } else {
-                        "inspected"
-                    };
-                    let ids: Vec<_> = observation.ids().iter().map(ToString::to_string).collect();
-                    serde_json::json!({
-                        "outcome": outcome,
+                    let mut report = serde_json::json!({
                         "name": source.name().as_str(),
                         "knowledge_id": selection.knowledge.to_string(),
                         "genesis_record_id": selection.genesis.to_string(),
                         "scope": selection.scope.as_str(),
                         "mode": selection.mode.as_str(),
-                        "record_ids": ids,
-                    })
+                    });
+                    let ids = if let Some(store) = &mut store {
+                        match store.run_source_listing(&source, ca.as_deref(), selection, page_size) {
+                            Ok(ListingOutcome::Complete(ids)) => {
+                                report["outcome"] = "listing_saved".into();
+                                report["listing_complete"] = true.into();
+                                Some(ids)
+                            }
+                            Ok(ListingOutcome::Partial(count)) => {
+                                report["outcome"] = "listing_partial".into();
+                                report["listing_complete"] = false.into();
+                                report["record_id_count"] = count.into();
+                                None
+                            }
+                            Err(ListingRunError::Storage(error)) => return Err(Error::Source(error)),
+                            Err(ListingRunError::Remote(error)) => {
+                                return Err(Error::SourceListing(error));
+                            }
+                        }
+                    } else {
+                        report["outcome"] = "inspected".into();
+                        Some(listing::fetch(
+                            endpoint,
+                            ca.as_deref(),
+                            Default::default(),
+                            selection,
+                            page_size,
+                        ).map_err(Error::SourceListing)?)
+                    };
+                    if let Some(ids) = ids {
+                        report["record_ids"] = serde_json::json!(
+                            ids.iter().map(ToString::to_string).collect::<Vec<_>>()
+                        );
+                    }
+                    report
                 }
                 Operation::Probe => {
                     let connection =

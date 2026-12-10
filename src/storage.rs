@@ -20,7 +20,8 @@ mod get_rate;
 pub const MAX_GET_RATE: u16 = 4096;
 pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 41;
+pub const SCHEMA_VERSION: i64 = 42;
+const COMPLETE_LISTING_SCHEMA_VERSION: i64 = 41;
 const REGISTRY_SCHEMA_VERSION: i64 = 40;
 const PRE_REGISTRY_SCHEMA_VERSION: i64 = 39;
 const DB: &str = "database.sqlite";
@@ -732,7 +733,10 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if !matches!(
         version,
-        PRE_REGISTRY_SCHEMA_VERSION | REGISTRY_SCHEMA_VERSION | SCHEMA_VERSION
+        PRE_REGISTRY_SCHEMA_VERSION
+            | REGISTRY_SCHEMA_VERSION
+            | COMPLETE_LISTING_SCHEMA_VERSION
+            | SCHEMA_VERSION
     ) {
         return Err(StorageError::UnsupportedFormat);
     }
@@ -891,6 +895,7 @@ pub mod management;
 mod source_listing;
 mod source_registry;
 pub use admin_config::AdminConfig;
+pub use source_listing::{ListingOutcome, ListingRunError};
 pub use source_registry::{SourceName, SourceRegistration};
 impl RecordStore {
     /// 新しい最終ディレクトリだけを作る。既存/未完了領域を上書きしない。
@@ -930,6 +935,7 @@ impl RecordStore {
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(source_registry::SCHEMA)?;
         tx.execute_batch(source_listing::SCHEMA)?;
+        tx.execute_batch(source_listing::PROGRESS_SCHEMA)?;
         let mut namespace = [0u8; 32];
         getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
         tx.execute(

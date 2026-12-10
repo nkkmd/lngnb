@@ -228,7 +228,12 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     );
     Connection::open(data.join("database.sqlite"))
         .unwrap()
-        .execute_batch("DROP TABLE replication_listings; PRAGMA user_version=40;")
+        .execute_batch(
+            "DROP TABLE replication_listing_pages;
+             DROP TABLE replication_listing_progress;
+             DROP TABLE replication_listings;
+             PRAGMA user_version=40;",
+        )
         .unwrap();
     let before = snapshot(&data);
 
@@ -242,7 +247,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
             "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
             "knowledge_id":knowledge.to_string(),"genesis_record_id":genesis.to_string(),
             "scope":"untrusted","mode":"with_payloads","snapshot_id":snapshot_id,
-            "expires_at":"2026-12-10T10:10:00.000Z","record_ids":[genesis.to_string()],
+            "expires_at":"2099-12-10T10:10:00.000Z","record_ids":[genesis.to_string()],
             "next_cursor":cursor,"listing_complete":false
         });
         let mut last_page = first_page.clone();
@@ -259,26 +264,47 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
                 body.len()
             )
         };
+        let mut replacement = last_page.clone();
+        replacement["snapshot_id"] = wrong_snapshot["snapshot_id"].clone();
+        let conflict = "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n";
+        let send = |target: &str, reply: &str| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_source_request(&mut stream);
+            assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
+            assert!(request.contains(&format!("\r\nHost: {peer}\r\n")));
+            stream.write_all(reply.as_bytes()).unwrap();
+        };
+        let info_request = || send("/library/v1/info", &json_response(&info));
+        let start = || send(&path, &json_response(&first_page));
         for ending in [
             json_response(&last_page),
             json_response(&wrong_snapshot),
-            "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            conflict.to_owned(),
             json_response(&last_page),
             json_response(&wrong_snapshot),
-            json_response(&last_page),
         ] {
-            for (target, reply) in [
-                ("/library/v1/info", json_response(&info)),
-                (&path, json_response(&first_page)),
-                (&final_path, ending),
-            ] {
-                let (mut stream, _) = listener.accept().unwrap();
-                let request = read_source_request(&mut stream);
-                assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
-                assert!(request.contains(&format!("\r\nHost: {peer}\r\n")));
-                stream.write_all(reply.as_bytes()).unwrap();
-            }
+            info_request();
+            start();
+            send(&final_path, &ending);
         }
+        // 保存失敗後にも同じcursorから再開できる。
+        for _ in 0..2 {
+            info_request();
+            send(&final_path, &json_response(&last_page));
+        }
+        // 続きのHTTP 409は旧ページを破棄し、同じ起動中に先頭から照合する。
+        info_request();
+        start();
+        send(&final_path, &json_response(&wrong_snapshot));
+        info_request();
+        send(&final_path, conflict);
+        send(&path, &json_response(&replacement));
+        // 期限切れは旧cursorに接続する前に検出する。
+        info_request();
+        start();
+        send(&final_path, &json_response(&wrong_snapshot));
+        info_request();
+        send(&path, &json_response(&replacement));
     });
     let options = [
         "--knowledge-id",
@@ -312,14 +338,13 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(report["outcome"], "listing_saved");
     assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
-    let saved = snapshot(&data);
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 41);
-    let ids: Vec<u8> = conn
-        .query_row(
+    assert_eq!(version, 42);
+    let read_ids = || -> Vec<u8> {
+        conn.query_row(
             "SELECT l.record_ids FROM replication_listings l
              JOIN replication_sources s ON s.generation=l.source_generation
              WHERE s.name='branch-library' AND l.profile=?1 AND l.knowledge=?2 AND l.genesis=?3
@@ -327,17 +352,155 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
             rusqlite::params![lngnb::record::PROFILE, &knowledge.bytes, &genesis.bytes],
             |row| row.get(0),
         )
-        .unwrap();
-    assert_eq!(ids, [genesis.bytes, revision.bytes].concat());
+        .unwrap()
+    };
+    let complete = [genesis.bytes, revision.bytes].concat();
+    assert_eq!(read_ids(), complete);
+
+    // 形式41の確定一覧が、形式42の途中保存を開始しても維持される。
+    conn.execute_batch(
+        "DROP TABLE replication_listing_pages;
+         DROP TABLE replication_listing_progress;
+         PRAGMA user_version=41;",
+    )
+    .unwrap();
     reject(source_cli(&data, "source-save-listing", &options), 1);
-    assert_eq!(snapshot(&data), saved);
+    assert_eq!(read_ids(), complete);
+    let pending = snapshot(&data);
+    assert_eq!(
+        pending.iter().find(|(name, _)| name == "replication_listing_pages").unwrap().1.len(),
+        1
+    );
     conn.execute_batch(
         "CREATE TRIGGER reject_listing_update BEFORE UPDATE ON replication_listings
          BEGIN SELECT RAISE(ABORT, 'test'); END;",
     )
     .unwrap();
     reject(source_cli(&data, "source-save-listing", &options), 3);
-    assert_eq!(snapshot(&data), saved);
+    assert_eq!(snapshot(&data), pending);
+    conn.execute_batch("DROP TRIGGER reject_listing_update;").unwrap();
+    let raw = success(source_cli(&data, "source-save-listing", &options));
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(report["listing_complete"], true);
+    assert_eq!(report["record_ids"], serde_json::json!([genesis.to_string(), revision.to_string()]));
+    let page_count = || -> u32 {
+        conn.query_row("SELECT count(*) FROM replication_listing_pages", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(page_count(), 0);
+
+    reject(source_cli(&data, "source-save-listing", &options), 1);
+    let raw = success(source_cli(&data, "source-save-listing", &options));
+    assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
+    assert_eq!(read_ids(), revision.bytes);
+    assert_eq!(page_count(), 0);
+
+    reject(source_cli(&data, "source-save-listing", &options), 1);
+    conn.execute_batch(
+        "UPDATE replication_listing_progress
+         SET started_at='2000-01-01T00:00:00.000Z', expires_at='2001-01-01T00:00:00.000Z';",
+    )
+    .unwrap();
+    success(source_cli(&data, "source-save-listing", &options));
+    assert_eq!(read_ids(), revision.bytes);
+    assert_eq!(page_count(), 0);
+    server.join().unwrap();
+}
+
+#[test]
+fn source_save_listing_continues_after_the_job_id_budget() {
+    use lngnb::id::Kind;
+    use std::{io::Write, net::TcpListener};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    success(source_cli(
+        &data,
+        "source-register",
+        &["--url", &format!("http://{peer}"), "--allow-loopback-ip", "127.0.0.1"],
+    ));
+    let knowledge = Id {
+        kind: Kind::Knowledge,
+        bytes: [3; 32],
+    };
+    let record_id = |n: u32| {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        Id { kind: Kind::Record, bytes }.to_string()
+    };
+    let genesis = record_id(0);
+    let options = [
+        "--knowledge-id",
+        &knowledge.to_string(),
+        "--genesis-id",
+        &genesis,
+        "--page-size",
+        "500",
+    ];
+    let path = format!(
+        "/v1/knowledge/{knowledge}/records?genesis_id={genesis}&scope=public&mode=metadata&page_size=500"
+    );
+    let response_genesis = genesis.clone();
+    let server = std::thread::spawn(move || {
+        let send = |target: &str, value: serde_json::Value| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_source_request(&mut stream);
+            assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
+            let body = value.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
+        };
+        let info = serde_json::json!({
+            "api_version":"lngnb-http-1", "validation_rules":"lngnb-validation-1",
+            "record_profiles":[lngnb::record::PROFILE], "features":["pull_listing"],
+            "limits":{"max_record_bytes":"2097152","max_blob_bytes":"16777216","max_page_size":500,"snapshot_ttl_seconds":600}
+        });
+        let cursor = |page: u8| {
+            format!("cu1_{}", data_encoding::BASE32_NOPAD.encode(&[page;32]).to_ascii_lowercase())
+        };
+        let snapshot_id = format!("st1_{}", "a".repeat(52));
+        for page in 0..=20 {
+            if page == 0 || page == 20 {
+                send("/v1/info", info.clone());
+            }
+            let target = if page == 0 {
+                path.clone()
+            } else {
+                format!("{path}&snapshot_id={snapshot_id}&cursor={}", cursor(page))
+            };
+            let start = u32::from(page) * 500;
+            let end = (start + 500).min(10_001);
+            let ids: Vec<_> = (start..end).map(record_id).collect();
+            send(&target, serde_json::json!({
+                "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
+                "knowledge_id":knowledge.to_string(),"genesis_record_id":response_genesis,
+                "scope":"public","mode":"metadata","snapshot_id":snapshot_id,
+                "expires_at":"2099-12-10T10:10:00.000Z","record_ids":ids,
+                "next_cursor":(page < 20).then(|| cursor(page + 1)),"listing_complete":page == 20
+            }));
+        }
+    });
+    let raw = success(source_cli(&data, "source-save-listing", &options));
+    let partial: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(partial["outcome"], "listing_partial");
+    assert_eq!(partial["listing_complete"], false);
+    assert_eq!(partial["record_id_count"], 10_000);
+    assert!(partial.get("record_ids").is_none());
+    assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
+
+    let raw = success(source_cli(&data, "source-save-listing", &options));
+    let complete: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(complete["outcome"], "listing_saved");
+    let ids = complete["record_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 10_001);
+    assert_eq!(ids[0], record_id(0));
+    assert_eq!(ids[10_000], record_id(10_000));
     server.join().unwrap();
 }
 
@@ -433,7 +596,8 @@ fn source_registration_upgrades_schema_39_only_on_commit() {
     assert!(writer.insert(&record("genesis")).unwrap());
     writer.finish().unwrap();
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE replication_listings; DROP TABLE replication_sources; PRAGMA user_version=39;
+    conn.execute_batch("DROP TABLE replication_listing_pages; DROP TABLE replication_listing_progress;
+        DROP TABLE replication_listings; DROP TABLE replication_sources; PRAGMA user_version=39;
         CREATE TRIGGER reject_source_history BEFORE INSERT ON history
         WHEN NEW.reason LIKE 'source_registered_local_only:%' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
     drop(conn);
