@@ -1049,9 +1049,9 @@ fn relay_info(max_blob_bytes: u64, receipts: bool, staged_upload: bool) -> Strin
         features.push("receipt_status");
     }
     serde_json::json!({
-        "api_version": "lngnb-http-1",
+        "api_version": crate::replication::info::API_VERSION,
         "record_profiles": [crate::record::PROFILE],
-        "validation_rules": "lngnb-validation-1",
+        "validation_rules": crate::replication::info::VALIDATION_RULES,
         "features": features,
         "limits": {
             "max_record_bytes": crate::cbor::MAX_RECORD.to_string(),

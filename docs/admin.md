@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録・照会・接続確認する | `admin source-register` / `source-show` / `source-probe` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録・照会・確認する | `admin source-register` / `source-show` / `source-probe` / `source-info` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -102,6 +102,7 @@
 ./target/release/lngnb admin source-register --data-dir /path/to/data --name library --url https://relay.example/library
 ./target/release/lngnb admin source-show --data-dir /path/to/data --name library
 ./target/release/lngnb admin source-probe --data-dir /path/to/data --name library
+./target/release/lngnb admin source-info --data-dir /path/to/data --name library
 ```
 
 出力はローカル管理用のJSONです。`registered` は新規登録、`unchanged` は同じ名前と設定の再実行、`saved` は照会を示します。同じ名前の別設定は拒否します。未登録・排他競合・名前の競合では終了1、入力不正では終了2です。保存・照会時のSQLiteやI/Oのエラーでは終了3を返し、保存結果は `source-show` で確認できます。登録はネットワーク接続、pin採用、複製開始から独立しています。
@@ -109,6 +110,8 @@
 新しく初期化する領域はschema 40です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
 
 `source-probe` は接続のたびに登録名を解決し、許可済みの数値IPとポートへ直接接続します。HTTPSでは登録ホスト名またはIPに対して、TLS 1.3の証明書を照合します。内部リレーのCAが必要な場合は `--ca-file PEM` を明示します。DNS解決からTLSの完了までの既定期限は10秒です。`connected` はTCP接続と、HTTPSの場合のTLS検証の成功を表します。HTTP要求は送らず、互換性確認、同期、保存設定の変更は行いません。
+
+`source-info` は同じ接続条件で、登録した基底パスの `/v1/info` を取得します。API版、検証規則版、Recordプロファイル、`pull_listing` と四つの配布上限を照合します。成功時の `compatible` と `limits` は、その応答で確認した同期元の能力と公表上限を表します。同期の実行は別操作です。応答不適合や互換性の不一致は終了1となり、応答が65,536 bytesまたはJSONの深さ16を超える場合は `policy_limit` を表示します。HTTPSで追加CAが必要な場合は `--ca-file PEM` を指定できます。
 
 ## Restricted投稿トークンの管理
 

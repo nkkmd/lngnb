@@ -107,6 +107,88 @@ fn source_probe_connects_to_the_saved_endpoint_without_sending_http() {
 }
 
 #[test]
+fn source_info_uses_saved_authority_and_base_path_and_stops_at_redirects() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    success(source_cli(
+        &data,
+        "source-register",
+        &[
+            "--url",
+            &format!("http://localhost:{}/library", peer.port()),
+            "--allow-loopback-ip",
+            "127.0.0.1",
+        ],
+    ));
+    let before = snapshot(&data);
+    let server = std::thread::spawn(move || {
+        for reply in [
+            {
+                let body = serde_json::json!({
+                    "api_version": "lngnb-http-1",
+                    "validation_rules": "lngnb-validation-1",
+                    "record_profiles": [lngnb::record::PROFILE],
+                    "features": ["pull_listing"],
+                    "limits": {"max_record_bytes": "2097152", "max_blob_bytes": "0", "max_page_size": 125, "snapshot_ttl_seconds": 45},
+                    "extra": "peer-data",
+                }).to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            },
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://localhost:{}/different\r\nContent-Length: 0\r\n\r\n",
+                peer.port()
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = String::new();
+            let mut reader = BufReader::new(&mut stream);
+            loop {
+                let previous = request.len();
+                assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+                if &request[previous..] == "\r\n" {
+                    break;
+                }
+            }
+            assert!(request.starts_with("GET /library/v1/info HTTP/1.1\r\n"));
+            assert!(request.contains(&format!("\r\nHost: localhost:{}\r\n", peer.port())));
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        listener
+    });
+    let report = success(source_cli(&data, "source-info", &[]));
+    let value: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(value["outcome"], "compatible");
+    assert_eq!(value["limits"]["max_page_size"], 125);
+    assert_eq!(value["limits"]["max_blob_bytes"], "0");
+    assert!(!report.contains("peer-data"));
+    let redirect = source_cli(&data, "source-info", &[]);
+    assert!(String::from_utf8_lossy(&redirect.stderr).contains("HTTP 307"));
+    reject(redirect, 1);
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(snapshot(&data), before);
+}
+
+#[test]
 fn source_registration_is_local_exact_and_idempotent() {
     let temp = Temp::new();
     let data = temp.data();

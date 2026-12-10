@@ -7,6 +7,8 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+pub mod info;
+#[cfg(target_os = "linux")]
 pub mod transport;
 
 /// 同期元一件のorigin・API基底パス・個別の接続許可。
@@ -72,27 +74,27 @@ impl SourceEndpoint {
         self.tls
     }
 
-    pub(crate) fn canonical_base_url(&self) -> String {
-        let (scheme, default_port) = if self.tls {
-            ("https", 443)
-        } else {
-            ("http", 80)
-        };
+    fn authority(&self) -> String {
+        let default_port = if self.tls { 443 } else { 80 };
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
             self.host.clone()
         };
-        let port = if self.port == default_port {
-            String::new()
+        if self.port == default_port {
+            host
         } else {
-            format!(":{}", self.port)
-        };
+            format!("{host}:{}", self.port)
+        }
+    }
+
+    pub(crate) fn canonical_base_url(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
         let path = self
             .api_base_path
             .strip_suffix("/v1")
             .expect("checked API path");
-        format!("{scheme}://{host}{port}{path}")
+        format!("{scheme}://{}{path}", self.authority())
     }
 
     pub(crate) fn permitted_ips(&self) -> impl Iterator<Item = IpAddr> + '_ {
