@@ -1,9 +1,19 @@
 //! 管理者が明示した同期範囲の確定一覧を保存する。
 
 use super::*;
-use crate::{record::PROFILE, replication::listing::Observation};
+use crate::{
+    record::PROFILE,
+    replication::{
+        info,
+        listing::{self, CheckedPage, Position, Requests, Selection},
+        transport::Timeouts,
+    },
+};
+use rusqlite::ToSql;
+use std::collections::HashSet;
 
 const MAX_LISTINGS: u32 = 1024;
+const MAX_RETAINED_IDS: usize = 100_000;
 pub(super) const SCHEMA: &str = "
 CREATE TABLE replication_listings (
  source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
@@ -15,20 +25,203 @@ CREATE TABLE replication_listings (
  snapshot TEXT NOT NULL CHECK(length(snapshot)=56),
  expires_at TEXT NOT NULL CHECK(length(expires_at)=24),
  observed_at TEXT NOT NULL CHECK(length(observed_at)=24),
- record_ids BLOB NOT NULL CHECK(length(record_ids)<=320000 AND length(record_ids)%32=0),
+ record_ids BLOB NOT NULL CHECK(length(record_ids)<=3200000 AND length(record_ids)%32=0),
  PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
 ) STRICT;";
 
+pub(super) const PROGRESS_SCHEMA: &str = "
+CREATE TABLE replication_listing_progress (
+ id INTEGER PRIMARY KEY,
+ source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+ profile TEXT NOT NULL,
+ knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+ genesis BLOB NOT NULL CHECK(length(genesis)=32),
+ scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+ mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+ snapshot TEXT NOT NULL CHECK(length(snapshot)=56),
+ expires_at TEXT NOT NULL CHECK(length(expires_at)=24),
+ started_at TEXT NOT NULL CHECK(length(started_at)=24),
+ page_size INTEGER NOT NULL CHECK(page_size BETWEEN 1 AND 500),
+ UNIQUE(source_generation,profile,knowledge,genesis,scope,mode)
+) STRICT;
+CREATE TABLE replication_listing_pages (
+ progress INTEGER NOT NULL REFERENCES replication_listing_progress(id) ON DELETE CASCADE,
+ offset INTEGER NOT NULL CHECK(offset BETWEEN 0 AND 99999),
+ cursor TEXT NOT NULL CHECK(length(cursor)=56),
+ ids BLOB NOT NULL CHECK(length(ids) BETWEEN 32 AND 16000 AND length(ids)%32=0),
+ PRIMARY KEY(progress,offset),
+ UNIQUE(progress,cursor)
+) STRICT;";
+
 pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
-    let present: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replication_listings')",
-        [],
-        |row| row.get(0),
-    )?;
-    if present != (version == SCHEMA_VERSION) {
-        return Err(StorageError::Corrupt);
+    for (table, supported_since) in [
+        ("replication_listings", COMPLETE_LISTING_SCHEMA_VERSION),
+        ("replication_listing_progress", SCHEMA_VERSION),
+        ("replication_listing_pages", SCHEMA_VERSION),
+    ] {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if present != (version >= supported_since) {
+            return Err(StorageError::Corrupt);
+        }
     }
     Ok(())
+}
+
+fn upgrade(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    if version == COMPLETE_LISTING_SCHEMA_VERSION {
+        tx.execute_batch("ALTER TABLE replication_listings RENAME TO replication_listings_41;")?;
+    }
+    tx.execute_batch(SCHEMA)?;
+    if version == COMPLETE_LISTING_SCHEMA_VERSION {
+        tx.execute_batch(
+            "INSERT INTO replication_listings SELECT * FROM replication_listings_41;
+             DROP TABLE replication_listings_41;",
+        )?;
+    }
+    tx.execute_batch(PROGRESS_SCHEMA)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+pub enum ListingOutcome {
+    Complete(Vec<Id>),
+    Partial { count: usize, expires_at: String },
+}
+
+pub enum ListingRunError {
+    Storage(StorageError),
+    Remote(info::Error),
+}
+
+impl From<StorageError> for ListingRunError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<info::Error> for ListingRunError {
+    fn from(error: info::Error) -> Self {
+        Self::Remote(error)
+    }
+}
+
+struct ScopeKey {
+    source_generation: i64,
+    selection: Selection,
+    scope: &'static str,
+    mode: &'static str,
+}
+
+impl ScopeKey {
+    fn params(&self) -> [&dyn ToSql; 6] {
+        [
+            &self.source_generation,
+            &PROFILE,
+            &self.selection.knowledge.bytes,
+            &self.selection.genesis.bytes,
+            &self.scope,
+            &self.mode,
+        ]
+    }
+}
+
+struct Progress {
+    key: i64,
+    page_size: usize,
+    started_at: String,
+    position: Position,
+    ids: Vec<Id>,
+    cursors: HashSet<String>,
+}
+
+fn clock(conn: &Connection) -> Result<String> {
+    Ok(
+        conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+fn progress_key(conn: &Connection, key: &ScopeKey) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM replication_listing_progress WHERE source_generation=?1 AND profile=?2
+             AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6",
+            key.params(),
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn load_progress(conn: &Connection, key: i64) -> Result<Progress> {
+    let (snapshot, expiry, started_at, page_size): (String, String, String, usize) = conn
+        .query_row(
+            "SELECT snapshot,expires_at,started_at,page_size FROM replication_listing_progress
+             WHERE id=?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    if super::listing::parse_token(&snapshot, "st1_").is_none()
+        || !listing::valid_expiry(&expiry)
+        || !listing::valid_expiry(&started_at)
+        || started_at >= expiry
+        || !(1..=listing::MAX_PAGE_SIZE).contains(&page_size)
+    {
+        return Err(StorageError::Corrupt);
+    }
+    let mut statement = conn.prepare(
+        "SELECT offset,cursor,ids FROM replication_listing_pages WHERE progress=?1 ORDER BY offset",
+    )?;
+    let mut rows = statement.query([key])?;
+    let mut ids: Vec<Id> = Vec::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = String::new();
+    while let Some(row) = rows.next()? {
+        let offset: usize = row.get(0)?;
+        cursor = row.get(1)?;
+        let bytes: Vec<u8> = row.get(2)?;
+        if offset != ids.len()
+            || bytes.is_empty()
+            || bytes.len() > page_size * 32
+            || super::listing::parse_token(&cursor, "cu1_").is_none()
+            || !cursors.insert(cursor.clone())
+            || ids.len() + bytes.len() / 32 > MAX_RETAINED_IDS
+        {
+            return Err(StorageError::Corrupt);
+        }
+        for chunk in bytes.chunks(32) {
+            let bytes = chunk.try_into().map_err(|_| StorageError::Corrupt)?;
+            if ids.last().is_some_and(|id| id.bytes >= bytes) {
+                return Err(StorageError::Corrupt);
+            }
+            ids.push(Id {
+                kind: Kind::Record,
+                bytes,
+            });
+        }
+    }
+    if ids.is_empty() {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(Progress {
+        key,
+        page_size,
+        started_at,
+        position: Position {
+            snapshot,
+            expiry,
+            cursor,
+        },
+        ids,
+        cursors,
+    })
 }
 
 impl RecordStore {
@@ -48,34 +241,229 @@ impl RecordStore {
         source_registry::load(&self.conn, name)
     }
 
-    /// 全ページの照合結果を一つのトランザクションで確定する。
-    pub fn save_source_listing(&mut self, name: &SourceName, listing: &Observation) -> Result<()> {
-        let source = self
-            .source_for_listing(name)?
-            .ok_or(StorageError::Corrupt)?;
-        if source.endpoint() != &listing.endpoint {
-            return Err(StorageError::SourceNameConflict);
+    /// 停止中の排他下で、照合済みのページ境界から一覧の照合を進める。
+    pub fn run_source_listing(
+        &mut self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        selection: Selection,
+        page_size: usize,
+    ) -> std::result::Result<ListingOutcome, ListingRunError> {
+        if self.source_for_listing(source.name())?.as_ref() != Some(source) {
+            return Err(StorageError::SourceNameConflict.into());
         }
-        let ids: Vec<u8> = listing.ids.iter().flat_map(|id| id.bytes).collect();
+        let key = ScopeKey {
+            source_generation: self
+                .conn
+                .query_row(
+                    "SELECT generation FROM replication_sources WHERE name=?1",
+                    [source.name().as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(StorageError::from)?,
+            selection,
+            scope: selection.scope.as_str(),
+            mode: selection.mode.as_str(),
+        };
+        let version = source_registry::schema_version(&self.conn)?;
+        let mut requests = Requests::start(
+            source.endpoint(),
+            ca,
+            Timeouts::default(),
+            selection,
+            page_size,
+        )?;
+        let mut progress = None;
+        if version == SCHEMA_VERSION {
+            if let Some(id) = progress_key(&self.conn, &key)? {
+                match load_progress(&self.conn, id) {
+                    Ok(saved) => progress = Some(saved),
+                    Err(StorageError::Corrupt) => self.discard_listing_progress(id)?,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        let mut seen_this_job = 0;
+        let mut restarted_after_conflict = false;
+        loop {
+            let now = clock(&self.conn)?;
+            if progress.as_ref().is_some_and(|saved| {
+                now >= saved.position.expiry
+                    || now < saved.started_at
+                    || saved.page_size > requests.max_page_size
+            }) {
+                let saved = progress.take().expect("checked progress");
+                self.discard_listing_progress(saved.key)?;
+            }
+            let size = progress
+                .as_ref()
+                .map_or(requests.page_size, |saved| saved.page_size);
+            if seen_this_job + size > listing::MAX_IDS || requests.budget_reached() {
+                return partial(progress.as_ref());
+            }
+            let after = progress.as_ref().map(|saved| &saved.position);
+            let previous = progress
+                .as_ref()
+                .and_then(|saved| saved.ids.last())
+                .map(|id| id.bytes);
+            let page = match requests.page(size, after, previous) {
+                Ok(page) => page,
+                Err(info::Error::HttpStatus(409)) if progress.is_some() => {
+                    let saved = progress.take().expect("checked progress");
+                    self.discard_listing_progress(saved.key)?;
+                    if restarted_after_conflict {
+                        return Err(info::Error::HttpStatus(409).into());
+                    }
+                    restarted_after_conflict = true;
+                    continue;
+                }
+                Err(info::Error::Transport(_) | info::Error::PolicyLimit)
+                    if requests.budget_reached() && progress.is_some() =>
+                {
+                    return partial(progress.as_ref());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            seen_this_job += page.ids.len();
+            let now = clock(&self.conn)?;
+            if now >= page.expiry
+                || progress
+                    .as_ref()
+                    .is_some_and(|saved| now < saved.started_at)
+            {
+                if let Some(saved) = progress {
+                    self.discard_listing_progress(saved.key)?;
+                }
+                return Err(info::Error::Malformed.into());
+            }
+            let offset = progress.as_ref().map_or(0, |saved| saved.ids.len());
+            let total = offset + page.ids.len();
+            if total > MAX_RETAINED_IDS || total == MAX_RETAINED_IDS && page.next.is_some() {
+                return Err(info::Error::PolicyLimit.into());
+            }
+            if page.next.as_ref().is_some_and(|cursor| {
+                progress
+                    .as_ref()
+                    .is_some_and(|saved| saved.cursors.contains(cursor))
+            }) {
+                return Err(info::Error::Malformed.into());
+            }
+            let Some(next) = &page.next else {
+                let progress_id = progress.as_ref().map(|saved| saved.key);
+                let mut ids = progress.map_or_else(Vec::new, |saved| saved.ids);
+                ids.extend(&page.ids);
+                self.commit_listing(&key, &page, &ids, progress_id)?;
+                return Ok(ListingOutcome::Complete(ids));
+            };
+            let id =
+                self.save_listing_page(&key, &page, now.as_str(), size, progress.as_ref(), next)?;
+            let saved = progress.get_or_insert_with(|| Progress {
+                key: id,
+                page_size: size,
+                started_at: now,
+                position: Position {
+                    snapshot: page.snapshot.clone(),
+                    expiry: page.expiry.clone(),
+                    cursor: String::new(),
+                },
+                ids: Vec::new(),
+                cursors: HashSet::new(),
+            });
+            saved.position.cursor.clone_from(next);
+            saved.cursors.insert(next.clone());
+            saved.ids.extend(page.ids);
+        }
+    }
+
+    fn listing_write_capacity(&self, version: i64, bytes: usize) -> Result<()> {
+        let old_bytes: u64 = if version == COMPLETE_LISTING_SCHEMA_VERSION {
+            self.conn.query_row(
+                "SELECT coalesce(sum(length(record_ids)),0) FROM replication_listings",
+                [],
+                |row| row.get(0),
+            )?
+        } else {
+            0
+        };
         let capacity = self.capacity()?;
-        let headroom = 65536 + 2 * ids.len() as u64;
+        let headroom = 65536 + 4 * bytes as u64 + 3 * old_bytes;
         if capacity.available <= capacity.reserved_floor.saturating_add(headroom) {
             return Err(StorageError::Capacity);
         }
+        Ok(())
+    }
+
+    fn discard_listing_progress(&mut self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM replication_listing_progress WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    fn save_listing_page(
+        &mut self,
+        key: &ScopeKey,
+        page: &CheckedPage,
+        now: &str,
+        size: usize,
+        saved: Option<&Progress>,
+        next: &str,
+    ) -> Result<i64> {
+        let bytes: Vec<u8> = page.ids.iter().flat_map(|id| id.bytes).collect();
         let version = source_registry::schema_version(&self.conn)?;
-        let selection = listing.selection;
-        let scope = selection.scope.as_str();
-        let mode = selection.mode.as_str();
+        self.listing_write_capacity(version, bytes.len())?;
+        let offset = saved.map_or(0, |saved| saved.ids.len());
         let tx = self.conn.transaction()?;
-        if version == REGISTRY_SCHEMA_VERSION {
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
-        let source_generation: i64 = tx.query_row(
-            "SELECT generation FROM replication_sources WHERE name=?1",
-            [name.as_str()],
-            |row| row.get(0),
+        upgrade(&tx, version)?;
+        let id = if let Some(saved) = saved {
+            saved.key
+        } else {
+            let count: u32 = tx.query_row(
+                "SELECT count(*) FROM (SELECT 1 FROM replication_listing_progress LIMIT ?1)",
+                [MAX_LISTINGS],
+                |row| row.get(0),
+            )?;
+            if count >= MAX_LISTINGS {
+                return Err(StorageError::BudgetExceeded);
+            }
+            tx.execute(
+                "INSERT INTO replication_listing_progress
+                 (source_generation,profile,knowledge,genesis,scope,mode,snapshot,expires_at,started_at,page_size)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    key.source_generation,
+                    PROFILE,
+                    key.selection.knowledge.bytes,
+                    key.selection.genesis.bytes,
+                    key.scope,
+                    key.mode,
+                    page.snapshot,
+                    page.expiry,
+                    now,
+                    size,
+                ],
+            )?;
+            tx.last_insert_rowid()
+        };
+        tx.execute(
+            "INSERT INTO replication_listing_pages(progress,offset,cursor,ids) VALUES(?1,?2,?3,?4)",
+            params![id, offset, next, bytes],
         )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn commit_listing(
+        &mut self,
+        key: &ScopeKey,
+        page: &CheckedPage,
+        ids: &[Id],
+        progress_id: Option<i64>,
+    ) -> Result<()> {
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.bytes).collect();
+        let version = source_registry::schema_version(&self.conn)?;
+        self.listing_write_capacity(version, bytes.len())?;
+        let tx = self.conn.transaction()?;
+        upgrade(&tx, version)?;
         let count: u32 = tx.query_row(
             "SELECT count(*) FROM (SELECT 1 FROM replication_listings LIMIT ?1)",
             [MAX_LISTINGS],
@@ -92,22 +480,35 @@ impl RecordStore {
                  snapshot=excluded.snapshot, expires_at=excluded.expires_at,
                  observed_at=excluded.observed_at, record_ids=excluded.record_ids",
             params![
-                source_generation,
+                key.source_generation,
                 PROFILE,
-                &selection.knowledge.bytes,
-                &selection.genesis.bytes,
-                scope,
-                mode,
-                listing.snapshot,
-                listing.expiry,
-                ids,
+                &key.selection.knowledge.bytes,
+                &key.selection.genesis.bytes,
+                key.scope,
+                key.mode,
+                page.snapshot,
+                page.expiry,
+                bytes,
                 count < MAX_LISTINGS,
             ],
         )?;
         if changed != 1 {
             return Err(StorageError::BudgetExceeded);
         }
+        if let Some(id) = progress_id {
+            tx.execute("DELETE FROM replication_listing_progress WHERE id=?1", [id])?;
+        }
         tx.commit()?;
         Ok(())
+    }
+}
+
+fn partial(progress: Option<&Progress>) -> std::result::Result<ListingOutcome, ListingRunError> {
+    match progress {
+        Some(saved) => Ok(ListingOutcome::Partial {
+            count: saved.ids.len(),
+            expires_at: saved.position.expiry.clone(),
+        }),
+        None => Err(info::Error::PolicyLimit.into()),
     }
 }

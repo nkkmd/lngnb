@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_IDS: usize = 10_000;
+pub(crate) const MAX_IDS: usize = 10_000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const JOB_TIME: Duration = Duration::from_secs(60);
 pub const MAX_PAGE_SIZE: usize = crate::storage::listing::MAX_PAGE_SIZE;
@@ -77,20 +77,6 @@ pub struct Selection {
     pub mode: Mode,
 }
 
-pub struct Observation {
-    pub(crate) endpoint: SourceEndpoint,
-    pub(crate) selection: Selection,
-    pub(crate) snapshot: String,
-    pub(crate) expiry: String,
-    pub(crate) ids: Vec<Id>,
-}
-
-impl Observation {
-    pub fn ids(&self) -> &[Id] {
-        &self.ids
-    }
-}
-
 pub fn fetch(
     source: &SourceEndpoint,
     ca: Option<&Path>,
@@ -98,81 +84,137 @@ pub fn fetch(
     selection: Selection,
     page_size: usize,
 ) -> Result<Vec<Id>, Error> {
-    Ok(observe(source, ca, timeouts, selection, page_size)?.ids)
-}
-
-pub fn observe(
-    source: &SourceEndpoint,
-    ca: Option<&Path>,
-    timeouts: Timeouts,
-    selection: Selection,
-    page_size: usize,
-) -> Result<Observation, Error> {
-    if selection.knowledge.kind != Kind::Knowledge
-        || selection.genesis.kind != Kind::Record
-        || !(1..=MAX_PAGE_SIZE).contains(&page_size)
-    {
-        return Err(Error::Malformed);
-    }
-    let deadline = Instant::now() + JOB_TIME.min(timeouts.total);
-    let (root, mut total_bytes) = request(source, ca, timeouts, deadline, "info", MAX_BYTES)?;
-    let offered = info::check_info(&root)?;
-    let page_size = page_size.min(offered.max_page_size as usize);
-    let base = format!(
-        "knowledge/{}/records?genesis_id={}&scope={}&mode={}&page_size={page_size}",
-        selection.knowledge,
-        selection.genesis,
-        selection.scope.as_str(),
-        selection.mode.as_str(),
-    );
-
+    let mut requests = Requests::start(source, ca, timeouts, selection, page_size)?;
+    let page_size = requests.page_size;
     let mut ids: Vec<Id> = Vec::new();
-    let mut snapshot = None;
-    let mut expiry = None;
+    let mut after: Option<Position> = None;
     let mut cursors = HashSet::new();
-    let mut route = base.clone();
     loop {
-        let (root, bytes) = request(
-            source,
-            ca,
-            timeouts,
-            deadline,
-            &route,
-            MAX_BYTES - total_bytes,
-        )?;
-        total_bytes += bytes;
-        let page = Page::check(&root, selection, page_size, ids.last().map(|id| id.bytes))?;
-        if snapshot
-            .as_deref()
-            .is_some_and(|value| value != page.snapshot)
-            || expiry.as_deref().is_some_and(|value| value != page.expiry)
-        {
-            return Err(Error::Malformed);
-        }
+        let page = requests.page(page_size, after.as_ref(), ids.last().map(|id| id.bytes))?;
         if ids.len() + page.ids.len() > MAX_IDS {
             return Err(Error::PolicyLimit);
         }
         ids.extend(page.ids);
-        remaining(deadline)?;
         let Some(next) = page.next else {
-            return Ok(Observation {
-                endpoint: source.clone(),
-                selection,
-                snapshot: page.snapshot.to_owned(),
-                expiry: page.expiry.to_owned(),
-                ids,
-            });
+            return Ok(ids);
         };
-        if ids.len() == MAX_IDS || total_bytes == MAX_BYTES {
+        if ids.len() == MAX_IDS {
             return Err(Error::PolicyLimit);
         }
-        if !cursors.insert(next.to_owned()) {
+        if !cursors.insert(next.clone()) {
             return Err(Error::Malformed);
         }
-        snapshot.get_or_insert_with(|| page.snapshot.to_owned());
-        expiry.get_or_insert_with(|| page.expiry.to_owned());
-        route.clear();
-        write!(route, "{base}&snapshot_id={}&cursor={next}", page.snapshot).expect("String write");
+        after = Some(Position {
+            snapshot: page.snapshot,
+            expiry: page.expiry,
+            cursor: next,
+        });
+    }
+}
+
+pub(crate) struct Position {
+    pub snapshot: String,
+    pub expiry: String,
+    pub cursor: String,
+}
+
+pub(crate) struct CheckedPage {
+    pub snapshot: String,
+    pub expiry: String,
+    pub ids: Vec<Id>,
+    pub next: Option<String>,
+}
+
+pub(crate) struct Requests<'a> {
+    source: &'a SourceEndpoint,
+    ca: Option<&'a Path>,
+    timeouts: Timeouts,
+    selection: Selection,
+    deadline: Instant,
+    total_bytes: usize,
+    pub page_size: usize,
+    pub max_page_size: usize,
+}
+
+impl<'a> Requests<'a> {
+    pub(crate) fn start(
+        source: &'a SourceEndpoint,
+        ca: Option<&'a Path>,
+        timeouts: Timeouts,
+        selection: Selection,
+        page_size: usize,
+    ) -> Result<Self, Error> {
+        if selection.knowledge.kind != Kind::Knowledge
+            || selection.genesis.kind != Kind::Record
+            || !(1..=MAX_PAGE_SIZE).contains(&page_size)
+        {
+            return Err(Error::Malformed);
+        }
+        let deadline = Instant::now() + JOB_TIME.min(timeouts.total);
+        let (root, total_bytes) = request(source, ca, timeouts, deadline, "info", MAX_BYTES)?;
+        let max_page_size = info::check_info(&root)?.max_page_size as usize;
+        Ok(Self {
+            source,
+            ca,
+            timeouts,
+            selection,
+            deadline,
+            total_bytes,
+            page_size: page_size.min(max_page_size),
+            max_page_size,
+        })
+    }
+
+    pub(crate) fn budget_reached(&self) -> bool {
+        self.total_bytes > MAX_BYTES - 65536 || Instant::now() >= self.deadline
+    }
+
+    pub(crate) fn page(
+        &mut self,
+        page_size: usize,
+        after: Option<&Position>,
+        previous: Option<[u8; 32]>,
+    ) -> Result<CheckedPage, Error> {
+        let selection = self.selection;
+        let mut route = format!(
+            "knowledge/{}/records?genesis_id={}&scope={}&mode={}&page_size={page_size}",
+            selection.knowledge,
+            selection.genesis,
+            selection.scope.as_str(),
+            selection.mode.as_str(),
+        );
+        if let Some(after) = after {
+            write!(
+                route,
+                "&snapshot_id={}&cursor={}",
+                after.snapshot, after.cursor
+            )
+            .expect("String write");
+        }
+        if self.total_bytes == MAX_BYTES {
+            return Err(Error::PolicyLimit);
+        }
+        let (root, bytes) = request(
+            self.source,
+            self.ca,
+            self.timeouts,
+            self.deadline,
+            &route,
+            MAX_BYTES - self.total_bytes,
+        )?;
+        self.total_bytes += bytes;
+        let page = Page::check(&root, selection, page_size, previous)?;
+        if after.is_some_and(|after| after.snapshot != page.snapshot || after.expiry != page.expiry)
+        {
+            return Err(Error::Malformed);
+        }
+        remaining(self.deadline)?;
+        Ok(CheckedPage {
+            snapshot: page.snapshot.to_owned(),
+            expiry: page.expiry.to_owned(),
+            ids: page.ids,
+            next: page.next.map(str::to_owned),
+        })
     }
 }
 
@@ -279,7 +321,7 @@ impl<'a> Page<'a> {
     }
 }
 
-fn valid_expiry(value: &str) -> bool {
+pub(crate) fn valid_expiry(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 24
         || !bytes
