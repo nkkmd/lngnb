@@ -92,7 +92,7 @@ impl SourceRegistration {
             return Err(StorageError::CleanupPending);
         }
         let version = schema_version(&store.conn)?;
-        if version == SCHEMA_VERSION {
+        if version >= REGISTRY_SCHEMA_VERSION {
             if let Some(existing) = load(&store.conn, &self.name)? {
                 return if *self == existing {
                     Ok(false)
@@ -116,7 +116,7 @@ impl SourceRegistration {
         let tx = store.conn.transaction()?;
         if version == PRE_REGISTRY_SCHEMA_VERSION {
             tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.pragma_update(None, "user_version", REGISTRY_SCHEMA_VERSION)?;
         }
         let url = self.url();
         let permitted = self.encoded_ips();
@@ -151,7 +151,7 @@ impl SourceRegistration {
     }
 }
 
-fn schema_version(conn: &Connection) -> Result<i64> {
+pub(super) fn schema_version(conn: &Connection) -> Result<i64> {
     Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
@@ -160,7 +160,7 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='replication_sources')",
         [], |row| row.get(0),
     )?;
-    if present != (version == SCHEMA_VERSION) {
+    if present != (version >= REGISTRY_SCHEMA_VERSION) {
         return Err(StorageError::Corrupt);
     }
     Ok(())
@@ -178,7 +178,7 @@ fn reason(name: &SourceName, url: &str, ips: &str) -> String {
     )
 }
 
-fn load(conn: &Connection, name: &SourceName) -> Result<Option<SourceRegistration>> {
+pub(super) fn load(conn: &Connection, name: &SourceName) -> Result<Option<SourceRegistration>> {
     let row: Option<(String, String, Option<String>)> = conn
         .query_row(
             "SELECT s.url,s.permitted,h.reason FROM replication_sources s

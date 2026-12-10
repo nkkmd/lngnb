@@ -20,7 +20,8 @@ mod get_rate;
 pub const MAX_GET_RATE: u16 = 4096;
 pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 40;
+pub const SCHEMA_VERSION: i64 = 41;
+const REGISTRY_SCHEMA_VERSION: i64 = 40;
 const PRE_REGISTRY_SCHEMA_VERSION: i64 = 39;
 const DB: &str = "database.sqlite";
 const SCHEMA: &str = "
@@ -729,10 +730,14 @@ fn connection(fd: &OwnedFd, readonly: bool) -> Result<Connection> {
 }
 fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if !matches!(version, PRE_REGISTRY_SCHEMA_VERSION | SCHEMA_VERSION) {
+    if !matches!(
+        version,
+        PRE_REGISTRY_SCHEMA_VERSION | REGISTRY_SCHEMA_VERSION | SCHEMA_VERSION
+    ) {
         return Err(StorageError::UnsupportedFormat);
     }
     source_registry::check_schema(conn, version)?;
+    source_listing::check_schema(conn, version)?;
     admin_config::load(conn)?;
     blobs::validate_holds(conn, budget)?;
     let (implementation, namespace, generation, state): (String, Vec<u8>, i64, String) = conn
@@ -883,6 +888,7 @@ pub struct RecordStore {
 mod admin_config;
 pub mod admin_transport;
 pub mod management;
+mod source_listing;
 mod source_registry;
 pub use admin_config::AdminConfig;
 pub use source_registry::{SourceName, SourceRegistration};
@@ -923,6 +929,7 @@ impl RecordStore {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(source_registry::SCHEMA)?;
+        tx.execute_batch(source_listing::SCHEMA)?;
         let mut namespace = [0u8; 32];
         getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
         tx.execute(
