@@ -58,7 +58,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         | "source-save-listing"
         | "source-fetch-record"
         | "source-record-queue"
-        | "source-fetch-next"),
+        | "source-fetch-next"
+        | "source-fetch-parent"),
     ) = action.to_str()
     {
         return source::parse(action, rest);
@@ -604,6 +605,8 @@ pub enum Error {
     SourceListing(lngnb::replication::info::Error),
     SourceRecordNotListed,
     SourceRecordNoListing,
+    SourceChildNotStored,
+    SourceNotRequiredParent,
     SourceRecordHttp(lngnb::replication::info::Error),
     SourceRecordInvalid(lngnb::Error),
     SourceRecordScope,
@@ -677,6 +680,8 @@ impl fmt::Display for Error {
             },
             Self::SourceRecordNoListing => "指定した同期元と範囲の確定一覧が見つかりません。",
             Self::SourceRecordNotListed => "指定範囲の確定一覧にこのRecord IDがありません。",
+            Self::SourceChildNotStored => "確定一覧にある子Recordの検査可能な保存版がありません。",
+            Self::SourceNotRequiredParent => "指定した親IDは子Revisionの署名済み親またはGenesis参照ではありません。",
             Self::SourceRecordHttp(error) => match error {
                 lngnb::replication::info::Error::Transport(_) => "同期元への接続またはRecord応答の読取りに失敗しました。",
                 lngnb::replication::info::Error::HttpStatus(status) => return write!(f, "同期元からRecordを取得できません（HTTP {status}）。"),
@@ -685,7 +690,7 @@ impl fmt::Display for Error {
                 lngnb::replication::info::Error::PolicyLimit => "Record応答が上限に達しました（policy_limit）。",
             },
             Self::SourceRecordInvalid(error) => return write!(f, "受信したRecordの局所検査に失敗しました（{error}）。"),
-            Self::SourceRecordScope => "RecordのKnowledgeまたはGenesisが指定した取得範囲と一致しません。",
+            Self::SourceRecordScope => "RecordのKnowledge・Genesis・種別が指定した取得範囲と一致しません。",
             Self::SourceOutput => "同期元の操作結果の出力に失敗しました。",
             Self::TokenUnknown => "指定の投稿トークンは未知または失効済みです。",
             Self::ChangeOutput => "設定の保存・次操作への適用を確認後、結果出力に失敗しました。起動分割件数は次回起動用です。再送せず確認してください。正常停止・復旧完了の判定ではありません。",

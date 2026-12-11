@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` / `source-fetch-parent` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -145,6 +145,17 @@
 `source-fetch-next` は接続前に試行を保存します。通信障害、HTTP 408・429・5xxは5秒、30秒、120秒の待機を挟んで最大3回再試行できます。HTTP 404、検査不一致、転送上限超過、受信側の保存容量・予算不足などは手動待ちに移します。未取得IDがすべて待機中なら、通信せず `waiting_listed_records` を返します。待機状態は `source-record-queue` の `waiting_count` と上限付きの `waiting_records` に表示します。各行には試行回数、理由、最後の試行時刻と次の許可時刻（Unix秒。手動待ちはnull）が含まれます。
 
 `source-fetch-record` でIDを明示すると待機中でも1回取得できます。保存が確定したときは、その範囲の待機状態も同時に解消します。確定一覧を更新した場合は、引き続き掲載されるIDの待機状態を保持します。
+
+
+`source-fetch-parent` は同じ停止中の排他下で、確定一覧に掲載され通常保存されたRevisionの署名済み参照を照合します。`--record-id` にその子Revision、`--parent-id` に直接の親Revisionまたは署名されたGenesisを指定します。取得先は登録済みの同じ同期元で、scopeとGenesisの条件は固定Record取得と共通です。
+
+```sh
+./target/release/lngnb admin source-fetch-parent --data-dir /path/to/data --name library --knowledge-id "$KNOWLEDGE_ID" --genesis-id "$GENESIS_ID" --record-id "$CHILD_ID" --parent-id "$PARENT_ID"
+```
+
+保存済みの親はID・署名・種別・取得範囲を再検査して `parent_already_stored` を返します。未保存なら通信前に試行を保存し、受信側で同じ項目を照合して保存したときに `parent_stored` を返します。Genesisを保持している場合はRevisionの発行鍵も照合します。配布停止や取得失敗は試行に記録し、再取得は同じコマンドの明示実行で行います。一覧を更新すると新しい一覧に掲載されないIDの試行は整理されます。1回の操作で進む深さと取得件数は各1、通信期限は60秒、応答本文の上限は情報が64 KiB、Recordが2 MiB以下です。
+
+親不足の判定は受信側の既存の評価で確認できます。停止中の `data status` は再検査の集計を表示し、稼働中の `admin evaluate` はローカルの評価を確定します。親の保存成功だけでは依存評価の確定や公開許可を表しません。
 
 ## Restricted投稿トークンの管理
 

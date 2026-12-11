@@ -932,6 +932,228 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
 }
 
 #[test]
+fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() {
+    use lngnb::{
+        cbor::Value,
+        id::Kind,
+        storage::{Reason, Validation},
+    };
+    use serde_json::json;
+    use std::{io::Write, net::TcpListener};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    success(source_cli(
+        &data,
+        "source-register",
+        &[
+            "--url",
+            &format!("http://{peer}/library"),
+            "--allow-loopback-ip",
+            "127.0.0.1",
+        ],
+    ));
+
+    let fixture = fixture();
+    let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
+    let genesis = record("genesis");
+    let genesis_id = genesis.id();
+    let parent = record("revision");
+    let parent_id = parent.id();
+    // A13公開試験seed。運用の署名には使用しない。
+    let key = ed25519_dalek::SigningKey::from_bytes(
+        &unhex(fixture["seed_hex"].as_str().unwrap())
+            .try_into()
+            .unwrap(),
+    );
+    let mut body = parent.body().clone();
+    let Value::Map(fields) = &mut body else {
+        panic!()
+    };
+    fields
+        .iter_mut()
+        .find(|(name, _)| name == "parents")
+        .unwrap()
+        .1 = Value::Array(vec![Value::Bytes(parent_id.bytes.to_vec())]);
+    let child = LocalRecord::sign(body, &key).unwrap();
+    let child_id = child.id();
+    let options = [
+        "--knowledge-id",
+        &knowledge.to_string(),
+        "--genesis-id",
+        &genesis_id.to_string(),
+    ];
+    let fetch = |child: Id, parent: Id, scope: &str| {
+        let mut args = options.to_vec();
+        let (child, parent) = (child.to_string(), parent.to_string());
+        args.extend([
+            "--record-id",
+            &child,
+            "--parent-id",
+            &parent,
+            "--scope",
+            scope,
+        ]);
+        source_cli(&data, "source-fetch-parent", &args)
+    };
+    let assess = || {
+        RecordStore::open(&data, Limits::default())
+            .unwrap()
+            .evaluate(Default::default())
+            .unwrap()
+            .records
+            .into_iter()
+            .find(|record| record.record_id == child_id)
+            .unwrap()
+    };
+
+    let server = std::thread::spawn(move || {
+        let reply = |target: &str, status: &str, media: &str, body: &[u8]| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_source_request(&mut stream);
+            assert!(
+                request.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
+                "{request}"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        };
+        let json = |target: &str, body: serde_json::Value| {
+            reply(
+                target,
+                "200 OK",
+                "application/json",
+                body.to_string().as_bytes(),
+            );
+        };
+        let info = || {
+            json(
+                "/library/v1/info",
+                json!({
+                    "api_version": "lngnb-http-1", "validation_rules": "lngnb-validation-1",
+                    "record_profiles": [lngnb::record::PROFILE], "features": ["pull_listing"],
+                    "limits":{"max_record_bytes":"10000","max_blob_bytes":"16777216","max_page_size":500,"snapshot_ttl_seconds":600}
+                }),
+            )
+        };
+        let target = |id| format!("/library/v1/records/{id}?scope=public&genesis_id={genesis_id}");
+        info();
+        json(
+            &format!(
+                "/library/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode=metadata&page_size=100"
+            ),
+            json!({
+                "api_version":"lngnb-http-1", "profile_id": lngnb::record::PROFILE,
+                "knowledge_id": knowledge.to_string(), "genesis_record_id": genesis_id.to_string(),
+                "scope": "public", "mode":"metadata", "snapshot_id": format!("st1_{}", "a".repeat(52)),
+                "expires_at":"2099-12-11T00:00:00.000Z","next_cursor":null,
+                "record_ids":[child_id.to_string()], "listing_complete":true
+            }),
+        );
+        info();
+        reply(
+            &target(child_id),
+            "200 OK",
+            "application/cbor",
+            child.bytes(),
+        );
+        info();
+        reply(
+            &target(genesis_id),
+            "200 OK",
+            "application/cbor",
+            genesis.bytes(),
+        );
+        info();
+        reply(&target(parent_id), "404 Not Found", "application/cbor", &[]);
+        info();
+        reply(
+            &target(parent_id),
+            "200 OK",
+            "application/cbor",
+            genesis.bytes(),
+        );
+        info();
+        reply(
+            &target(parent_id),
+            "200 OK",
+            "application/cbor",
+            parent.bytes(),
+        );
+    });
+
+    reject(fetch(child_id, parent_id, "public"), 1);
+    success(source_cli(&data, "source-save-listing", &options));
+    reject(fetch(child_id, parent_id, "public"), 1);
+    success(source_cli(&data, "source-fetch-next", &options));
+    reject(fetch(child_id, parent_id, "untrusted"), 1);
+    reject(fetch(parent_id, genesis_id, "public"), 1);
+    reject(fetch(child_id, child_id, "public"), 1);
+
+    assert_eq!(assess().reason, Some(Reason::MissingGenesis));
+    let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();
+    assert_eq!(
+        report(fetch(child_id, genesis_id, "public"))["outcome"],
+        "parent_stored"
+    );
+    assert_eq!(assess().reason, Some(Reason::MissingParent));
+    let conn = Connection::open(data.join("database.sqlite")).unwrap();
+    let failed = |reason: &str| {
+        let row: (String, Option<i64>) = conn
+            .query_row(
+                "SELECT reason,next_at FROM replication_record_attempts WHERE record_id=?1",
+                [&parent_id.bytes],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (reason.to_owned(), None));
+        let pending = assess();
+        assert_eq!(pending.validation, Validation::Pending);
+        assert_eq!(pending.reason, Some(Reason::MissingParent));
+        assert_eq!(pending.related, Some(parent_id));
+    };
+    reject(fetch(child_id, parent_id, "public"), 1);
+    failed("http_404");
+    reject(fetch(child_id, parent_id, "public"), 1);
+    failed("record_id_mismatch");
+    assert_eq!(
+        report(fetch(child_id, parent_id, "public"))["outcome"],
+        "parent_stored"
+    );
+    server.join().unwrap();
+    let before = snapshot(&data);
+    assert_eq!(
+        report(fetch(child_id, parent_id, "public"))["outcome"],
+        "parent_already_stored"
+    );
+    assert_eq!(snapshot(&data), before);
+    assert_eq!(assess().validation, Validation::Valid);
+    for table in ["replication_record_attempts", "publication_changes"] {
+        let count: u32 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+    assert!(
+        RecordStore::open(&data, Limits::default())
+            .unwrap()
+            .saved_pin(knowledge)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn source_registration_is_local_exact_and_idempotent() {
     let temp = Temp::new();
     let data = temp.data();

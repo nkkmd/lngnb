@@ -29,6 +29,11 @@ pub(super) enum Operation {
     Probe,
     Info,
     FetchRecord(listing::Selection, Option<Id>),
+    FetchParent {
+        selection: listing::Selection,
+        child: Id,
+        parent: Id,
+    },
     Records {
         selection: listing::Selection,
         page_size: usize,
@@ -43,9 +48,11 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let records = save || command == "source-records";
     let fetch = command == "source-fetch-record";
     let next = command == "source-fetch-next";
+    let parent = command == "source-fetch-parent";
     let queue = command == "source-record-queue";
-    let contact = records || fetch || next || matches!(command, "source-probe" | "source-info");
-    let selected = records || fetch || next || queue;
+    let contact =
+        records || fetch || next || parent || matches!(command, "source-probe" | "source-info");
+    let selected = records || fetch || next || parent || queue;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
@@ -53,6 +60,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let (mut data, mut name, mut url) = (None, None, None);
     let mut ca = None;
     let mut record_id = None;
+    let mut parent_id = None;
     let mut queue_limit = None;
     let (mut knowledge, mut genesis, mut scope, mut mode, mut page_size) =
         (None, None, None, None, None);
@@ -89,8 +97,14 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .map_err(|_| usage())?,
                 );
             }
-            Some("--record-id") if fetch && record_id.is_none() => {
+            Some("--record-id") if (fetch || parent) && record_id.is_none() => {
                 record_id = Some(
+                    Id::parse(Kind::Record, value.to_str().ok_or_else(usage)?)
+                        .map_err(|_| usage())?,
+                );
+            }
+            Some("--parent-id") if parent && parent_id.is_none() => {
+                parent_id = Some(
                     Id::parse(Kind::Record, value.to_str().ok_or_else(usage)?)
                         .map_err(|_| usage())?,
                 );
@@ -177,6 +191,11 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                     Operation::FetchRecord(selection()?, Some(record_id.ok_or_else(usage)?))
                 }
                 "source-fetch-next" => Operation::FetchRecord(selection()?, None),
+                "source-fetch-parent" => Operation::FetchParent {
+                    selection: selection()?,
+                    child: record_id.ok_or_else(usage)?,
+                    parent: parent_id.ok_or_else(usage)?,
+                },
                 _ => Operation::Probe,
             },
         }
@@ -248,7 +267,9 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
         } => {
             let mut store = if matches!(
                 operation,
-                Operation::Records { save: true, .. } | Operation::FetchRecord(..)
+                Operation::Records { save: true, .. }
+                    | Operation::FetchRecord(..)
+                    | Operation::FetchParent { .. }
             ) {
                 Some(RecordStore::open(path, Default::default()).map_err(Error::Source)?)
             } else {
@@ -343,20 +364,7 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                             .map(|outcome| NextListedRecordOutcome::Fetched(id, outcome)),
                         None => store.fetch_next_listed_record(&source, ca.as_deref(), selection),
                     }
-                    .map_err(|error| match error {
-                        ListedRecordError::NotListed => Error::SourceRecordNotListed,
-                        ListedRecordError::NoListing => Error::SourceRecordNoListing,
-                        ListedRecordError::Storage(error) => Error::Source(error),
-                        ListedRecordError::Remote(remote_record::Error::Remote(error)) => {
-                            Error::SourceRecordHttp(error)
-                        }
-                        ListedRecordError::Remote(remote_record::Error::Record(error)) => {
-                            Error::SourceRecordInvalid(error)
-                        }
-                        ListedRecordError::Remote(remote_record::Error::ScopeMismatch) => {
-                            Error::SourceRecordScope
-                        }
-                    })?;
+                    .map_err(fetch_error)?;
                     let mut report = serde_json::json!({
                         "outcome": "no_missing_listed_records",
                         "name": source.name().as_str(),
@@ -381,6 +389,36 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                         NextListedRecordOutcome::Empty => {}
                     }
                     report
+                }
+                Operation::FetchParent {
+                    selection,
+                    child,
+                    parent,
+                } => {
+                    let outcome = store
+                        .take()
+                        .expect("fetch uses stopped storage")
+                        .fetch_listed_record_parent(
+                            &source,
+                            ca.as_deref(),
+                            selection,
+                            child,
+                            parent,
+                        )
+                        .map_err(fetch_error)?;
+                    serde_json::json!({
+                        "outcome": match outcome {
+                            ListedRecordOutcome::Stored => "parent_stored",
+                            ListedRecordOutcome::AlreadyStored => "parent_already_stored",
+                        },
+                        "name": source.name().as_str(),
+                        "knowledge_id": selection.knowledge.to_string(),
+                        "genesis_record_id": selection.genesis.to_string(),
+                        "scope": selection.scope.as_str(),
+                        "mode": selection.mode.as_str(),
+                        "record_id": child.to_string(),
+                        "parent_record_id": parent.to_string(),
+                    })
                 }
                 Operation::Probe => {
                     let connection =
@@ -411,4 +449,21 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
     writeln!(output, "{report}")
         .and_then(|()| output.flush())
         .map_err(|_| Error::SourceOutput)
+}
+
+fn fetch_error(error: ListedRecordError) -> Error {
+    match error {
+        ListedRecordError::NotListed => Error::SourceRecordNotListed,
+        ListedRecordError::NoListing => Error::SourceRecordNoListing,
+        ListedRecordError::ChildNotStored => Error::SourceChildNotStored,
+        ListedRecordError::NotRequiredParent => Error::SourceNotRequiredParent,
+        ListedRecordError::Storage(error) => Error::Source(error),
+        ListedRecordError::Remote(remote_record::Error::Remote(error)) => {
+            Error::SourceRecordHttp(error)
+        }
+        ListedRecordError::Remote(remote_record::Error::Record(error)) => {
+            Error::SourceRecordInvalid(error)
+        }
+        ListedRecordError::Remote(remote_record::Error::ScopeMismatch) => Error::SourceRecordScope,
+    }
 }
