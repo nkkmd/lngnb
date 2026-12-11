@@ -1261,12 +1261,11 @@ fn source_parent_step_resumes_past_depth_budget_and_waits_for_missing_parent() {
                 request.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
                 "{request}"
             );
-            write!(
-                stream,
+            let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
                 body.len()
-            )
-            .unwrap();
+            );
+            stream.write_all(response.as_bytes()).unwrap();
             stream.write_all(body).unwrap();
         };
         let info = || {
