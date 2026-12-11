@@ -1148,7 +1148,7 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
     use lngnb::{
         cbor::Value,
         citation::FixedReference,
-        id::{Id, blob_id},
+        id::{Id, Kind, blob_id},
         record::citation_extension::{CitationEntry, add_to_metadata},
     };
     use std::{
@@ -1190,11 +1190,70 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
     .unwrap();
     let child = fixture_sign(child);
     let child_id = child.id();
+
+    let citing_bytes = b"independent citing document";
+    let citing_knowledge = Id {
+        kind: Kind::Knowledge,
+        bytes: [42; 32],
+    };
+    let seed: [u8; 32] = data_encoding::HEXLOWER
+        .decode(fixture_data()["seed_hex"].as_str().unwrap().as_bytes())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    // A13公開試験seed。運用の署名には使用しない。
+    let signer = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let mut citing_genesis_body = genesis.body().clone();
+    let Value::Map(fields) = &mut citing_genesis_body else {
+        panic!("Genesis body")
+    };
+    fields
+        .iter_mut()
+        .find(|(name, _)| name == "knowledge_id")
+        .unwrap()
+        .1 = Value::Bytes(citing_knowledge.bytes.to_vec());
+    let citing_genesis = LocalRecord::sign(citing_genesis_body, &signer).unwrap();
+    let mut citing_body = blob_revision(citing_bytes).body().clone();
+    let Value::Map(fields) = &mut citing_body else {
+        panic!("Revision body")
+    };
+    for (key, id) in [
+        ("knowledge_id", citing_knowledge),
+        ("genesis_record_id", citing_genesis.id()),
+    ] {
+        fields.iter_mut().find(|(name, _)| name == key).unwrap().1 =
+            Value::Bytes(id.bytes.to_vec());
+    }
+    let metadata = &mut fields
+        .iter_mut()
+        .find(|(name, _)| name == "metadata")
+        .unwrap()
+        .1;
+    add_to_metadata(
+        metadata,
+        vec![CitationEntry {
+            target: FixedReference::new(knowledge, genesis_id, parent_id).unwrap(),
+            intent: None,
+        }],
+    )
+    .unwrap();
+    let citing = LocalRecord::sign(citing_body, &signer).unwrap();
+    let citing_id = citing.id();
     let reference = FixedReference::new(knowledge, genesis_id, child_id)
         .unwrap()
         .to_string();
     let (knowledge, genesis_arg) = (knowledge.to_string(), genesis_id.to_string());
     let selection = ["--knowledge-id", &knowledge, "--genesis-id", &genesis_arg];
+    let (citing_knowledge, citing_genesis_arg) = (
+        citing_knowledge.to_string(),
+        citing_genesis.id().to_string(),
+    );
+    let citing_selection = [
+        "--knowledge-id",
+        &citing_knowledge,
+        "--genesis-id",
+        &citing_genesis_arg,
+    ];
 
     let invoke = |temp: &Temp, group: &str, action: &str, arguments: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_lngnb"))
@@ -1238,7 +1297,7 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
             ],
         ));
     };
-    let pin = |temp| {
+    let pin = |temp, selection: &[&str]| {
         let mut args = selection.to_vec();
         args.extend(["--reason", "test"]);
         good(invoke(temp, "record", "pin", &args));
@@ -1276,29 +1335,45 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
         "--ca-file",
         cert.to_str().unwrap(),
     ]);
-    let fetch = |temp, action, id: Id| {
-        let mut args = scope.clone();
+    let mut citing_scope = citing_selection.to_vec();
+    citing_scope.extend([
+        "--mode",
+        "with_payloads",
+        "--ca-file",
+        cert.to_str().unwrap(),
+    ]);
+    let fetch_for = |temp, action, id: Id, scope: &[&str]| {
+        let mut args = scope.to_vec();
         let record = id.to_string();
         args.extend(["--record-id", &record]);
         source(temp, action, &args)
     };
+    let fetch = |temp, action, id| fetch_for(temp, action, id, &scope);
+    let fetch_citing = |temp, action, id| fetch_for(temp, action, id, &citing_scope);
 
     // 送信元のfixtureだけを初期投入し、公開設定と複製は通常のCLI・HTTPSで操作する。
     let mut writer = RecordStore::initialize(&upstream.data(), Limits::default())
         .unwrap()
         .begin()
         .unwrap();
-    for record in [&genesis, &parent, &child] {
+    for record in [&genesis, &parent, &child, &citing_genesis, &citing] {
         writer.insert(record).unwrap();
     }
-    for bytes in [parent_bytes.as_slice(), child_bytes.as_slice()] {
+    for bytes in [
+        parent_bytes.as_slice(),
+        child_bytes.as_slice(),
+        citing_bytes.as_slice(),
+    ] {
         writer.put_blob(blob_id(bytes), bytes).unwrap();
     }
     writer.finish().unwrap();
     let mut manager = Server::start(&upstream);
-    pin(&upstream);
+    pin(&upstream, &selection);
+    pin(&upstream, &citing_selection);
     publish(&upstream, genesis_id);
     publish(&upstream, child_id);
+    publish(&upstream, citing_genesis.id());
+    publish(&upstream, citing_id);
     manager.signal("-TERM");
     assert!(manager.wait().success());
     let (mut origin, address) = serve(&upstream);
@@ -1310,6 +1385,17 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
             &["--url", &url(address), "--allow-loopback-ip", "127.0.0.1"],
         );
     }
+    let transfer_citing = |temp| {
+        source(temp, "source-save-listing", &citing_scope);
+        for id in [citing_genesis.id(), citing_id] {
+            fetch_citing(temp, "source-fetch-record", id);
+        }
+        assert_eq!(
+            fetch_citing(temp, "source-fetch-blob", citing_id)["outcome"],
+            "blob_stored"
+        );
+    };
+    transfer_citing(&reversed);
     let before_parent = source(&downstream, "source-save-listing", &scope);
     assert!(
         !before_parent["record_ids"]
@@ -1347,6 +1433,7 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
             );
         }
     }
+    transfer_citing(&downstream);
     origin.signal("-TERM");
     assert!(origin.wait().success());
 
@@ -1375,9 +1462,12 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
 
     for temp in [&downstream, &reversed] {
         let mut manager = Server::start(temp);
-        pin(temp);
+        pin(temp, &selection);
+        pin(temp, &citing_selection);
         publish(temp, genesis_id);
         publish(temp, child_id);
+        publish(temp, citing_genesis.id());
+        publish(temp, citing_id);
         manager.signal("-TERM");
         assert!(manager.wait().success());
         let (mut serving, address) = serve(temp);
@@ -1414,17 +1504,17 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
         assert_eq!(cited_by["count"], "1");
         assert_eq!(
             cited_by["items"][0]["revision_record_id"],
-            child_id.to_string()
+            citing_id.to_string()
         );
         serving.signal("-TERM");
         assert!(serving.wait().success());
 
         assert_eq!(
-            fetch(temp, "source-fetch-record", child_id)["outcome"],
+            fetch_citing(temp, "source-fetch-record", citing_id)["outcome"],
             "record_already_stored"
         );
         assert_eq!(
-            fetch(temp, "source-fetch-blob", child_id)["outcome"],
+            fetch_citing(temp, "source-fetch-blob", citing_id)["outcome"],
             "blob_already_stored"
         );
         let (mut restarted, address) = serve(temp);
