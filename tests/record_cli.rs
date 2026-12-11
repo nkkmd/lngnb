@@ -1215,8 +1215,13 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
     let source = |temp, action, arguments: &[&str]| {
         let mut args = vec!["--name", "upstream"];
         args.extend_from_slice(arguments);
-        serde_json::from_slice::<serde_json::Value>(&good(invoke(temp, "admin", action, &args)))
-            .unwrap()
+        let response = invoke(temp, "admin", action, &args);
+        assert!(
+            response.status.success(),
+            "{action}: {}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&response.stdout).unwrap()
     };
     let publish = |temp, record: Id| {
         good(invoke(
@@ -1232,7 +1237,6 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
                 "test",
             ],
         ));
-        good(invoke(temp, "admin", "evaluate", &[]));
     };
     let pin = |temp| {
         let mut args = selection.to_vec();
@@ -1291,6 +1295,12 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
         writer.put_blob(blob_id(bytes), bytes).unwrap();
     }
     writer.finish().unwrap();
+    let mut manager = Server::start(&upstream);
+    pin(&upstream);
+    publish(&upstream, genesis_id);
+    publish(&upstream, child_id);
+    manager.signal("-TERM");
+    assert!(manager.wait().success());
     let (mut origin, address) = serve(&upstream);
     for temp in [&downstream, &reversed] {
         good(invoke(temp, "data", "init", &[]));
@@ -1300,9 +1310,6 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
             &["--url", &url(address), "--allow-loopback-ip", "127.0.0.1"],
         );
     }
-    pin(&upstream);
-    publish(&upstream, genesis_id);
-    publish(&upstream, child_id);
     let before_parent = source(&downstream, "source-save-listing", &scope);
     assert!(
         !before_parent["record_ids"]
@@ -1367,10 +1374,13 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
     };
 
     for temp in [&downstream, &reversed] {
-        let (mut serving, address) = serve(temp);
+        let mut manager = Server::start(temp);
         pin(temp);
         publish(temp, genesis_id);
         publish(temp, child_id);
+        manager.signal("-TERM");
+        assert!(manager.wait().success());
+        let (mut serving, address) = serve(temp);
         let opened = good(
             Command::new(env!("CARGO_BIN_EXE_lngnb"))
                 .args([

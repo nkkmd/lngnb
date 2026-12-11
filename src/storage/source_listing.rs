@@ -608,26 +608,23 @@ impl RecordStore {
                 newly_retained: false,
             });
         }
-        if declared > self.limits.max_blob_bytes {
-            return Err(ListedRecordError::BlobRemote(info::Error::PolicyLimit));
-        }
         self.blob_write_reserve(0, 0, 0)?;
         let bytes = remote_blob::fetch(
             source.endpoint(),
             ca,
             selection,
             id,
-            declared,
             self.limits.max_blob_bytes,
         )
         .map_err(ListedRecordError::BlobRemote)?;
-        if bytes.len() as u64 != declared {
-            return Err(ListedRecordError::BlobLength);
-        }
         let mut writer = self.begin()?;
         match writer.put_blob(id, &bytes[..]) {
             Ok(stored) => {
                 writer.finish()?;
+                // 正しいBlob IDの本文は、宣言長に反していても評価根拠として保持する。
+                if stored.byte_length != declared {
+                    return Err(ListedRecordError::BlobLength);
+                }
                 Ok(stored)
             }
             Err(

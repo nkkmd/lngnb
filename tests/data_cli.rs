@@ -1261,12 +1261,11 @@ fn source_parent_step_resumes_past_depth_budget_and_waits_for_missing_parent() {
                 request.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
                 "{request}"
             );
-            write!(
-                stream,
+            let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
                 body.len()
-            )
-            .unwrap();
+            );
+            stream.write_all(response.as_bytes()).unwrap();
             stream.write_all(body).unwrap();
         };
         let info = || {
@@ -1359,7 +1358,11 @@ fn source_parent_step_resumes_past_depth_budget_and_waits_for_missing_parent() {
 
 #[test]
 fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
-    use lngnb::{id::Kind, storage::PayloadStatus};
+    use lngnb::{
+        cbor::Value,
+        id::Kind,
+        storage::{PayloadReason, PayloadStatus, Validation},
+    };
     use serde_json::json;
     use std::{
         io::{Read, Write},
@@ -1388,6 +1391,36 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
     let genesis_id = genesis.id();
     let revision = record("revision");
     let revision_id = revision.id();
+    let mut wrong = revision.body().clone();
+    let Value::Map(fields) = &mut wrong else {
+        panic!("body map")
+    };
+    let Value::Map(payload) = &mut fields
+        .iter_mut()
+        .find(|(key, _)| key == "payload")
+        .unwrap()
+        .1
+    else {
+        panic!("payload map")
+    };
+    let Value::Int(length) = &mut payload
+        .iter_mut()
+        .find(|(key, _)| key == "byte_length")
+        .unwrap()
+        .1
+    else {
+        panic!("declared length")
+    };
+    *length += 1;
+    // A13公開試験seed。運用の署名には使用しない。
+    let key = ed25519_dalek::SigningKey::from_bytes(
+        &unhex(fixture["seed_hex"].as_str().unwrap())
+            .try_into()
+            .unwrap(),
+    );
+    let wrong = LocalRecord::sign(wrong, &key).unwrap();
+    let wrong_id = wrong.id();
+
     let body = unhex(fixture["blob_hex"].as_str().unwrap());
     let blob_id = id::blob_id(&body);
     let expected = body.clone();
@@ -1412,12 +1445,11 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
                 "{request}"
             );
             assert!(request.contains(&format!("\r\nAccept: {media}\r\n")));
-            write!(
-                stream,
+            let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
                 body.len()
-            )
-            .unwrap();
+            );
+            stream.write_all(response.as_bytes()).unwrap();
             stream.write_all(body).unwrap();
         };
         let info = |limit: &str| {
@@ -1428,7 +1460,7 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
         }).to_string().as_bytes())
         };
         info("16777216");
-        let mut ids = [genesis_id, revision_id];
+        let mut ids = [genesis_id, revision_id, wrong_id];
         ids.sort_by_key(|id| id.bytes);
         reply(&format!("/library/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode=with_payloads&page_size=100"),
             "200 OK", "application/json", json!({
@@ -1440,6 +1472,7 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
             }).to_string().as_bytes());
         let route = format!("/library/v1/blobs/{blob_id}?scope=public&genesis_id={genesis_id}");
         info("1");
+        reply(&route, "200 OK", "application/octet-stream", &body);
         info("16777216");
         reply(&route, "404 Not Found", "application/octet-stream", &[]);
         info("16777216");
@@ -1468,6 +1501,7 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
         .unwrap();
     writer.insert(&genesis).unwrap();
     writer.insert(&revision).unwrap();
+    writer.insert(&wrong).unwrap();
     writer.finish().unwrap();
     reject(fetch(revision_id, "metadata", "public"), 1);
     reject(fetch(revision_id, "with_payloads", "untrusted"), 1);
@@ -1476,7 +1510,7 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
     for reason in [
         "policy_limit",
         "HTTP 404",
-        "署名済み宣言長",
+        "transfer_hash_mismatch",
         "transfer_hash_mismatch",
     ] {
         let out = fetch(revision_id, "with_payloads", "public");
@@ -1488,12 +1522,15 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
         let store = RecordStore::open(&data, Limits::default()).unwrap();
         assert!(store.blob(blob_id).unwrap().is_none());
     }
+    let mismatched = fetch(wrong_id, "with_payloads", "public");
+    assert!(String::from_utf8_lossy(&mismatched.stderr).contains("署名済み宣言長"));
+    reject(mismatched, 1);
     let mut automatic_mode = options.to_vec();
     let revision_arg = revision_id.to_string();
     automatic_mode.extend(["--record-id", &revision_arg]);
     let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();
     let stored = report(source_cli(&data, "source-fetch-blob", &automatic_mode));
-    assert_eq!(stored["outcome"], "blob_stored");
+    assert_eq!(stored["outcome"], "blob_already_stored");
     assert_eq!(stored["blob_id"], blob_id.to_string());
     assert_eq!(stored["byte_length"], expected.len().to_string());
     server.join().unwrap();
@@ -1523,6 +1560,18 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
             .unwrap()
             .payload_status,
         Some(PayloadStatus::Verified)
+    );
+    let wrong = store
+        .evaluate(Default::default())
+        .unwrap()
+        .records
+        .into_iter()
+        .find(|record| record.record_id == wrong_id)
+        .unwrap();
+    assert_eq!(wrong.validation, Validation::Invalid);
+    assert_eq!(
+        wrong.payload_reason,
+        Some(PayloadReason::DeclaredLengthMismatch)
     );
     assert!(store.saved_pin(knowledge).unwrap().is_none());
     let db = Connection::open(data.join("database.sqlite")).unwrap();

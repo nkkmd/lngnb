@@ -14,16 +14,12 @@ pub(crate) fn fetch(
     ca: Option<&Path>,
     selection: Selection,
     id: Id,
-    declared: u64,
     local_limit: u64,
 ) -> Result<Vec<u8>, info::Error> {
     let mut timeouts = Timeouts::default();
     let deadline = Instant::now() + timeouts.total;
     let remote = info::fetch(source, ca, timeouts)?;
     let limit = local_limit.min(remote.max_blob_bytes);
-    if declared > limit {
-        return Err(info::Error::PolicyLimit);
-    }
     let limit = usize::try_from(limit).map_err(|_| info::Error::PolicyLimit)?;
     let route = format!(
         "blobs/{id}?scope={}&genesis_id={}",

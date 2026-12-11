@@ -696,7 +696,7 @@ impl fmt::Display for Error {
                 lngnb::replication::info::Error::HttpStatus(status) => return write!(f, "同期元からBlobを取得できません（HTTP {status}）。"),
                 lngnb::replication::info::Error::Malformed => "同期元のBlobまたは情報応答が仕様に適合しません。",
                 lngnb::replication::info::Error::Incompatible => "同期元がBlob取得の互換性条件を満たしていません。",
-                lngnb::replication::info::Error::PolicyLimit => "Blobの宣言長または応答が取得上限に達しました（policy_limit）。",
+                lngnb::replication::info::Error::PolicyLimit => "Blob応答が取得上限に達しました（policy_limit）。",
             },
             Self::SourceRecordHttp(error) => match error {
                 lngnb::replication::info::Error::Transport(_) => "同期元への接続またはRecord応答の読取りに失敗しました。",
