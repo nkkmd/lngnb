@@ -271,13 +271,11 @@ impl RecordStore {
             return Err(StorageError::SourceNameConflict);
         }
         Ok(ScopeKey {
-            source_generation: self
-                .conn
-                .query_row(
-                    "SELECT generation FROM replication_sources WHERE name=?1",
-                    [source.name().as_str()],
-                    |row| row.get(0),
-                )?,
+            source_generation: self.conn.query_row(
+                "SELECT generation FROM replication_sources WHERE name=?1",
+                [source.name().as_str()],
+                |row| row.get(0),
+            )?,
             selection,
             scope: selection.scope.as_str(),
             mode: selection.mode.as_str(),
@@ -309,7 +307,9 @@ impl RecordStore {
         let record = remote_record::fetch(source.endpoint(), ca, selection, id)?;
         if record.kind() == crate::record::RecordKind::Revision {
             if let Some(genesis) = self.record(selection.genesis)? {
-                record.check_genesis(&genesis).map_err(remote_record::Error::Record)?;
+                record
+                    .check_genesis(&genesis)
+                    .map_err(remote_record::Error::Record)?;
             }
         }
         let mut writer = self.begin()?;

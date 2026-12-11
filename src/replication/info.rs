@@ -58,7 +58,14 @@ pub(super) fn get_json(
     route: &str,
     body_limit: usize,
 ) -> Result<(Value, usize), Error> {
-    let body = get(source, ca, timeouts, route, body_limit.min(MAX_JSON), Media::Json)?;
+    let body = get(
+        source,
+        ca,
+        timeouts,
+        route,
+        body_limit.min(MAX_JSON),
+        Media::Json,
+    )?;
     Ok((decode_json(&body)?, body.len()))
 }
 
