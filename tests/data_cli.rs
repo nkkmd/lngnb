@@ -1385,7 +1385,17 @@ fn source_parent_step_rechecks_provisional_parents_when_genesis_arrives() {
     let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
     let genesis = record("genesis");
     let genesis_id = genesis.id();
-    let mut body = record("revision").body().clone();
+    let ancestor = record("revision");
+    let ancestor_id = ancestor.id();
+    let mut body = ancestor.body().clone();
+    let Value::Map(fields) = &mut body else {
+        panic!("ancestor body")
+    };
+    fields
+        .iter_mut()
+        .find(|(name, _)| name == "parents")
+        .unwrap()
+        .1 = Value::Array(vec![Value::Bytes(ancestor_id.bytes.to_vec())]);
     // 公開fixtureと別の試験鍵で、同じGenesisを指す親を署名する。運用には使わない。
     let other = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
     let parent = LocalRecord::sign(body.clone(), &other).unwrap();
@@ -1456,6 +1466,18 @@ fn source_parent_step_rechecks_provisional_parents_when_genesis_arrives() {
         let target = format!("/v1/records/{genesis_id}?scope=public&genesis_id={genesis_id}");
         info();
         respond(&target, "404 Not Found", "application/cbor", &[]);
+
+        let ancestor_target =
+            format!("/v1/records/{ancestor_id}?scope=public&genesis_id={genesis_id}");
+        info();
+        respond(&ancestor_target, "404 Not Found", "application/cbor", &[]);
+        info();
+        respond(
+            &ancestor_target,
+            "200 OK",
+            "application/cbor",
+            ancestor.bytes(),
+        );
         info();
         respond(&target, "200 OK", "application/cbor", genesis.bytes());
     });
@@ -1474,6 +1496,9 @@ fn source_parent_step_rechecks_provisional_parents_when_genesis_arrives() {
     let rejected_get = step();
     assert!(String::from_utf8_lossy(&rejected_get.stderr).contains("HTTP 404"));
     reject(rejected_get, 1);
+    let missing_ancestor = step();
+    assert!(String::from_utf8_lossy(&missing_ancestor.stderr).contains("HTTP 404"));
+    reject(missing_ancestor, 1);
     let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();
     assert_eq!(report(step())["outcome"], "parent_search_waiting");
     let db = Connection::open(data.join("database.sqlite")).unwrap();
@@ -1485,6 +1510,15 @@ fn source_parent_step_rechecks_provisional_parents_when_genesis_arrives() {
         )
         .unwrap()
     };
+    assert_eq!(state(), 3);
+    let mut retry_ancestor = selection.to_vec();
+    let (child, parent) = (parent_id.to_string(), ancestor_id.to_string());
+    retry_ancestor.extend(["--record-id", &child, "--parent-id", &parent]);
+    assert_eq!(
+        report(source_cli(&data, "source-fetch-parent", &retry_ancestor))["outcome"],
+        "parent_stored"
+    );
+    assert_eq!(report(step())["outcome"], "parent_search_waiting");
     assert_eq!(state(), 3);
     let mut manual = origin.clone();
     let genesis_arg = genesis_id.to_string();
