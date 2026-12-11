@@ -1,8 +1,9 @@
 use super::{AppError, Command, Error};
 use lngnb::id::{Id, Kind};
-use lngnb::replication::{info, listing, transport};
+use lngnb::replication::{info, listing, record as remote_record, transport};
 use lngnb::storage::{
-    ListingOutcome, ListingRunError, RecordStore, SourceName, SourceRegistration,
+    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError, RecordStore,
+    SourceName, SourceRegistration,
 };
 use std::{
     ffi::OsString,
@@ -26,6 +27,7 @@ pub(super) enum Action {
 pub(super) enum Operation {
     Probe,
     Info,
+    FetchRecord(listing::Selection, Id),
     Records {
         selection: listing::Selection,
         page_size: usize,
@@ -38,13 +40,16 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let register = command == "source-register";
     let save = command == "source-save-listing";
     let records = save || command == "source-records";
-    let contact = records || matches!(command, "source-probe" | "source-info");
+    let fetch = command == "source-fetch-record";
+    let selected = records || fetch;
+    let contact = selected || matches!(command, "source-probe" | "source-info");
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
     }
     let (mut data, mut name, mut url) = (None, None, None);
     let mut ca = None;
+    let mut record_id = None;
     let (mut knowledge, mut genesis, mut scope, mut mode, mut page_size) =
         (None, None, None, None, None);
     let (mut internal, mut loopback) = (Vec::new(), Vec::new());
@@ -68,19 +73,25 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             Some("--ca-file") if contact && ca.is_none() && !value.is_empty() => {
                 ca = Some(PathBuf::from(value))
             }
-            Some("--knowledge-id") if records && knowledge.is_none() => {
+            Some("--knowledge-id") if selected && knowledge.is_none() => {
                 knowledge = Some(
                     Id::parse(Kind::Knowledge, value.to_str().ok_or_else(usage)?)
                         .map_err(|_| usage())?,
                 );
             }
-            Some("--genesis-id") if records && genesis.is_none() => {
+            Some("--genesis-id") if selected && genesis.is_none() => {
                 genesis = Some(
                     Id::parse(Kind::Record, value.to_str().ok_or_else(usage)?)
                         .map_err(|_| usage())?,
                 );
             }
-            Some("--scope") if records && scope.is_none() => {
+            Some("--record-id") if fetch && record_id.is_none() => {
+                record_id = Some(
+                    Id::parse(Kind::Record, value.to_str().ok_or_else(usage)?)
+                        .map_err(|_| usage())?,
+                );
+            }
+            Some("--scope") if selected && scope.is_none() => {
                 scope = Some(
                     value
                         .to_str()
@@ -88,7 +99,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--mode") if records && mode.is_none() => {
+            Some("--mode") if selected && mode.is_none() => {
                 mode = Some(
                     value
                         .to_str()
@@ -122,6 +133,14 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         }
     }
     let name = name.ok_or_else(usage)?;
+    let selection = || -> Result<listing::Selection, AppError> {
+        Ok(listing::Selection {
+            knowledge: knowledge.ok_or_else(usage)?,
+            genesis: genesis.ok_or_else(usage)?,
+            scope: scope.unwrap_or(listing::Scope::Public),
+            mode: mode.unwrap_or(listing::Mode::Metadata),
+        })
+    };
     let action = if register {
         Action::Register(
             SourceRegistration::check(name, url.ok_or_else(usage)?, &internal, &loopback)
@@ -134,15 +153,13 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             operation: match command {
                 "source-info" => Operation::Info,
                 "source-records" | "source-save-listing" => Operation::Records {
-                    selection: listing::Selection {
-                        knowledge: knowledge.ok_or_else(usage)?,
-                        genesis: genesis.ok_or_else(usage)?,
-                        scope: scope.unwrap_or(listing::Scope::Public),
-                        mode: mode.unwrap_or(listing::Mode::Metadata),
-                    },
+                    selection: selection()?,
                     page_size: page_size.unwrap_or(100),
                     save,
                 },
+                "source-fetch-record" => {
+                    Operation::FetchRecord(selection()?, record_id.ok_or_else(usage)?)
+                }
                 _ => Operation::Probe,
             },
         }
@@ -173,7 +190,10 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
             ca,
             operation,
         } => {
-            let mut store = if matches!(operation, Operation::Records { save: true, .. }) {
+            let mut store = if matches!(
+                operation,
+                Operation::Records { save: true, .. } | Operation::FetchRecord(..)
+            ) {
                 Some(RecordStore::open(path, Default::default()).map_err(Error::Source)?)
             } else {
                 None
@@ -258,6 +278,38 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                         );
                     }
                     report
+                }
+                Operation::FetchRecord(selection, id) => {
+                    let result = store
+                        .take()
+                        .expect("fetch uses stopped storage")
+                        .fetch_listed_record(&source, ca.as_deref(), selection, id)
+                        .map_err(|error| match error {
+                            ListedRecordError::NotListed => Error::SourceRecordNotListed,
+                            ListedRecordError::Storage(error) => Error::Source(error),
+                            ListedRecordError::Remote(remote_record::Error::Remote(error)) => {
+                                Error::SourceRecordHttp(error)
+                            }
+                            ListedRecordError::Remote(remote_record::Error::Record(error)) => {
+                                Error::SourceRecordInvalid(error)
+                            }
+                            ListedRecordError::Remote(remote_record::Error::ScopeMismatch) => {
+                                Error::SourceRecordScope
+                            }
+                        })?;
+                    let outcome = match result {
+                        ListedRecordOutcome::Stored => "record_stored",
+                        ListedRecordOutcome::AlreadyStored => "record_already_stored",
+                    };
+                    serde_json::json!({
+                        "outcome": outcome,
+                        "name": source.name().as_str(),
+                        "record_id": id.to_string(),
+                        "knowledge_id": selection.knowledge.to_string(),
+                        "genesis_record_id": selection.genesis.to_string(),
+                        "scope": selection.scope.as_str(),
+                        "mode": selection.mode.as_str(),
+                    })
                 }
                 Operation::Probe => {
                     let connection =

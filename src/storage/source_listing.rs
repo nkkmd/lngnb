@@ -6,6 +6,7 @@ use crate::{
     replication::{
         info,
         listing::{self, CheckedPage, Position, Requests, Selection},
+        record as remote_record,
         transport::Timeouts,
     },
 };
@@ -108,6 +109,30 @@ impl From<StorageError> for ListingRunError {
 
 impl From<info::Error> for ListingRunError {
     fn from(error: info::Error) -> Self {
+        Self::Remote(error)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListedRecordOutcome {
+    Stored,
+    AlreadyStored,
+}
+
+pub enum ListedRecordError {
+    Storage(StorageError),
+    NotListed,
+    Remote(remote_record::Error),
+}
+
+impl From<StorageError> for ListedRecordError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<remote_record::Error> for ListedRecordError {
+    fn from(error: remote_record::Error) -> Self {
         Self::Remote(error)
     }
 }
@@ -241,6 +266,112 @@ impl RecordStore {
         source_registry::load(&self.conn, name)
     }
 
+    fn source_scope(&self, source: &SourceRegistration, selection: Selection) -> Result<ScopeKey> {
+        if self.source_for_listing(source.name())?.as_ref() != Some(source) {
+            return Err(StorageError::SourceNameConflict);
+        }
+        Ok(ScopeKey {
+            source_generation: self.conn.query_row(
+                "SELECT generation FROM replication_sources WHERE name=?1",
+                [source.name().as_str()],
+                |row| row.get(0),
+            )?,
+            selection,
+            scope: selection.scope.as_str(),
+            mode: selection.mode.as_str(),
+        })
+    }
+
+    /// 確定一覧の一件を受信側で局所検査し、通常の保存writerへ渡す。
+    pub fn fetch_listed_record(
+        self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        selection: Selection,
+        id: Id,
+    ) -> std::result::Result<ListedRecordOutcome, ListedRecordError> {
+        if id.kind != Kind::Record
+            || selection.knowledge.kind != Kind::Knowledge
+            || selection.genesis.kind != Kind::Record
+        {
+            return Err(remote_record::Error::ScopeMismatch.into());
+        }
+        let key = self.source_scope(source, selection)?;
+        if !self.listing_contains(&key, id)? {
+            return Err(ListedRecordError::NotListed);
+        }
+        if let Some(record) = self.record(id)? {
+            remote_record::check_scope(&record, selection)?;
+            return Ok(ListedRecordOutcome::AlreadyStored);
+        }
+        let record = remote_record::fetch(source.endpoint(), ca, selection, id)?;
+        if record.kind() == crate::record::RecordKind::Revision {
+            if let Some(genesis) = self.record(selection.genesis)? {
+                record
+                    .check_genesis(&genesis)
+                    .map_err(remote_record::Error::Record)?;
+            }
+        }
+        let mut writer = self.begin()?;
+        match writer.insert(&record) {
+            Ok(true) => {
+                writer.finish()?;
+                Ok(ListedRecordOutcome::Stored)
+            }
+            Ok(false) => {
+                writer.finish()?;
+                Ok(ListedRecordOutcome::AlreadyStored)
+            }
+            Err(error @ (StorageError::BudgetExceeded | StorageError::Capacity)) => {
+                writer.finish()?;
+                Err(error.into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn listing_contains(&self, key: &ScopeKey, id: Id) -> Result<bool> {
+        if source_registry::schema_version(&self.conn)? < COMPLETE_LISTING_SCHEMA_VERSION {
+            return Ok(false);
+        }
+        let bytes: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT CASE WHEN length(record_ids)<=?7 THEN record_ids END
+                 FROM replication_listings WHERE source_generation=?1 AND profile=?2
+                 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6",
+                params![
+                    key.source_generation,
+                    PROFILE,
+                    key.selection.knowledge.bytes,
+                    key.selection.genesis.bytes,
+                    key.scope,
+                    key.mode,
+                    32 * MAX_RETAINED_IDS,
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(bytes) = bytes else {
+            return Ok(false);
+        };
+        let bytes = bytes.ok_or(StorageError::Corrupt)?;
+        let chunks = bytes.chunks_exact(32);
+        if !chunks.remainder().is_empty() {
+            return Err(StorageError::Corrupt);
+        }
+        let mut previous = None;
+        let mut found = false;
+        for current in chunks {
+            if previous.is_some_and(|before| before >= current) {
+                return Err(StorageError::Corrupt);
+            }
+            found |= current == id.bytes.as_slice();
+            previous = Some(current);
+        }
+        Ok(found)
+    }
+
     /// 停止中の排他下で、照合済みのページ境界から一覧の照合を進める。
     pub fn run_source_listing(
         &mut self,
@@ -249,22 +380,7 @@ impl RecordStore {
         selection: Selection,
         page_size: usize,
     ) -> std::result::Result<ListingOutcome, ListingRunError> {
-        if self.source_for_listing(source.name())?.as_ref() != Some(source) {
-            return Err(StorageError::SourceNameConflict.into());
-        }
-        let key = ScopeKey {
-            source_generation: self
-                .conn
-                .query_row(
-                    "SELECT generation FROM replication_sources WHERE name=?1",
-                    [source.name().as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(StorageError::from)?,
-            selection,
-            scope: selection.scope.as_str(),
-            mode: selection.mode.as_str(),
-        };
+        let key = self.source_scope(source, selection)?;
         let version = source_registry::schema_version(&self.conn)?;
         let mut requests = Requests::start(
             source.endpoint(),

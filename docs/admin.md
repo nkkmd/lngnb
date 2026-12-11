@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録・照会し、一覧を確定する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -124,6 +124,14 @@
 `source-save-listing` は同じ引数を取り、停止中の保存領域で照合から保存まで排他を保持します。全ページの照合と保存が確定すると、`listing_saved`、`listing_complete: true`、Record IDの配列を出力します。確定一覧は同期元の登録世代、プロファイル、Knowledge、Genesis、scope、modeごとに保存します。照合中や書込み失敗時も前回の確定一覧を保持します。
 
 ページを照合するたびに、同じ範囲の途中状態を保存します。次回の同じ範囲の実行では、期限内なら保存時のページ件数とcursorから続けます。期限切れ、または続きの要求に対するHTTP 409では、新しいsnapshotの先頭から照合します。1実行の上限は10,000 ID、JSON本文合計64 MiB、60秒で、予算内に完了できない場合は `listing_partial`、`listing_complete: false`、`record_id_count`、`snapshot_expires_at`、`elapsed_ms` を出力します。途中のID配列・snapshot・cursorは表示しません。1範囲の保持上限は100,000 ID、確定一覧と途中一覧はそれぞれ最大1,024範囲です。
+
+`source-fetch-record` は停止中の保存領域で、指定範囲の確定一覧に含まれる1件を取得します。`--scope` と `--mode` の既定値はそれぞれ `public` と `metadata` です。確定後にsnapshotが期限切れになっても、その一覧から対象を選べます。取得要求にはscopeとGenesis IDを付け、同期元の現在の配布条件が適用されます。
+
+```sh
+./target/release/lngnb admin source-fetch-record --data-dir /path/to/data --name library --knowledge-id "$KNOWLEDGE_ID" --genesis-id "$GENESIS_ID" --record-id "$RECORD_ID"
+```
+
+受信側で固定ID、プロファイル、署名、Knowledge、Genesisを照合します。RevisionのGenesisをローカルに保持している場合は発行鍵も照合します。保存成功は `record_stored`、既存のRecordの再利用は `record_already_stored` と表示します。未掲載のIDは接続前に拒否します。取得エラーや局所照合の不一致は終了1となります。親の探索や評価、Trust Anchorと公開許可の設定、Blob取得は別の処理です。
 
 ## Restricted投稿トークンの管理
 
