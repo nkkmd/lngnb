@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` / `source-fetch-blob` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` / `source-fetch-blob` / `source-status` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -107,7 +107,7 @@
 
 出力はローカル管理用のJSONです。`registered` は新規登録、`unchanged` は同じ名前と設定の再実行、`saved` は照会を示します。同じ名前の別設定は拒否します。未登録・排他競合・名前の競合では終了1、入力不正では終了2です。保存・照会時のSQLiteやI/Oのエラーでは終了3を返し、保存結果は `source-show` で確認できます。登録はネットワーク接続、pin採用、複製開始から独立しています。
 
-新しく初期化する領域はschema 44です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
+新しく初期化する領域はschema 45です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
 
 `source-probe` は接続のたびに登録名を解決し、許可済みの数値IPとポートへ直接接続します。HTTPSでは登録ホスト名またはIPに対して、TLS 1.3の証明書を照合します。内部リレーのCAが必要な場合は `--ca-file PEM` を明示します。DNS解決からTLSの完了までの既定期限は10秒です。`connected` はTCP接続と、HTTPSの場合のTLS検証の成功を表します。HTTP要求は送らず、互換性確認、同期、保存設定の変更は行いません。
 
@@ -178,6 +178,15 @@
 ```
 
 保存済み本文のハッシュと長さを照合できれば、通信なしで `blob_already_stored` を返します。取得した本文を検査・保持したときは `blob_stored` です。ローカルの既定は16 MiBで、同期元の公表上限との小さい方を使います。容量と保存予算は通信前に確認します。配布停止、転送上限超過、宣言長やハッシュの不一致では終了1です。ハッシュが合わない転送は本文の失敗観測として記録し、そのバイト列は保持しません。ハッシュが一致して宣言長に反する本文は、受信側でRevisionと子孫を再評価するための根拠として保持します。取得成功は本文モード全体の完了や公開許可を表しません。
+
+
+`source-status` は停止中に同じ同期元・Knowledge・Genesis・scope・modeの一覧照合の観測を読みます。全ページを照合して保存した最後の成功時刻と、直近試行の時刻・結果・理由を表示します。失敗や途中終了の後も、直前の確定一覧と成功時刻は保持されます。
+
+```sh
+./target/release/lngnb admin source-status --data-dir /path/to/data --name library --knowledge-id "$KNOWLEDGE_ID" --genesis-id "$GENESIS_ID"
+```
+
+鮮度の既定の基準は24時間です。`--freshness-seconds` は表示時にだけ指定でき、同期の実行や公開許可は変更しません。未照合なら `unobserved`、基準内なら `within_threshold`、基準に達すると `recheck_recommended`、時計が記録より戻っていれば `time_uncertain` を返します。ここでの `listing_complete` は確定一覧が存在することを示します。Record・親・Blobの取得や検査の完了は別の状態です。最初の `source-save-listing` の試行記録と同時に、既存の保存領域を形式45へ移行します。旧バイナリで使う予定がある場合は、操作前に停止中の領域全体を別の場所に保全してください。
 
 ## Restricted投稿トークンの管理
 
