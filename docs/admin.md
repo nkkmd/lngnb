@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -132,6 +132,15 @@
 ```
 
 受信側で固定ID、プロファイル、署名、Knowledge、Genesisを照合します。RevisionのGenesisをローカルに保持している場合は発行鍵も照合します。保存成功は `record_stored`、既存のRecordの再利用は `record_already_stored` と表示します。未掲載のIDは接続前に拒否します。取得エラーや局所照合の不一致は終了1となります。親の探索や評価、Trust Anchorと公開許可の設定、Blob取得は別の処理です。
+
+`source-record-queue` は停止中の領域を読み、指定した確定一覧の件数、通常保存領域に存在する件数、未取得件数を返します。未取得IDは生バイト順で、`--limit` は1〜500件、既定100件です。続きがあれば `more_missing: true` を返します。
+
+```sh
+./target/release/lngnb admin source-record-queue --data-dir /path/to/data --name library --knowledge-id "$KNOWLEDGE_ID" --genesis-id "$GENESIS_ID"
+./target/release/lngnb admin source-fetch-next --data-dir /path/to/data --name library --knowledge-id "$KNOWLEDGE_ID" --genesis-id "$GENESIS_ID"
+```
+
+`source-fetch-next` は同じ範囲の未取得IDを先頭から1件選び、固定Record取得と同じ受信側検査を経て保存します。次回は確定一覧と保存済みIDを再照合し、残りから選びます。先頭の取得が失敗した場合は手動で再実行するか、`source-fetch-record` で別のIDを明示できます。確定一覧がなく途中一覧だけの場合は終了1です。`no_missing_listed_records` は確定一覧の全IDが通常保存領域に存在することを表します。親・Blobの取得と検査の完了は別に判定します。両操作のscopeとmodeの既定値は `public` と `metadata` です。
 
 ## Restricted投稿トークンの管理
 

@@ -56,7 +56,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         | "source-info"
         | "source-records"
         | "source-save-listing"
-        | "source-fetch-record"),
+        | "source-fetch-record"
+        | "source-record-queue"
+        | "source-fetch-next"),
     ) = action.to_str()
     {
         return source::parse(action, rest);
@@ -601,6 +603,7 @@ pub enum Error {
     SourceInfo(lngnb::replication::info::Error),
     SourceListing(lngnb::replication::info::Error),
     SourceRecordNotListed,
+    SourceRecordNoListing,
     SourceRecordHttp(lngnb::replication::info::Error),
     SourceRecordInvalid(lngnb::Error),
     SourceRecordScope,
@@ -672,6 +675,7 @@ impl fmt::Display for Error {
                 lngnb::replication::info::Error::Incompatible => "同期元が一覧取得の互換性条件を満たしていません。",
                 lngnb::replication::info::Error::PolicyLimit => "一覧の取得・照合が上限に達しました（policy_limit）。",
             },
+            Self::SourceRecordNoListing => "指定した同期元と範囲の確定一覧が見つかりません。",
             Self::SourceRecordNotListed => "指定範囲の確定一覧にこのRecord IDがありません。",
             Self::SourceRecordHttp(error) => match error {
                 lngnb::replication::info::Error::Transport(_) => "同期元への接続またはRecord応答の読取りに失敗しました。",
