@@ -10,8 +10,9 @@ pub struct Coverage {
     pub missing_records: usize,
     pub scope_mismatches: usize,
     pub payloads: Option<PayloadCoverage>,
-    pub payload_scan_limited: bool,
+    pub blob_scan_limited: bool,
     pub validation: Option<ValidationCoverage>,
+    validation_scan_limited: bool,
 }
 
 impl Coverage {
@@ -19,12 +20,14 @@ impl Coverage {
         self.missing_records == 0 && self.scope_mismatches == 0
     }
 
-    pub fn validation_complete(&self) -> bool {
-        self.records_complete()
-            && self
-                .validation
-                .as_ref()
-                .is_some_and(|value| value.pending == 0)
+    pub fn validation_complete(&self) -> Option<bool> {
+        (!self.validation_scan_limited).then(|| {
+            self.records_complete()
+                && self
+                    .validation
+                    .as_ref()
+                    .is_some_and(|value| value.pending == 0)
+        })
     }
 }
 
@@ -48,6 +51,7 @@ pub(super) fn scan(
     directory: &OwnedFd,
     selection: Selection,
     listed: &[[u8; 32]],
+    limits: Limits,
 ) -> Result<Coverage> {
     if listed.len() > listing::MAX_IDS {
         return Err(StorageError::BudgetExceeded);
@@ -68,7 +72,7 @@ pub(super) fn scan(
     let mut unknown_payloads = false;
     let mut payloads = Vec::new();
     let mut evidence = Vec::new();
-    let mut bytes = Limits::default().scan_bytes;
+    let mut bytes = limits.scan_bytes;
     let genesis = if listed.is_empty() {
         None
     } else {
@@ -150,7 +154,7 @@ pub(super) fn scan(
         conn,
         directory,
         deadline,
-        remaining: Limits::default().scan_blob_bytes,
+        remaining: limits.scan_blob_bytes,
         lengths: HashMap::new(),
     };
     let (payloads, payload_scan_limited) = if payload_mode {
@@ -162,21 +166,29 @@ pub(super) fn scan(
     } else {
         (None, false)
     };
-    if let Some(counts) = &mut validation {
-        for (id, declared) in evidence {
-            match checks.length(id) {
-                Ok(Some(actual)) if actual != declared => counts.invalid += 1,
-                Ok(_) | Err(StorageError::BudgetExceeded) => counts.pending += 1,
-                Err(err) => return Err(err),
+    let checked_validation = validation
+        .map(|mut counts| {
+            for (id, declared) in evidence {
+                match checks.length(id)? {
+                    Some(actual) if actual != declared => counts.invalid += 1,
+                    _ => counts.pending += 1,
+                }
             }
-        }
-    }
+            Ok(counts)
+        })
+        .transpose();
+    let (validation, validation_scan_limited) = match checked_validation {
+        Ok(result) => (result, false),
+        Err(StorageError::BudgetExceeded) => (None, true),
+        Err(err) => return Err(err),
+    };
     Ok(Coverage {
         missing_records,
         scope_mismatches,
         payloads,
-        payload_scan_limited,
+        blob_scan_limited: payload_scan_limited || validation_scan_limited,
         validation,
+        validation_scan_limited,
     })
 }
 
@@ -256,5 +268,69 @@ impl BlobChecks<'_> {
             missing: (!unknown).then_some(missing.len()),
             length_mismatches: mismatches.len(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        id::blob_id,
+        storage::{evaluation::tests as samples, tests::Temp, tests::fixture},
+    };
+
+    #[test]
+    fn metadata_evidence_budget_leaves_validation_unobserved() {
+        let temp = Temp::new();
+        let genesis = fixture();
+        let body = samples::bytes();
+        let revision = samples::rev(&[], body.len() as u64 + 1, "mismatch");
+        let selection = Selection {
+            knowledge: revision.revision_references().unwrap().knowledge_id,
+            genesis: genesis.id(),
+            scope: listing::Scope::Public,
+            mode: listing::Mode::Metadata,
+        };
+        let mut writer = temp.store().begin().unwrap();
+        writer.insert(&genesis).unwrap();
+        writer.insert(&revision).unwrap();
+        writer.put_blob(blob_id(&body), &body[..]).unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer.finish().unwrap();
+
+        let read = |mode, limit| {
+            RecordStore::read_stopped_snapshot_with_directory(&temp.data(), |conn, directory| {
+                scan(
+                    conn,
+                    directory,
+                    Selection { mode, ..selection },
+                    &[revision.id().bytes],
+                    limit,
+                )
+            })
+            .unwrap()
+        };
+        let limited_budget = Limits {
+            scan_blob_bytes: body.len() as u64 - 1,
+            ..Limits::default()
+        };
+        for mode in [listing::Mode::Metadata, listing::Mode::WithPayloads] {
+            let limited = read(mode, limited_budget);
+            assert!(limited.records_complete());
+            assert!(limited.blob_scan_limited);
+            assert_eq!(limited.validation_complete(), None);
+            assert!(limited.validation.is_none());
+            assert!(limited.payloads.is_none());
+        }
+
+        let complete = read(listing::Mode::Metadata, Limits::default());
+        assert!(complete.records_complete());
+        assert!(!complete.blob_scan_limited);
+        assert_eq!(complete.validation_complete(), Some(true));
+        let validation = complete.validation.unwrap();
+        assert_eq!(
+            (validation.valid, validation.invalid, validation.pending),
+            (1, 1, 0)
+        );
     }
 }

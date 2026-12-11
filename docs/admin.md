@@ -196,7 +196,7 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 | `payloads_complete` | `with_payloads` で、掲載RevisionのBlobをローカルでハッシュ・宣言長まで確認できた。`missing_payloads` は不足するBlob IDの件数。同じIDは一件とし、未取得の掲載Revisionがあれば件数は `null`。宣言長不一致は `payload_length_mismatches` に表示する。`metadata` では `not_requested` |
 | `validation_complete` | 一覧と必要親の現在の確定評価に保留がない。`validation` に有効・不正・保留の内訳を表示する。入力更新後に評価をまだ確定していなければ内訳は `null` |
 
-確定一覧がなければ対象の完了は `null` です。停止中の読取りは1万ID・RecordとBlobそれぞれ64 MiB・合計60秒を上限とします。上限で判定できない軸は `null` とし、`coverage_status` は `record_budget` または `payload_budget` を返します。大きな範囲の状態を分割して集計する処理は後続です。状態表示は通信や評価の確定を行わず、pin・公開許可を変更しません。
+確定一覧がなければ対象の完了は `null` です。停止中の読取りは1万ID・RecordとBlobそれぞれ64 MiB・合計60秒を上限とします。上限で判定できない軸は `null` とし、`coverage_status` は `record_budget` または `blob_budget` を返します。`blob_budget` には、不正根拠のBlobを再検査する際の予算超過も含みます。大きな範囲の状態を分割して集計する処理は後続です。状態表示は通信や評価の確定を行わず、pin・公開許可を変更しません。
 
 ## Restricted投稿トークンの管理
 

@@ -332,7 +332,7 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "payloads_complete": payloads_complete,
                 "missing_payloads": payloads.and_then(|value| value.missing),
                 "payload_length_mismatches": payloads.map(|value| value.length_mismatches),
-                "validation_complete": coverage.map(|value| value.validation_complete()),
+                "validation_complete": coverage.and_then(|value| value.validation_complete()),
                 "validation": validation,
                 "freshness": {
                     "last_success_at": status.last_success_at,

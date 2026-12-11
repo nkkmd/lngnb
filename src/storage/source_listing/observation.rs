@@ -188,18 +188,20 @@ impl RecordStore {
                 .unwrap_or((None, None, None));
             let (coverage, coverage_status) = match complete_listing_ids(conn, &key)? {
                 None => (None, "unobserved"),
-                Some(ids) => match completeness::scan(conn, directory, selection, &ids) {
-                    Ok(result) => {
-                        let status = if result.payload_scan_limited {
-                            "payload_budget"
-                        } else {
-                            "checked"
-                        };
-                        (Some(result), status)
+                Some(ids) => {
+                    match completeness::scan(conn, directory, selection, &ids, Limits::default()) {
+                        Ok(result) => {
+                            let status = if result.blob_scan_limited {
+                                "blob_budget"
+                            } else {
+                                "checked"
+                            };
+                            (Some(result), status)
+                        }
+                        Err(StorageError::BudgetExceeded) => (None, "record_budget"),
+                        Err(err) => return Err(err),
                     }
-                    Err(StorageError::BudgetExceeded) => (None, "record_budget"),
-                    Err(err) => return Err(err),
-                },
+                }
             };
             Ok(Some(DiscoveryStatus {
                 last_success_at,
