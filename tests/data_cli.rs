@@ -1584,6 +1584,160 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
 }
 
 #[test]
+fn source_parent_step_rechecks_provisional_parents_when_genesis_arrives() {
+    use lngnb::{
+        cbor::Value,
+        id::Kind,
+        storage::{Reason, Validation},
+    };
+    use serde_json::json;
+    use std::{io::Write, net::TcpListener};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    success(source_cli(
+        &data,
+        "source-register",
+        &[
+            "--url",
+            &format!("http://{peer}"),
+            "--allow-loopback-ip",
+            "127.0.0.1",
+        ],
+    ));
+
+    let fixture = fixture();
+    let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
+    let genesis = record("genesis");
+    let genesis_id = genesis.id();
+    let mut body = record("revision").body().clone();
+    // 公開fixtureと別の試験鍵で、同じGenesisを指す親を署名する。運用には使わない。
+    let other = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let parent = LocalRecord::sign(body.clone(), &other).unwrap();
+    let parent_id = parent.id();
+    let Value::Map(fields) = &mut body else {
+        panic!("Revision body")
+    };
+    fields
+        .iter_mut()
+        .find(|(name, _)| name == "parents")
+        .unwrap()
+        .1 = Value::Array(vec![Value::Bytes(parent_id.bytes.to_vec())]);
+    let publisher = ed25519_dalek::SigningKey::from_bytes(
+        &unhex(fixture["seed_hex"].as_str().unwrap())
+            .try_into()
+            .unwrap(),
+    );
+    let root = LocalRecord::sign(body, &publisher).unwrap();
+    let root_id = root.id();
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.insert(&parent).unwrap();
+    writer.insert(&root).unwrap();
+    writer.finish().unwrap();
+
+    let server = std::thread::spawn(move || {
+        let respond = |target: &str, status: &str, media: &str, body: &[u8]| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_source_request(&mut stream);
+            assert!(
+                request.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
+                "{request}"
+            );
+            let mut response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
+                body.len(),
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            stream.write_all(&response).unwrap();
+        };
+        let info = || {
+            respond("/v1/info", "200 OK", "application/json", json!({
+            "api_version":"lngnb-http-1", "validation_rules":"lngnb-validation-1",
+            "record_profiles":[lngnb::record::PROFILE], "features":["pull_listing"],
+            "limits":{"max_record_bytes":"2097152","max_blob_bytes":"16777216","max_page_size":500,"snapshot_ttl_seconds":600}
+        }).to_string().as_bytes())
+        };
+        info();
+        respond(
+            &format!(
+                "/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode=metadata&page_size=100"
+            ),
+            "200 OK",
+            "application/json",
+            json!({
+                "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
+                "knowledge_id":knowledge.to_string(),"genesis_record_id":genesis_id.to_string(),
+                "scope":"public","mode":"metadata","snapshot_id":format!("st1_{}", "a".repeat(52)),
+                "expires_at":"2099-12-11T00:00:00.000Z","next_cursor":null,
+                "record_ids":[root_id.to_string()],"listing_complete":true
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let target = format!("/v1/records/{genesis_id}?scope=public&genesis_id={genesis_id}");
+        info();
+        respond(&target, "404 Not Found", "application/cbor", &[]);
+        info();
+        respond(&target, "200 OK", "application/cbor", genesis.bytes());
+    });
+
+    let selection = [
+        "--knowledge-id",
+        &knowledge.to_string(),
+        "--genesis-id",
+        &genesis_id.to_string(),
+    ];
+    success(source_cli(&data, "source-save-listing", &selection));
+    let mut origin = selection.to_vec();
+    let root_arg = root_id.to_string();
+    origin.extend(["--record-id", &root_arg]);
+    let step = || source_cli(&data, "source-parent-step", &origin);
+    let rejected_get = step();
+    assert!(String::from_utf8_lossy(&rejected_get.stderr).contains("HTTP 404"));
+    reject(rejected_get, 1);
+    let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();
+    assert_eq!(report(step())["outcome"], "parent_search_waiting");
+    let db = Connection::open(data.join("database.sqlite")).unwrap();
+    let state = || {
+        db.query_row(
+            "SELECT state FROM replication_parent_frontier WHERE record_id=?1",
+            [&parent_id.bytes],
+            |r| r.get::<_, u32>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(state(), 3);
+    let mut manual = origin.clone();
+    let genesis_arg = genesis_id.to_string();
+    manual.extend(["--parent-id", &genesis_arg]);
+    assert_eq!(
+        report(source_cli(&data, "source-fetch-parent", &manual))["outcome"],
+        "parent_stored"
+    );
+    server.join().unwrap();
+    assert_eq!(report(step())["outcome"], "parent_search_rejected");
+    assert_eq!(state(), 2);
+
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    let result = store
+        .evaluate(Default::default())
+        .unwrap()
+        .records
+        .into_iter()
+        .find(|item| item.record_id == root_id)
+        .unwrap();
+    assert_eq!(result.validation, Validation::Invalid);
+    assert_eq!(result.reason, Some(Reason::InvalidParent));
+}
+
+#[test]
 fn source_registration_is_local_exact_and_idempotent() {
     let temp = Temp::new();
     let data = temp.data();
