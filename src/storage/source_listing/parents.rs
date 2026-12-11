@@ -98,7 +98,7 @@ pub(super) fn expanded(conn: &Connection, key: &ScopeKey, id: Id) -> Result<bool
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM replication_parent_frontier WHERE source_generation=?1
          AND profile=?2 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6
-         AND record_id=?7 AND state=1 AND kind=1)",
+         AND record_id=?7 AND state IN (1,3) AND kind=1)",
         key.record_params(&id.bytes),
         |row| row.get(0),
     )?)
