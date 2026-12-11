@@ -58,6 +58,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         | "source-save-listing"
         | "source-fetch-record"
         | "source-record-queue"
+        | "source-record-coverage-step"
         | "source-fetch-next"
         | "source-fetch-parent"
         | "source-parent-step"

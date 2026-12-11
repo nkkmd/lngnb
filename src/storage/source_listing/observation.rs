@@ -27,15 +27,12 @@ pub struct DiscoveryStatus {
     pub listed_count: Option<usize>,
     pub coverage: Option<completeness::Coverage>,
     pub coverage_status: &'static str,
+    pub record_coverage: Option<RecordCoverageProgress>,
 }
 
 pub(super) fn start(conn: &mut Connection, key: &ScopeKey, version: i64) -> Result<()> {
     let tx = conn.transaction()?;
-    if version < SCHEMA_VERSION {
-        parents::prepare_schema(&tx, version)?;
-        tx.execute_batch(OBSERVATION_SCHEMA)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    }
+    prepare_schema(&tx, version)?;
     let now = clock(&tx)?;
     let [source, profile, knowledge, genesis, scope, mode] = key.params();
     let changed = tx.execute(
@@ -64,6 +61,15 @@ pub(super) fn start(conn: &mut Connection, key: &ScopeKey, version: i64) -> Resu
         return Err(StorageError::BudgetExceeded);
     }
     tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn prepare_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < LISTING_OBSERVATION_SCHEMA_VERSION {
+        parents::prepare_schema(tx, version)?;
+        tx.execute_batch(OBSERVATION_SCHEMA)?;
+        tx.pragma_update(None, "user_version", LISTING_OBSERVATION_SCHEMA_VERSION)?;
+    }
     Ok(())
 }
 
@@ -130,7 +136,7 @@ impl RecordStore {
             }
             let key = ScopeKey::load(conn, name, selection)?;
             let now = clock(conn)?;
-            let attempt = if version < SCHEMA_VERSION {
+            let attempt = if version < LISTING_OBSERVATION_SCHEMA_VERSION {
                 None
             } else {
                 conn.query_row(
@@ -203,6 +209,19 @@ impl RecordStore {
                     }
                 }
             };
+            let record_coverage = if version >= SCHEMA_VERSION && listed_count.is_some() {
+                record_coverage::load(conn, &key)?.map(|(_, progress)| progress)
+            } else {
+                None
+            };
+            if let Some(progress) = &record_coverage {
+                if listed_count.is_none_or(|count| {
+                    progress.listed_cursor > count
+                        || progress.finished && progress.listed_cursor != count
+                }) {
+                    return Err(StorageError::Corrupt);
+                }
+            }
             Ok(Some(DiscoveryStatus {
                 last_success_at,
                 last_attempt_at,
@@ -213,6 +232,7 @@ impl RecordStore {
                 listed_count,
                 coverage,
                 coverage_status,
+                record_coverage,
             }))
         })
     }

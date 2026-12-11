@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` / `source-fetch-blob` / `source-status` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-record-coverage-step` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` / `source-fetch-blob` / `source-status` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -107,7 +107,7 @@
 
 出力はローカル管理用のJSONです。`registered` は新規登録、`unchanged` は同じ名前と設定の再実行、`saved` は照会を示します。同じ名前の別設定は拒否します。未登録・排他競合・名前の競合では終了1、入力不正では終了2です。保存・照会時のSQLiteやI/Oのエラーでは終了3を返し、保存結果は `source-show` で確認できます。登録はネットワーク接続、pin採用、複製開始から独立しています。
 
-新しく初期化する領域はschema 45です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
+新しく初期化する領域はschema 46です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
 
 `source-probe` は接続のたびに登録名を解決し、許可済みの数値IPとポートへ直接接続します。HTTPSでは登録ホスト名またはIPに対して、TLS 1.3の証明書を照合します。内部リレーのCAが必要な場合は `--ca-file PEM` を明示します。DNS解決からTLSの完了までの既定期限は10秒です。`connected` はTCP接続と、HTTPSの場合のTLS検証の成功を表します。HTTP要求は送らず、互換性確認、同期、保存設定の変更は行いません。
 
@@ -196,7 +196,17 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 | `payloads_complete` | `with_payloads` で、掲載RevisionのBlobをローカルでハッシュ・宣言長まで確認できた。`missing_payloads` は不足するBlob IDの件数。同じIDは一件とし、未取得の掲載Revisionがあれば件数は `null`。宣言長不一致は `payload_length_mismatches` に表示する。`metadata` では `not_requested` |
 | `validation_complete` | 一覧と必要親の現在の確定評価に保留がない。`validation` に有効・不正・保留の内訳を表示する。入力更新後に評価をまだ確定していなければ内訳は `null` |
 
-確定一覧がなければ対象の完了は `null` です。停止中の読取りは1万ID・RecordとBlobそれぞれ64 MiB・合計60秒を上限とします。上限で判定できない軸は `null` とし、`coverage_status` は `record_budget` または `blob_budget` を返します。`blob_budget` には、不正根拠のBlobを再検査する際の予算超過も含みます。大きな範囲の状態を分割して集計する処理は後続です。状態表示は通信や評価の確定を行わず、pin・公開許可を変更しません。
+確定一覧がなければ対象の完了は `null` です。停止中の読取りは1万ID・RecordとBlobそれぞれ64 MiB・合計60秒を上限とします。上限で判定できない軸は `null` とし、`coverage_status` は `record_budget` または `blob_budget` を返します。`blob_budget` には、不正根拠のBlobを再検査する際の予算超過も含みます。状態表示は通信や評価の確定を行わず、pin・公開許可を変更しません。
+
+確定一覧のRecordと必要親が一回の読取り予算に収まらないときは、停止中に以下の操作を繰り返します。
+
+```sh
+./target/release/lngnb admin source-record-coverage-step --data-dir /path/to/data --name library --knowledge-id "$KNOWLEDGE_ID" --genesis-id "$GENESIS_ID"
+```
+
+同じ `--scope` と `--mode` の確定一覧を使います。一操作で照合するIDは最大1万件、Recordの読取りは最大64 MiB、処理時間は最大60秒です。`--limit` で一操作の処理数を小さくできます。`record_coverage` の `listed_cursor` は一覧のうち照合処理へ進めた数、`checked_records` は親も含めて結果を記録した重複なしのID数です。`finished` は集計の終了を示します。集計終了後の `records_complete` が `false` の場合は、欠落または範囲違いが残っています。`source-status` は進捗を読み取り、一回の診断で判定できない場合には確定したRecord集計を使用します。Blob保持と依存評価には、それぞれの判定が必要です。
+
+確定一覧の差替え、通常保存Recordの追加、保存領域の名前空間の変更後は、新しい入力で集計します。途中の照合位置と集計値は同じトランザクションで保存します。作業中のIDの保存は領域全体で100万件を上限とし、予約容量を確保します。最初の分割集計の保存時に、旧形式の領域をschema 46へ更新します。
 
 ## Restricted投稿トークンの管理
 
