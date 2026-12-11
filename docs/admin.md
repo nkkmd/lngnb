@@ -188,6 +188,16 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 
 鮮度の既定の基準は24時間です。`--freshness-seconds` は表示時にだけ指定でき、同期の実行や公開許可は変更しません。未照合なら `unobserved`、基準内なら `within_threshold`、基準に達すると `recheck_recommended`、時計が記録より戻っていれば `time_uncertain` を返します。ここでの `listing_complete` は確定一覧が存在することを示します。Record・親・Blobの取得や検査の完了は別の状態です。最初の `source-save-listing` の試行記録と同時に、既存の保存領域を形式45へ移行します。旧バイナリで使う予定がある場合は、操作前に停止中の領域全体を別の場所に保全してください。
 
+同じ停止中の読取りで、最新の確定一覧に対する次の状態も表示します。
+
+| 項目 | 判定 |
+|---|---|
+| `records_complete` | 掲載IDと、ローカルで照合できた署名済み参照から判明するGenesis・必要親を同じ範囲で保持している。`missing_records` は判明した不足IDの件数で、範囲違いは `scope_mismatches` に表示する |
+| `payloads_complete` | `with_payloads` で、掲載RevisionのBlobをローカルでハッシュ・宣言長まで確認できた。`missing_payloads` は不足するBlob IDの件数。同じIDは一件とし、未取得の掲載Revisionがあれば件数は `null`。宣言長不一致は `payload_length_mismatches` に表示する。`metadata` では `not_requested` |
+| `validation_complete` | 一覧と必要親の現在の確定評価に保留がない。`validation` に有効・不正・保留の内訳を表示する。入力更新後に評価をまだ確定していなければ内訳は `null` |
+
+確定一覧がなければ対象の完了は `null` です。停止中の読取りは1万ID・RecordとBlobそれぞれ64 MiB・合計60秒を上限とします。上限で判定できない軸は `null` とし、`coverage_status` は `record_budget` または `payload_budget` を返します。大きな範囲の状態を分割して集計する処理は後続です。状態表示は通信や評価の確定を行わず、pin・公開許可を変更しません。
+
 ## Restricted投稿トークンの管理
 
 停止中の既存領域で、全起動検査と排他取得を経て投稿資格を変更します。

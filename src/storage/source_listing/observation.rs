@@ -25,6 +25,8 @@ pub struct DiscoveryStatus {
     pub assessment: &'static str,
     pub age_seconds: Option<u64>,
     pub listed_count: Option<usize>,
+    pub coverage: Option<completeness::Coverage>,
+    pub coverage_status: &'static str,
 }
 
 pub(super) fn start(conn: &mut Connection, key: &ScopeKey, version: i64) -> Result<()> {
@@ -121,7 +123,7 @@ impl RecordStore {
         selection: Selection,
         threshold_seconds: u64,
     ) -> Result<Option<DiscoveryStatus>> {
-        Self::read_stopped_snapshot(path, |conn| {
+        Self::read_stopped_snapshot_with_directory(path, |conn, directory| {
             let version = source_registry::schema_version(conn)?;
             if version < REGISTRY_SCHEMA_VERSION || source_registry::load(conn, name)?.is_none() {
                 return Ok(None);
@@ -184,6 +186,21 @@ impl RecordStore {
             let (last_attempt_at, last_attempt_result, last_attempt_reason) = attempt
                 .map(|item| (Some(item.time), Some(item.result), item.reason))
                 .unwrap_or((None, None, None));
+            let (coverage, coverage_status) = match complete_listing_ids(conn, &key)? {
+                None => (None, "unobserved"),
+                Some(ids) => match completeness::scan(conn, directory, selection, &ids) {
+                    Ok(result) => {
+                        let status = if result.payload_scan_limited {
+                            "payload_budget"
+                        } else {
+                            "checked"
+                        };
+                        (Some(result), status)
+                    }
+                    Err(StorageError::BudgetExceeded) => (None, "record_budget"),
+                    Err(err) => return Err(err),
+                },
+            };
             Ok(Some(DiscoveryStatus {
                 last_success_at,
                 last_attempt_at,
@@ -192,6 +209,8 @@ impl RecordStore {
                 assessment,
                 age_seconds,
                 listed_count,
+                coverage,
+                coverage_status,
             }))
         })
     }
