@@ -2,9 +2,9 @@ use super::{AppError, Command, Error};
 use lngnb::id::{Id, Kind};
 use lngnb::replication::{info, listing, record as remote_record, transport};
 use lngnb::storage::{
-    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError,
-    MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome, ParentStep, RecordStore, SourceName,
-    SourceRegistration,
+    DEFAULT_FRESHNESS_SECONDS, ListedRecordError, ListedRecordOutcome, ListingOutcome,
+    ListingRunError, MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome, ParentStep, RecordStore,
+    SourceName, SourceRegistration,
 };
 use std::{
     ffi::OsString,
@@ -18,6 +18,7 @@ pub(super) enum Action {
     Register(SourceRegistration),
     Show(SourceName),
     Queue(SourceName, listing::Selection, usize),
+    Status(SourceName, listing::Selection, u64),
     Contact {
         name: SourceName,
         ca: Option<PathBuf>,
@@ -55,6 +56,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let parent_step = command == "source-parent-step";
     let blob = command == "source-fetch-blob";
     let queue = command == "source-record-queue";
+    let status = command == "source-status";
     let contact = records
         || fetch
         || next
@@ -62,7 +64,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         || parent_step
         || blob
         || matches!(command, "source-probe" | "source-info");
-    let selected = records || fetch || next || parent || parent_step || blob || queue;
+    let selected = records || fetch || next || parent || parent_step || blob || queue || status;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
@@ -72,6 +74,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let mut record_id = None;
     let mut parent_id = None;
     let mut queue_limit = None;
+    let mut freshness = None;
     let (mut knowledge, mut genesis, mut scope, mut mode, mut page_size) =
         (None, None, None, None, None);
     let (mut internal, mut loopback) = (Vec::new(), Vec::new());
@@ -157,6 +160,16 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .ok_or_else(usage)?,
                 );
             }
+            Some("--freshness-seconds") if status && freshness.is_none() => {
+                freshness = Some(
+                    value
+                        .to_str()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&seconds| seconds > 0)
+                        .ok_or_else(usage)?,
+                );
+            }
             Some("--allow-internal-ip") if register => internal.push(
                 value
                     .to_str()
@@ -192,6 +205,12 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         )
     } else if queue {
         Action::Queue(name, selection()?, queue_limit.unwrap_or(100))
+    } else if status {
+        Action::Status(
+            name,
+            selection()?,
+            freshness.unwrap_or(DEFAULT_FRESHNESS_SECONDS),
+        )
     } else if contact {
         Action::Contact {
             name,
@@ -277,6 +296,34 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "waiting_count": queue.waiting_count,
                 "more_waiting": queue.waiting_count > waiting.len(),
                 "waiting_records": waiting,
+            });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
+        Action::Status(name, selection, threshold) => {
+            let status =
+                RecordStore::read_source_discovery_status(path, &name, selection, threshold)
+                    .map_err(Error::Source)?
+                    .ok_or(Error::SourceMissing)?;
+            let report = serde_json::json!({
+                "outcome": "source_status",
+                "name": name.as_str(),
+                "knowledge_id": selection.knowledge.to_string(),
+                "genesis_record_id": selection.genesis.to_string(),
+                "scope": selection.scope.as_str(),
+                "mode": selection.mode.as_str(),
+                "listing_complete": status.listed_count.is_some(),
+                "listed_count": status.listed_count,
+                "freshness": {
+                    "last_success_at": status.last_success_at,
+                    "last_attempt_at": status.last_attempt_at,
+                    "last_attempt_result": status.last_attempt_result,
+                    "reason": status.last_attempt_reason,
+                    "assessment": status.assessment,
+                    "age_seconds": status.age_seconds,
+                    "threshold_seconds": threshold,
+                },
             });
             return writeln!(output, "{report}")
                 .and_then(|()| output.flush())

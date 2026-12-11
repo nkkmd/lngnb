@@ -13,8 +13,11 @@ use crate::{
 use rusqlite::ToSql;
 use std::collections::HashSet;
 
+mod observation;
 mod parents;
 mod retry;
+pub(super) use observation::OBSERVATION_SCHEMA;
+pub use observation::{DEFAULT_FRESHNESS_SECONDS, DiscoveryStatus};
 pub(super) use parents::PARENT_SCHEMA;
 pub use parents::ParentStep;
 pub(super) use retry::RETRY_SCHEMA;
@@ -70,7 +73,11 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
         ),
         ("replication_listing_pages", LISTING_PROGRESS_SCHEMA_VERSION),
         ("replication_record_attempts", RECORD_RETRY_SCHEMA_VERSION),
-        ("replication_parent_frontier", SCHEMA_VERSION),
+        (
+            "replication_parent_frontier",
+            PARENT_FRONTIER_SCHEMA_VERSION,
+        ),
+        ("replication_listing_observations", SCHEMA_VERSION),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -747,21 +754,45 @@ impl RecordStore {
     ) -> std::result::Result<ListingOutcome, ListingRunError> {
         let key = self.source_scope(source, selection)?;
         let version = source_registry::schema_version(&self.conn)?;
+        self.listing_write_capacity(version, 0)?;
+        observation::start(&mut self.conn, &key, version)?;
+        let result = self.continue_source_listing(source, ca, &key, page_size);
+        match &result {
+            Ok(ListingOutcome::Complete(_)) => (),
+            Ok(ListingOutcome::Partial { .. }) => {
+                observation::finish(&self.conn, &key, "incomplete", Some("job_budget"))?;
+            }
+            Err(error @ ListingRunError::Remote(_)) => {
+                observation::fail(&self.conn, &key, error)?;
+            }
+            Err(error @ ListingRunError::Storage(_)) => {
+                // 現在の失敗理由を優先し、観測の更新に失敗した場合は開始時の未完了を保つ。
+                let _ = observation::fail(&self.conn, &key, error);
+            }
+        }
+        result
+    }
+
+    fn continue_source_listing(
+        &mut self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        key: &ScopeKey,
+        page_size: usize,
+    ) -> std::result::Result<ListingOutcome, ListingRunError> {
         let mut requests = Requests::start(
             source.endpoint(),
             ca,
             Timeouts::default(),
-            selection,
+            key.selection,
             page_size,
         )?;
         let mut progress = None;
-        if version >= LISTING_PROGRESS_SCHEMA_VERSION {
-            if let Some(id) = progress_key(&self.conn, &key)? {
-                match load_progress(&self.conn, id) {
-                    Ok(saved) => progress = Some(saved),
-                    Err(StorageError::Corrupt) => self.discard_listing_progress(id)?,
-                    Err(error) => return Err(error.into()),
-                }
+        if let Some(id) = progress_key(&self.conn, key)? {
+            match load_progress(&self.conn, id) {
+                Ok(saved) => progress = Some(saved),
+                Err(StorageError::Corrupt) => self.discard_listing_progress(id)?,
+                Err(error) => return Err(error.into()),
             }
         }
         let mut seen_this_job = 0;
@@ -833,11 +864,11 @@ impl RecordStore {
                 let progress_id = progress.as_ref().map(|saved| saved.key);
                 let mut ids = progress.map_or_else(Vec::new, |saved| saved.ids);
                 ids.extend(&page.ids);
-                self.commit_listing(&key, &page, &ids, progress_id)?;
+                self.commit_listing(key, &page, &ids, progress_id)?;
                 return Ok(ListingOutcome::Complete(ids));
             };
             let id =
-                self.save_listing_page(&key, &page, now.as_str(), size, progress.as_ref(), next)?;
+                self.save_listing_page(key, &page, now.as_str(), size, progress.as_ref(), next)?;
             let saved = progress.get_or_insert_with(|| Progress {
                 key: id,
                 page_size: size,
@@ -979,10 +1010,9 @@ impl RecordStore {
         if let Some(id) = progress_id {
             tx.execute("DELETE FROM replication_listing_progress WHERE id=?1", [id])?;
         }
-        if version >= SCHEMA_VERSION {
-            parents::clear(&tx, key)?;
-        }
+        parents::clear(&tx, key)?;
         retry::prune(&tx, key, ids)?;
+        observation::finish(&tx, key, "success", None)?;
         tx.commit()?;
         Ok(())
     }

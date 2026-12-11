@@ -82,6 +82,15 @@ fn add(tx: &Transaction<'_>, key: &ScopeKey, root: Id, entry: &Entry) -> Result<
     )?)
 }
 
+pub(super) fn prepare_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < PARENT_FRONTIER_SCHEMA_VERSION {
+        upgrade(tx, version)?;
+        tx.execute_batch(PARENT_SCHEMA)?;
+        tx.pragma_update(None, "user_version", PARENT_FRONTIER_SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
 pub(super) fn clear(tx: &Transaction<'_>, key: &ScopeKey) -> Result<()> {
     tx.execute(
         "DELETE FROM replication_parent_frontier WHERE source_generation=?1 AND profile=?2
@@ -92,7 +101,7 @@ pub(super) fn clear(tx: &Transaction<'_>, key: &ScopeKey) -> Result<()> {
 }
 
 pub(super) fn expanded(conn: &Connection, key: &ScopeKey, id: Id) -> Result<bool> {
-    if source_registry::schema_version(conn)? < SCHEMA_VERSION {
+    if source_registry::schema_version(conn)? < PARENT_FRONTIER_SCHEMA_VERSION {
         return Ok(false);
     }
     Ok(conn.query_row(
@@ -256,13 +265,7 @@ impl RecordStore {
         let version = source_registry::schema_version(&self.conn)?;
         self.listing_write_capacity(version, 256)?;
         let tx = self.conn.transaction().map_err(StorageError::from)?;
-        if version < SCHEMA_VERSION {
-            upgrade(&tx, version)?;
-            tx.execute_batch(PARENT_SCHEMA)
-                .map_err(StorageError::from)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(StorageError::from)?;
-        }
+        prepare_schema(&tx, version)?;
         let used: usize = tx
             .query_row(
                 "SELECT count(*) FROM replication_parent_frontier WHERE source_generation=?1
@@ -355,7 +358,7 @@ impl RecordStore {
             if Instant::now() >= deadline {
                 return Ok(ParentStep::Partial { depth: entry.depth });
             }
-            self.listing_write_capacity(SCHEMA_VERSION, 256 * dependencies)?;
+            self.listing_write_capacity(PARENT_FRONTIER_SCHEMA_VERSION, 256 * dependencies)?;
             let tx = self.conn.transaction().map_err(StorageError::from)?;
             let mut added = 0;
             if valid && entry.kind == RecordKind::Revision {

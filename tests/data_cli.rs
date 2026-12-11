@@ -229,7 +229,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     Connection::open(data.join("database.sqlite"))
         .unwrap()
         .execute_batch(
-            "DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
+            "DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
              DROP TABLE replication_listing_progress;
              DROP TABLE replication_listings;
              PRAGMA user_version=40;",
@@ -318,6 +318,19 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
         "--page-size",
         "10",
     ];
+    let read_status = |args: &[&str]| {
+        serde_json::from_str::<serde_json::Value>(&success(source_cli(
+            &data,
+            "source-status",
+            args,
+        )))
+        .unwrap()
+    };
+    let status_args = &options[..8];
+    let untouched = read_status(status_args);
+    assert_eq!(untouched["listing_complete"], false);
+    assert_eq!(untouched["freshness"]["assessment"], "unobserved");
+    assert!(untouched["freshness"]["last_attempt_at"].is_null());
     let raw = success(source_cli(&data, "source-records", &options));
     let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(report["outcome"], "inspected");
@@ -342,7 +355,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 43);
+    assert_eq!(version, 45);
     let read_ids = || -> Vec<u8> {
         conn.query_row(
             "SELECT l.record_ids FROM replication_listings l
@@ -357,15 +370,54 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     let complete = [genesis.bytes, revision.bytes].concat();
     assert_eq!(read_ids(), complete);
 
-    // 形式41の確定一覧が、形式42の途中保存を開始しても維持される。
+    let observed = read_status(status_args);
+    assert_eq!(observed["listing_complete"], true);
+    assert_eq!(observed["listed_count"], 2);
+    assert_eq!(observed["freshness"]["last_attempt_result"], "success");
+    assert_eq!(observed["freshness"]["assessment"], "within_threshold");
+    assert_eq!(observed["freshness"]["threshold_seconds"], 86400);
+    let mut other_mode = status_args.to_vec();
+    other_mode[7] = "metadata";
+    assert_eq!(
+        read_status(&other_mode)["freshness"]["assessment"],
+        "unobserved"
+    );
+
+    conn.execute(
+        "UPDATE replication_listings SET observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 hours')",
+        [],
+    ).unwrap();
+    let before_status = snapshot(&data);
+    let mut shorter = status_args.to_vec();
+    shorter.extend(["--freshness-seconds", "3600"]);
+    assert_eq!(
+        read_status(&shorter)["freshness"]["assessment"],
+        "recheck_recommended"
+    );
+    let successful_at = read_status(status_args)["freshness"]["last_success_at"].clone();
+    assert_eq!(snapshot(&data), before_status);
+    conn.execute(
+        "UPDATE replication_listing_observations SET clock_floor='2090-12-10T00:00:00.000Z'",
+        [],
+    )
+    .unwrap();
+    let uncertain = read_status(status_args);
+    assert_eq!(uncertain["freshness"]["assessment"], "time_uncertain");
+    assert!(uncertain["freshness"]["age_seconds"].is_null());
+
+    // 形式41の確定一覧は、観測台帳への移行後に照合失敗しても維持される。
     conn.execute_batch(
-        "DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
+        "DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
          DROP TABLE replication_listing_progress;
          PRAGMA user_version=41;",
     )
     .unwrap();
     reject(source_cli(&data, "source-save-listing", &options), 1);
     assert_eq!(read_ids(), complete);
+    let failed = read_status(status_args);
+    assert_eq!(failed["freshness"]["last_success_at"], successful_at);
+    assert_eq!(failed["freshness"]["last_attempt_result"], "failure");
+    assert_eq!(failed["freshness"]["reason"], "malformed_response");
     let pending = snapshot(&data);
     assert_eq!(
         pending
@@ -382,7 +434,16 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     )
     .unwrap();
     reject(source_cli(&data, "source-save-listing", &options), 3);
-    assert_eq!(snapshot(&data), pending);
+    let outside_observations = |value: Vec<(String, Vec<String>)>| {
+        value
+            .into_iter()
+            .filter(|(name, _)| name != "replication_listing_observations")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        outside_observations(snapshot(&data)),
+        outside_observations(pending)
+    );
     conn.execute_batch("DROP TRIGGER reject_listing_update;")
         .unwrap();
     let raw = success(source_cli(&data, "source-save-listing", &options));
@@ -519,6 +580,16 @@ fn source_save_listing_continues_after_the_job_id_budget() {
     let raw = success(source_cli(&data, "source-save-listing", &options));
     let partial: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(partial["outcome"], "listing_partial");
+    let status = serde_json::from_str::<serde_json::Value>(&success(source_cli(
+        &data,
+        "source-status",
+        &options[..4],
+    )))
+    .unwrap();
+    assert_eq!(status["listing_complete"], false);
+    assert_eq!(status["freshness"]["last_attempt_result"], "incomplete");
+    assert_eq!(status["freshness"]["reason"], "job_budget");
+
     assert_eq!(partial["listing_complete"], false);
     assert_eq!(partial["record_id_count"], 10_000);
     assert!(partial.get("record_ids").is_none());
@@ -754,7 +825,7 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
     assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
     assert_eq!(snapshot(&data), before);
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; PRAGMA user_version=42;")
+    conn.execute_batch("DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; PRAGMA user_version=42;")
         .unwrap();
     let out = next("untrusted");
     assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP 503"));
@@ -1166,9 +1237,6 @@ fn source_parent_step_resumes_past_depth_budget_and_waits_for_missing_parent() {
     let data = temp.data();
     success(cli("init", &data));
     let database = Connection::open(data.join("database.sqlite")).unwrap();
-    database
-        .execute_batch("DROP TABLE replication_parent_frontier; PRAGMA user_version=43;")
-        .unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let peer = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1297,6 +1365,12 @@ fn source_parent_step_resumes_past_depth_budget_and_waits_for_missing_parent() {
 
     reject(step("public"), 1);
     success(source_cli(&data, "source-save-listing", &options));
+    database
+        .execute_batch(
+            "DROP TABLE replication_listing_observations; DROP TABLE replication_parent_frontier;
+         PRAGMA user_version=43;",
+        )
+        .unwrap();
     let version = || {
         database
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -1863,7 +1937,7 @@ fn source_registration_upgrades_schema_39_only_on_commit() {
     assert!(writer.insert(&record("genesis")).unwrap());
     writer.finish().unwrap();
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages; DROP TABLE replication_listing_progress;
+    conn.execute_batch("DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages; DROP TABLE replication_listing_progress;
         DROP TABLE replication_listings; DROP TABLE replication_sources; PRAGMA user_version=39;
         CREATE TRIGGER reject_source_history BEFORE INSERT ON history
         WHEN NEW.reason LIKE 'source_registered_local_only:%' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
