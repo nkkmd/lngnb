@@ -80,6 +80,13 @@ impl RecordStore {
         path: &Path,
         read: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
+        Self::read_stopped_snapshot_with_directory(path, |conn, _| read(conn))
+    }
+
+    pub(super) fn read_stopped_snapshot_with_directory<T>(
+        path: &Path,
+        read: impl FnOnce(&Connection, &OwnedFd) -> Result<T>,
+    ) -> Result<T> {
         let dir = directory(path)?;
         check_area(&dir)?;
         check_files(&dir)?;
@@ -93,7 +100,7 @@ impl RecordStore {
         }
         let tx = conn.transaction()?;
         check_format(&tx, SqlInspectionBudget::default())?;
-        let value = read(&tx)?;
+        let value = read(&tx, &dir)?;
         tx.commit()?;
         conn.close().map_err(|(_, e)| StorageError::Sql(e))?;
         Ok(value)

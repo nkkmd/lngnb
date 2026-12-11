@@ -1089,11 +1089,18 @@ impl RecordStore {
     }
 
     fn record_with_byte_budget(&self, id: Id, remaining_bytes: u64) -> Result<Option<LocalRecord>> {
+        Self::read_record_with_byte_budget(&self.conn, id, remaining_bytes)
+    }
+
+    fn read_record_with_byte_budget(
+        conn: &Connection,
+        id: Id,
+        remaining_bytes: u64,
+    ) -> Result<Option<LocalRecord>> {
         if id.kind != Kind::Record {
             return Err(StorageError::Corrupt);
         }
-        let length: Option<i64> = self
-            .conn
+        let length: Option<i64> = conn
             .query_row(
                 "SELECT length(bytes) FROM records WHERE id=?1",
                 [&id.bytes],
@@ -1108,8 +1115,7 @@ impl RecordStore {
                 return Err(StorageError::BudgetExceeded);
             }
         }
-        let bytes: Option<Vec<u8>> = self
-            .conn
+        let bytes: Option<Vec<u8>> = conn
             .query_row("SELECT bytes FROM records WHERE id=?1", [&id.bytes], |r| {
                 r.get(0)
             })

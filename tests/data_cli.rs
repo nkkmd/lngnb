@@ -587,6 +587,8 @@ fn source_save_listing_continues_after_the_job_id_budget() {
     )))
     .unwrap();
     assert_eq!(status["listing_complete"], false);
+    assert_eq!(status["coverage_status"], "unobserved");
+    assert_eq!(status["records_complete"], serde_json::Value::Null);
     assert_eq!(status["freshness"]["last_attempt_result"], "incomplete");
     assert_eq!(status["freshness"]["reason"], "job_budget");
 
@@ -603,6 +605,14 @@ fn source_save_listing_continues_after_the_job_id_budget() {
     assert_eq!(ids[0], record_id(0));
     assert_eq!(ids[10_000], record_id(10_000));
     server.join().unwrap();
+    let status: serde_json::Value =
+        serde_json::from_str(&success(source_cli(&data, "source-status", &options[..4]))).unwrap();
+    assert_eq!(status["listing_complete"], true);
+    assert_eq!(status["coverage_status"], "record_budget");
+    assert_eq!(status["records_complete"], serde_json::Value::Null);
+    assert_eq!(status["missing_records"], serde_json::Value::Null);
+    assert_eq!(status["payloads_complete"], "not_requested");
+    assert_eq!(status["validation_complete"], serde_json::Value::Null);
 }
 
 #[test]
@@ -1080,6 +1090,14 @@ fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() 
             .find(|record| record.record_id == child_id)
             .unwrap()
     };
+    let status = || {
+        serde_json::from_str::<serde_json::Value>(&success(source_cli(
+            &data,
+            "source-status",
+            &options,
+        )))
+        .unwrap()
+    };
 
     let server = std::thread::spawn(move || {
         let reply = |target: &str, status: &str, media: &str, body: &[u8]| {
@@ -1169,6 +1187,11 @@ fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() 
     reject(fetch(child_id, child_id, "public"), 1);
 
     assert_eq!(assess().reason, Some(Reason::MissingGenesis));
+    let report_before_parents = status();
+    assert_eq!(report_before_parents["records_complete"], false);
+    assert_eq!(report_before_parents["missing_records"], 2);
+    assert_eq!(report_before_parents["payloads_complete"], "not_requested");
+    assert_eq!(report_before_parents["validation_complete"], false);
     let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();
     assert_eq!(
         report(fetch(child_id, genesis_id, "public"))["outcome"],
@@ -1192,6 +1215,17 @@ fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() 
     };
     reject(fetch(child_id, parent_id, "public"), 1);
     failed("http_404");
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.revalidate(Default::default()).unwrap();
+    writer.finish().unwrap();
+    let waiting = status();
+    assert_eq!(waiting["records_complete"], false);
+    assert_eq!(waiting["missing_records"], 1);
+    assert_eq!(waiting["validation_complete"], false);
+    assert_eq!(waiting["validation"]["pending"], 1);
     reject(fetch(child_id, parent_id, "public"), 1);
     failed("record_id_mismatch");
     assert_eq!(
@@ -1206,6 +1240,27 @@ fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() 
     );
     assert_eq!(snapshot(&data), before);
     assert_eq!(assess().validation, Validation::Valid);
+    let retained = status();
+    assert_eq!(retained["records_complete"], true);
+    assert_eq!(retained["missing_records"], 0);
+    assert_eq!(retained["validation_complete"], false);
+    assert!(retained["validation"].is_null());
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.revalidate(Default::default()).unwrap();
+    writer.finish().unwrap();
+    let before = snapshot(&data);
+    let complete = status();
+    assert_eq!(complete["records_complete"], true);
+    assert_eq!(complete["payloads_complete"], "not_requested");
+    assert_eq!(complete["validation_complete"], true);
+    assert_eq!(
+        complete["validation"],
+        json!({"valid":3,"invalid":0,"pending":0})
+    );
+    assert_eq!(snapshot(&data), before);
     for table in ["replication_record_attempts", "publication_changes"] {
         let count: u32 = conn
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
@@ -1567,8 +1622,19 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
     reject(fetch(revision_id, "with_payloads", "public"), 1);
     let mut with_payloads = options.to_vec();
     with_payloads.extend(["--mode", "with_payloads"]);
+    let status = || {
+        serde_json::from_str::<serde_json::Value>(&success(source_cli(
+            &data,
+            "source-status",
+            &with_payloads,
+        )))
+        .unwrap()
+    };
     success(source_cli(&data, "source-save-listing", &with_payloads));
     reject(fetch(revision_id, "with_payloads", "public"), 1);
+    let unknown = status();
+    assert_eq!(unknown["payloads_complete"], false);
+    assert!(unknown["missing_payloads"].is_null());
     let mut writer = RecordStore::open(&data, Limits::default())
         .unwrap()
         .begin()
@@ -1576,7 +1642,13 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
     writer.insert(&genesis).unwrap();
     writer.insert(&revision).unwrap();
     writer.insert(&wrong).unwrap();
+    writer.revalidate(Default::default()).unwrap();
     writer.finish().unwrap();
+    let missing = status();
+    assert_eq!(missing["records_complete"], true);
+    assert_eq!(missing["payloads_complete"], false);
+    assert_eq!(missing["missing_payloads"], 1);
+    assert_eq!(missing["validation_complete"], true);
     reject(fetch(revision_id, "metadata", "public"), 1);
     reject(fetch(revision_id, "with_payloads", "untrusted"), 1);
     reject(fetch(genesis_id, "with_payloads", "public"), 1);
@@ -1608,6 +1680,23 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
     assert_eq!(stored["blob_id"], blob_id.to_string());
     assert_eq!(stored["byte_length"], expected.len().to_string());
     server.join().unwrap();
+
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.revalidate(Default::default()).unwrap();
+    writer.finish().unwrap();
+    let mismatch = status();
+    assert_eq!(mismatch["records_complete"], true);
+    assert_eq!(mismatch["payloads_complete"], false);
+    assert_eq!(mismatch["missing_payloads"], 0);
+    assert_eq!(mismatch["payload_length_mismatches"], 1);
+    assert_eq!(mismatch["validation_complete"], true);
+    assert_eq!(
+        mismatch["validation"],
+        json!({"valid":2,"invalid":1,"pending":0})
+    );
 
     let before = snapshot(&data);
     assert_eq!(

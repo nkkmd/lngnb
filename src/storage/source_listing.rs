@@ -13,6 +13,7 @@ use crate::{
 use rusqlite::ToSql;
 use std::collections::HashSet;
 
+mod completeness;
 mod observation;
 mod parents;
 mod retry;

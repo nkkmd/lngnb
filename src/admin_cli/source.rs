@@ -306,6 +306,16 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 RecordStore::read_source_discovery_status(path, &name, selection, threshold)
                     .map_err(Error::Source)?
                     .ok_or(Error::SourceMissing)?;
+            let coverage = status.coverage.as_ref();
+            let payloads = coverage.and_then(|value| value.payloads.as_ref());
+            let validation = coverage.and_then(|value| value.validation.as_ref()).map(|counts| {
+                serde_json::json!({"valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending})
+            });
+            let payloads_complete = if selection.mode == listing::Mode::Metadata {
+                serde_json::json!("not_requested")
+            } else {
+                serde_json::json!(payloads.map(|value| value.complete))
+            };
             let report = serde_json::json!({
                 "outcome": "source_status",
                 "name": name.as_str(),
@@ -315,6 +325,15 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "mode": selection.mode.as_str(),
                 "listing_complete": status.listed_count.is_some(),
                 "listed_count": status.listed_count,
+                "coverage_status": status.coverage_status,
+                "records_complete": coverage.map(|value| value.records_complete()),
+                "missing_records": coverage.map(|value| value.missing_records),
+                "scope_mismatches": coverage.map(|value| value.scope_mismatches),
+                "payloads_complete": payloads_complete,
+                "missing_payloads": payloads.and_then(|value| value.missing),
+                "payload_length_mismatches": payloads.map(|value| value.length_mismatches),
+                "validation_complete": coverage.and_then(|value| value.validation_complete()),
+                "validation": validation,
                 "freshness": {
                     "last_success_at": status.last_success_at,
                     "last_attempt_at": status.last_attempt_at,

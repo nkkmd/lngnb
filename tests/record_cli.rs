@@ -1437,6 +1437,13 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
     origin.signal("-TERM");
     assert!(origin.wait().success());
 
+    let status_args = [&selection[..], &["--mode", "with_payloads"]].concat();
+    let retained = source(&downstream, "source-status", &status_args);
+    assert_eq!(retained["records_complete"], true);
+    assert_eq!(retained["payloads_complete"], true);
+    assert_eq!(retained["missing_payloads"], 0);
+    assert_eq!(retained["validation_complete"], false);
+
     let request = |address, path: &str| {
         let mut client = verified_https_client(&cert, address);
         write!(client, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
@@ -1517,6 +1524,10 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
             fetch_citing(temp, "source-fetch-blob", citing_id)["outcome"],
             "blob_already_stored"
         );
+        let complete = source(temp, "source-status", &status_args);
+        assert_eq!(complete["records_complete"], true);
+        assert_eq!(complete["payloads_complete"], true);
+        assert_eq!(complete["validation_complete"], true);
         let (mut restarted, address) = serve(temp);
         let after = links(address, parent_id, "cited-by");
         assert_eq!(after["count"], cited_by["count"]);
