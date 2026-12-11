@@ -17,7 +17,7 @@ CREATE TABLE replication_parent_frontier (
  record_id BLOB NOT NULL CHECK(length(record_id)=32),
  depth INTEGER NOT NULL CHECK(depth BETWEEN 0 AND 100000),
  kind INTEGER NOT NULL CHECK(kind IN (0,1)),
- state INTEGER NOT NULL CHECK(state IN (0,1,2)),
+ state INTEGER NOT NULL CHECK(state IN (0,1,2,3)),
  PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode,root_id,record_id),
  FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
  REFERENCES replication_listings(source_generation,profile,knowledge,genesis,scope,mode)
@@ -113,7 +113,7 @@ pub(super) fn expanded(conn: &Connection, key: &ScopeKey, id: Id) -> Result<bool
     )?)
 }
 
-fn next(conn: &Connection, key: &ScopeKey, root: Id) -> Result<Option<Entry>> {
+fn next(conn: &Connection, key: &ScopeKey, root: Id, has_genesis: bool) -> Result<Option<Entry>> {
     let now = retry::clock(conn)?;
     let [source, profile, knowledge, genesis, scope, mode, root] = key.record_params(&root.bytes);
     let entry = conn
@@ -124,11 +124,21 @@ fn next(conn: &Connection, key: &ScopeKey, root: Id) -> Result<Option<Entry>> {
            AND a.knowledge=f.knowledge AND a.genesis=f.genesis AND a.scope=f.scope
            AND a.mode=f.mode AND a.record_id=f.record_id
          WHERE f.source_generation=?1 AND f.profile=?2 AND f.knowledge=?3 AND f.genesis=?4
-           AND f.scope=?5 AND f.mode=?6 AND f.root_id=?7 AND f.state=0
+           AND f.scope=?5 AND f.mode=?6 AND f.root_id=?7 AND f.state IN (0,?9)
            AND (a.record_id IS NULL OR (a.last_at<=?8 AND a.next_at<=?8)
                 OR EXISTS(SELECT 1 FROM records r WHERE r.id=f.record_id))
          ORDER BY f.depth,f.kind,f.record_id LIMIT 1",
-            params![source, profile, knowledge, genesis, scope, mode, root, now],
+            params![
+                source,
+                profile,
+                knowledge,
+                genesis,
+                scope,
+                mode,
+                root,
+                now,
+                if has_genesis { 3 } else { 0 }
+            ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, u32>(2)?)),
         )
         .optional()?;
@@ -180,7 +190,7 @@ fn settled(conn: &Connection, key: &ScopeKey, root: Id) -> Result<ParentStep> {
         return Ok(waiting);
     }
     let state: u32 = conn.query_row(
-        "SELECT coalesce(min(CASE state WHEN 0 THEN 0 WHEN 2 THEN 1 ELSE 2 END),2)
+        "SELECT coalesce(min(CASE state WHEN 0 THEN 0 WHEN 3 THEN 0 WHEN 2 THEN 1 ELSE 2 END),2)
          FROM replication_parent_frontier WHERE source_generation=?1 AND profile=?2
          AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6 AND root_id=?7",
         key.record_params(&root.bytes),
@@ -193,18 +203,24 @@ fn settled(conn: &Connection, key: &ScopeKey, root: Id) -> Result<ParentStep> {
     }
 }
 
+enum Expansion {
+    Checked = 1,
+    Rejected = 2,
+    AwaitingPublisher = 3,
+}
+
 fn update(
     tx: &Transaction<'_>,
     key: &ScopeKey,
     root: Id,
     entry: &Entry,
-    checked: bool,
+    state: Expansion,
 ) -> Result<()> {
     let [source, profile, knowledge, genesis, scope, mode, root] = key.record_params(&root.bytes);
     let count = tx.execute(
         "UPDATE replication_parent_frontier SET state=?9 WHERE source_generation=?1
          AND profile=?2 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6
-         AND root_id=?7 AND record_id=?8 AND state=0",
+         AND root_id=?7 AND record_id=?8 AND state IN (0,3)",
         params![
             source,
             profile,
@@ -214,7 +230,7 @@ fn update(
             mode,
             root,
             entry.id.bytes,
-            if checked { 1 } else { 2 }
+            state as u32
         ],
     )?;
     if count != 1 {
@@ -285,7 +301,7 @@ impl RecordStore {
         let mut depth_limit = None;
         let mut ids_remaining = listing::MAX_IDS;
         loop {
-            let Some(entry) = next(&self.conn, &key, root)? else {
+            let Some(entry) = next(&self.conn, &key, root, genesis.is_some())? else {
                 return Ok(settled(&self.conn, &key, root)?);
             };
             let limit = *depth_limit.get_or_insert(entry.depth.saturating_add(DEPTH_PER_JOB));
@@ -379,7 +395,14 @@ impl RecordStore {
             available = available
                 .checked_sub(added)
                 .ok_or(StorageError::BudgetExceeded)?;
-            update(&tx, &key, root, &entry, valid)?;
+            let expansion = if !valid {
+                Expansion::Rejected
+            } else if entry.kind == RecordKind::Revision && genesis.is_none() {
+                Expansion::AwaitingPublisher
+            } else {
+                Expansion::Checked
+            };
+            update(&tx, &key, root, &entry, expansion)?;
             tx.commit().map_err(StorageError::from)?;
         }
     }
