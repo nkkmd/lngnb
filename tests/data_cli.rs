@@ -229,7 +229,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     Connection::open(data.join("database.sqlite"))
         .unwrap()
         .execute_batch(
-            "DROP TABLE replication_listing_pages;
+            "DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
              DROP TABLE replication_listing_progress;
              DROP TABLE replication_listings;
              PRAGMA user_version=40;",
@@ -342,7 +342,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 42);
+    assert_eq!(version, 43);
     let read_ids = || -> Vec<u8> {
         conn.query_row(
             "SELECT l.record_ids FROM replication_listings l
@@ -359,7 +359,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
 
     // 形式41の確定一覧が、形式42の途中保存を開始しても維持される。
     conn.execute_batch(
-        "DROP TABLE replication_listing_pages;
+        "DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
          DROP TABLE replication_listing_progress;
          PRAGMA user_version=41;",
     )
@@ -690,6 +690,11 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         let target =
             |id| format!("/library/v1/records/{id}?scope=untrusted&genesis_id={genesis_id}");
         listing(knowledge, "untrusted", vec![revision_id, invalid_id]);
+        let unavailable = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+        info();
+        send(&target(revision_id), "application/cbor", unavailable, &[]);
+        info();
+        ok(&target(invalid_id), "application/cbor", &invalid);
         for headers in [
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 302 Found\r\nLocation: /somewhere-else\r\nContent-Length: 0\r\n\r\n",
@@ -706,6 +711,10 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         listing(other, "untrusted", vec![revision_id]);
         info();
         ok(&target(revision_id), "application/cbor", revision.bytes());
+        for _ in 0..3 {
+            info();
+            send(&target(revision_id), "application/cbor", unavailable, &[]);
+        }
         info();
         ok(&target(revision_id), "application/cbor", revision.bytes());
         listing(knowledge, "public", vec![revision_id]);
@@ -732,6 +741,32 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
     );
     assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
     assert_eq!(snapshot(&data), before);
+    let conn = Connection::open(data.join("database.sqlite")).unwrap();
+    conn.execute_batch("DROP TABLE replication_record_attempts; PRAGMA user_version=42;")
+        .unwrap();
+    let out = next("untrusted");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP 503"));
+    reject(out, 1);
+    let waiting = || -> serde_json::Value {
+        serde_json::from_str(&success(queue("untrusted", "2"))).unwrap()
+    };
+    let report = waiting();
+    assert_eq!(report["waiting_count"], 1);
+    let attempt = &report["waiting_records"][0];
+    assert_eq!(attempt["record_id"], revision_id.to_string());
+    assert_eq!(attempt["attempts"], 1);
+    assert_eq!(attempt["reason"], "http_503");
+    assert!(attempt["next_attempt_unix"].as_i64().unwrap() >= attempt["last_attempt_unix"].as_i64().unwrap() + 5);
+    conn.execute("UPDATE replication_record_attempts SET next_at=253402300799", [])
+        .unwrap();
+    let out = next("untrusted");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid_signature"));
+    reject(out, 1);
+    let report = waiting();
+    assert_eq!(report["waiting_count"], 2);
+    assert_eq!(report["waiting_records"][1]["reason"], "invalid_signature");
+    assert!(report["waiting_records"][1]["next_attempt_unix"].is_null());
+    let before = snapshot(&data);
     for want in [
         "HTTP 404",
         "HTTP 302",
@@ -739,11 +774,7 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         "仕様に適合",
         "record_id_mismatch",
     ] {
-        let out = if want == "HTTP 404" {
-            next("untrusted")
-        } else {
-            fetch(knowledge, revision_id, "untrusted")
-        };
+        let out = fetch(knowledge, revision_id, "untrusted");
         assert!(String::from_utf8_lossy(&out.stderr).contains(want));
         reject(out, 1);
         assert_eq!(snapshot(&data), before);
@@ -759,13 +790,32 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
     reject(out, 1);
     assert_eq!(snapshot(&data), both);
 
-    let conn = Connection::open(data.join("database.sqlite")).unwrap();
+    for (count, seconds) in [(2, Some(30)), (3, Some(120)), (4, None)] {
+        conn.execute(
+            "UPDATE replication_record_attempts SET next_at=last_at WHERE record_id=?1",
+            [&revision_id.bytes],
+        ).unwrap();
+        let out = next("untrusted");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP 503"));
+        reject(out, 1);
+        let report = waiting();
+        let attempt = &report["waiting_records"][0];
+        assert_eq!(attempt["attempts"], count);
+        if let Some(seconds) = seconds {
+            assert!(attempt["next_attempt_unix"].as_i64().unwrap() >= attempt["last_attempt_unix"].as_i64().unwrap() + seconds);
+        } else {
+            assert!(attempt["next_attempt_unix"].is_null());
+        }
+    }
+    let report: serde_json::Value = serde_json::from_str(&success(next("untrusted"))).unwrap();
+    assert_eq!(report["outcome"], "waiting_listed_records");
+    assert_eq!(report["waiting_count"], 2);
     conn.execute(
         "UPDATE replication_listings SET expires_at='2001-01-01T00:00:00.000Z'",
         [],
     )
     .unwrap();
-    let raw = success(next("untrusted"));
+    let raw = success(fetch(knowledge, revision_id, "untrusted"));
     let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(report["outcome"], "record_stored");
     assert_eq!(report["record_id"], revision_id.to_string());
@@ -773,6 +823,7 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         serde_json::from_str(&success(queue("untrusted", "1"))).unwrap();
     assert_eq!(pending["locally_present_count"], 1);
     assert_eq!(pending["missing_count"], 1);
+    assert_eq!(pending["waiting_count"], 1);
     assert_eq!(pending["more_missing"], false);
     assert_eq!(
         pending["missing_record_ids"],
@@ -906,7 +957,7 @@ fn source_registration_upgrades_schema_39_only_on_commit() {
     assert!(writer.insert(&record("genesis")).unwrap());
     writer.finish().unwrap();
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE replication_listing_pages; DROP TABLE replication_listing_progress;
+    conn.execute_batch("DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages; DROP TABLE replication_listing_progress;
         DROP TABLE replication_listings; DROP TABLE replication_sources; PRAGMA user_version=39;
         CREATE TRIGGER reject_source_history BEFORE INSERT ON history
         WHEN NEW.reason LIKE 'source_registered_local_only:%' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();

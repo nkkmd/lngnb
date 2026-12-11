@@ -2,7 +2,7 @@ use super::{AppError, Command, Error};
 use lngnb::id::{Id, Kind};
 use lngnb::replication::{info, listing, record as remote_record, transport};
 use lngnb::storage::{
-    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError,
+    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError, NextListedRecordOutcome,
     MAX_RECORD_QUEUE_LIMIT, RecordStore, SourceName, SourceRegistration,
 };
 use std::{
@@ -208,6 +208,19 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 .ok_or(Error::SourceRecordNoListing)?;
             let missing: Vec<_> = queue.missing_ids.iter().map(ToString::to_string).collect();
             let missing_count = queue.listed_count - queue.locally_present_count;
+            let waiting: Vec<_> = queue
+                .waiting_records
+                .iter()
+                .map(|record| {
+                    serde_json::json!({
+                        "record_id": record.id.to_string(),
+                        "attempts": record.attempts,
+                        "last_attempt_unix": record.last_attempt_unix,
+                        "next_attempt_unix": record.next_attempt_unix,
+                        "reason": record.reason,
+                    })
+                })
+                .collect();
             let report = serde_json::json!({
                 "outcome": "record_queue",
                 "name": name.as_str(),
@@ -220,6 +233,9 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "missing_count": missing_count,
                 "more_missing": missing_count > missing.len(),
                 "missing_record_ids": missing,
+                "waiting_count": queue.waiting_count,
+                "more_waiting": queue.waiting_count > waiting.len(),
+                "waiting_records": waiting,
             });
             return writeln!(output, "{report}")
                 .and_then(|()| output.flush())
@@ -324,7 +340,7 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                     let result = match id {
                         Some(id) => store
                             .fetch_listed_record(&source, ca.as_deref(), selection, id)
-                            .map(|outcome| Some((id, outcome))),
+                            .map(|outcome| NextListedRecordOutcome::Fetched(id, outcome)),
                         None => store.fetch_next_listed_record(&source, ca.as_deref(), selection),
                     }
                     .map_err(|error| match error {
@@ -349,13 +365,20 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                         "scope": selection.scope.as_str(),
                         "mode": selection.mode.as_str(),
                     });
-                    if let Some((id, outcome)) = result {
-                        report["record_id"] = id.to_string().into();
-                        report["outcome"] = match outcome {
-                            ListedRecordOutcome::Stored => "record_stored",
-                            ListedRecordOutcome::AlreadyStored => "record_already_stored",
+                    match result {
+                        NextListedRecordOutcome::Fetched(id, outcome) => {
+                            report["record_id"] = id.to_string().into();
+                            report["outcome"] = match outcome {
+                                ListedRecordOutcome::Stored => "record_stored",
+                                ListedRecordOutcome::AlreadyStored => "record_already_stored",
+                            }
+                            .into();
                         }
-                        .into();
+                        NextListedRecordOutcome::Waiting(count) => {
+                            report["outcome"] = "waiting_listed_records".into();
+                            report["waiting_count"] = count.into();
+                        }
+                        NextListedRecordOutcome::Empty => {}
                     }
                     report
                 }

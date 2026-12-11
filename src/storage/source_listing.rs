@@ -13,6 +13,9 @@ use crate::{
 use rusqlite::ToSql;
 use std::collections::HashSet;
 
+mod retry;
+pub(super) use retry::RETRY_SCHEMA;
+
 const MAX_LISTINGS: u32 = 1024;
 const MAX_RETAINED_IDS: usize = 100_000;
 pub const MAX_RECORD_QUEUE_LIMIT: usize = 500;
@@ -58,8 +61,9 @@ CREATE TABLE replication_listing_pages (
 pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
     for (table, supported_since) in [
         ("replication_listings", COMPLETE_LISTING_SCHEMA_VERSION),
-        ("replication_listing_progress", SCHEMA_VERSION),
-        ("replication_listing_pages", SCHEMA_VERSION),
+        ("replication_listing_progress", LISTING_PROGRESS_SCHEMA_VERSION),
+        ("replication_listing_pages", LISTING_PROGRESS_SCHEMA_VERSION),
+        ("replication_record_attempts", SCHEMA_VERSION),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -77,17 +81,20 @@ fn upgrade(tx: &Transaction<'_>, version: i64) -> Result<()> {
     if version == SCHEMA_VERSION {
         return Ok(());
     }
-    if version == COMPLETE_LISTING_SCHEMA_VERSION {
-        tx.execute_batch("ALTER TABLE replication_listings RENAME TO replication_listings_41;")?;
+    if version < LISTING_PROGRESS_SCHEMA_VERSION {
+        if version == COMPLETE_LISTING_SCHEMA_VERSION {
+            tx.execute_batch("ALTER TABLE replication_listings RENAME TO replication_listings_41;")?;
+        }
+        tx.execute_batch(SCHEMA)?;
+        if version == COMPLETE_LISTING_SCHEMA_VERSION {
+            tx.execute_batch(
+                "INSERT INTO replication_listings SELECT * FROM replication_listings_41;
+                 DROP TABLE replication_listings_41;",
+            )?;
+        }
+        tx.execute_batch(PROGRESS_SCHEMA)?;
     }
-    tx.execute_batch(SCHEMA)?;
-    if version == COMPLETE_LISTING_SCHEMA_VERSION {
-        tx.execute_batch(
-            "INSERT INTO replication_listings SELECT * FROM replication_listings_41;
-             DROP TABLE replication_listings_41;",
-        )?;
-    }
-    tx.execute_batch(PROGRESS_SCHEMA)?;
+    tx.execute_batch(RETRY_SCHEMA)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -120,6 +127,12 @@ pub enum ListedRecordOutcome {
     AlreadyStored,
 }
 
+pub enum NextListedRecordOutcome {
+    Fetched(Id, ListedRecordOutcome),
+    Waiting(usize),
+    Empty,
+}
+
 pub enum ListedRecordError {
     Storage(StorageError),
     NotListed,
@@ -143,6 +156,9 @@ pub struct RecordQueue {
     pub listed_count: usize,
     pub locally_present_count: usize,
     pub missing_ids: Vec<Id>,
+    pub waiting_count: usize,
+    pub waiting_records: Vec<retry::WaitingRecord>,
+    first_ready: Option<Id>,
 }
 
 struct ScopeKey {
@@ -167,6 +183,11 @@ impl ScopeKey {
             scope: selection.scope.as_str(),
             mode: selection.mode.as_str(),
         })
+    }
+
+    fn record_params<'a>(&'a self, id: &'a [u8; 32]) -> [&'a dyn ToSql; 7] {
+        let [source, profile, knowledge, genesis, scope, mode] = self.params();
+        [source, profile, knowledge, genesis, scope, mode, id]
     }
 
     fn params(&self) -> [&dyn ToSql; 6] {
@@ -316,20 +337,36 @@ fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Optio
         return Ok(None);
     };
     let mut statement = conn.prepare("SELECT EXISTS(SELECT 1 FROM records WHERE id=?1)")?;
+    let now = retry::clock(conn)?;
+    let attempts = retry::load(conn, key)?;
     let mut queue = RecordQueue {
         listed_count: ids.len(),
         locally_present_count: 0,
         missing_ids: Vec::new(),
+        waiting_count: 0,
+        waiting_records: Vec::new(),
+        first_ready: None,
     };
     for bytes in ids {
         let present: bool = statement.query_row([&bytes], |row| row.get(0))?;
         if present {
             queue.locally_present_count += 1;
-        } else if queue.missing_ids.len() < limit {
-            queue.missing_ids.push(Id {
-                kind: Kind::Record,
-                bytes,
-            });
+            continue;
+        }
+        let id = Id {
+            kind: Kind::Record,
+            bytes,
+        };
+        if queue.missing_ids.len() < limit {
+            queue.missing_ids.push(id);
+        }
+        if let Some(attempt) = attempts.get(&bytes).filter(|attempt| attempt.waiting(now)) {
+            queue.waiting_count += 1;
+            if queue.waiting_records.len() < limit {
+                queue.waiting_records.push(retry::WaitingRecord::new(id, attempt));
+            }
+        } else {
+            queue.first_ready.get_or_insert(id);
         }
     }
     Ok(Some(queue))
@@ -382,18 +419,33 @@ impl RecordStore {
 
     /// 同じ排他下で未取得の先頭一件を選び、通常の保存経路へ渡す。
     pub fn fetch_next_listed_record(
-        self,
+        mut self,
         source: &SourceRegistration,
         ca: Option<&Path>,
         selection: Selection,
-    ) -> std::result::Result<Option<(Id, ListedRecordOutcome)>, ListedRecordError> {
+    ) -> std::result::Result<NextListedRecordOutcome, ListedRecordError> {
         let key = self.source_scope(source, selection)?;
         let queue = record_queue(&self.conn, &key, 1)?.ok_or(ListedRecordError::NoListing)?;
-        let Some(id) = queue.missing_ids.first().copied() else {
-            return Ok(None);
+        let Some(id) = queue.first_ready else {
+            return Ok(if queue.waiting_count > 0 {
+                NextListedRecordOutcome::Waiting(queue.waiting_count)
+            } else {
+                NextListedRecordOutcome::Empty
+            });
         };
-        let outcome = self.store_remote_record(source, ca, selection, id)?;
-        Ok(Some((id, outcome)))
+        let version = source_registry::schema_version(&self.conn)?;
+        self.listing_write_capacity(version, 0)?;
+        let attempts = retry::start(&mut self.conn, &key, id, version)?;
+        let record = match self.checked_remote_record(source, ca, selection, id) {
+            Ok(record) => record,
+            Err(ListedRecordError::Remote(error)) => {
+                retry::fail(&self.conn, &key, id, attempts, &error)?;
+                return Err(error.into());
+            }
+            Err(error) => return Err(error),
+        };
+        let outcome = self.save_remote_record(&key, &record)?;
+        Ok(NextListedRecordOutcome::Fetched(id, outcome))
     }
 
     /// 確定一覧の一件を受信側で局所検査し、通常の保存writerへ渡す。
@@ -420,16 +472,17 @@ impl RecordStore {
             remote_record::check_scope(&record, selection)?;
             return Ok(ListedRecordOutcome::AlreadyStored);
         }
-        self.store_remote_record(source, ca, selection, id)
+        let record = self.checked_remote_record(source, ca, selection, id)?;
+        self.save_remote_record(&key, &record)
     }
 
-    fn store_remote_record(
-        self,
+    fn checked_remote_record(
+        &self,
         source: &SourceRegistration,
         ca: Option<&Path>,
         selection: Selection,
         id: Id,
-    ) -> std::result::Result<ListedRecordOutcome, ListedRecordError> {
+    ) -> std::result::Result<LocalRecord, ListedRecordError> {
         let record = remote_record::fetch(source.endpoint(), ca, selection, id)?;
         if record.kind() == crate::record::RecordKind::Revision {
             if let Some(genesis) = self.record(selection.genesis)? {
@@ -438,8 +491,22 @@ impl RecordStore {
                     .map_err(remote_record::Error::Record)?;
             }
         }
+        Ok(record)
+    }
+
+    fn save_remote_record(
+        self,
+        key: &ScopeKey,
+        record: &LocalRecord,
+    ) -> std::result::Result<ListedRecordOutcome, ListedRecordError> {
+        let version = source_registry::schema_version(&self.conn)?;
         let mut writer = self.begin()?;
-        match writer.insert(&record) {
+        match writer.insert_inner(record, "store_record", |tx| {
+            if version == SCHEMA_VERSION {
+                retry::clear(tx, key, &record.id().bytes)?;
+            }
+            Ok(())
+        }) {
             Ok(true) => {
                 writer.finish()?;
                 Ok(ListedRecordOutcome::Stored)
@@ -474,7 +541,7 @@ impl RecordStore {
             page_size,
         )?;
         let mut progress = None;
-        if version == SCHEMA_VERSION {
+        if version >= LISTING_PROGRESS_SCHEMA_VERSION {
             if let Some(id) = progress_key(&self.conn, &key)? {
                 match load_progress(&self.conn, id) {
                     Ok(saved) => progress = Some(saved),
@@ -698,6 +765,7 @@ impl RecordStore {
         if let Some(id) = progress_id {
             tx.execute("DELETE FROM replication_listing_progress WHERE id=?1", [id])?;
         }
+        retry::prune(&tx, key, ids)?;
         tx.commit()?;
         Ok(())
     }
