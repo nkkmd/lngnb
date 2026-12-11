@@ -603,6 +603,36 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
             ],
         )
     };
+    let queue = |scope: &str, limit: &str| {
+        source_cli(
+            &data,
+            "source-record-queue",
+            &[
+                "--knowledge-id",
+                &knowledge.to_string(),
+                "--genesis-id",
+                &genesis_id.to_string(),
+                "--scope",
+                scope,
+                "--limit",
+                limit,
+            ],
+        )
+    };
+    let next = |scope: &str| {
+        source_cli(
+            &data,
+            "source-fetch-next",
+            &[
+                "--knowledge-id",
+                &knowledge.to_string(),
+                "--genesis-id",
+                &genesis_id.to_string(),
+                "--scope",
+                scope,
+            ],
+        )
+    };
     let server = std::thread::spawn(move || {
         let send = |target: &str, media: &str, headers: &str, body: &[u8]| {
             let (mut stream, _) = listener.accept().unwrap();
@@ -640,26 +670,26 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
                 }),
             )
         };
-        let listing = |knowledge: Id, mut ids: Vec<Id>| {
+        let listing = |knowledge: Id, scope: &str, mut ids: Vec<Id>| {
             info();
             ids.sort_by_key(|id| id.bytes);
             let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
             let target = format!(
-                "/library/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=untrusted&mode=metadata&page_size=100"
+                "/library/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope={scope}&mode=metadata&page_size=100"
             );
             json(
                 &target,
                 serde_json::json!({
                     "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
                     "knowledge_id":knowledge.to_string(),"genesis_record_id":genesis_id.to_string(),
-                    "scope":"untrusted","mode":"metadata","snapshot_id":format!("st1_{}", "a".repeat(52)),
+                    "scope":scope,"mode":"metadata","snapshot_id":format!("st1_{}", "a".repeat(52)),
                     "expires_at":"2099-12-11T00:00:00.000Z","next_cursor":null,"record_ids":ids,"listing_complete":true
                 }),
             );
         };
         let target =
             |id| format!("/library/v1/records/{id}?scope=untrusted&genesis_id={genesis_id}");
-        listing(knowledge, vec![revision_id, invalid_id]);
+        listing(knowledge, "untrusted", vec![revision_id, invalid_id]);
         for headers in [
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 302 Found\r\nLocation: /somewhere-else\r\nContent-Length: 0\r\n\r\n",
@@ -673,18 +703,32 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         ok(&target(revision_id), "application/cbor", genesis.bytes());
         info();
         ok(&target(invalid_id), "application/cbor", &invalid);
-        listing(other, vec![revision_id]);
+        listing(other, "untrusted", vec![revision_id]);
         info();
         ok(&target(revision_id), "application/cbor", revision.bytes());
         info();
         ok(&target(revision_id), "application/cbor", revision.bytes());
+        listing(knowledge, "public", vec![revision_id]);
     });
 
     reject(fetch(knowledge, revision_id, "untrusted"), 1);
+    reject(queue("untrusted", "1"), 1);
+    reject(next("untrusted"), 1);
+    reject(queue("untrusted", "501"), 2);
     success(list(knowledge));
     reject(fetch(knowledge, genesis_id, "untrusted"), 1);
     reject(fetch(knowledge, revision_id, "public"), 1);
     let before = snapshot(&data);
+    reject(queue("public", "1"), 1);
+    let raw = success(queue("untrusted", "1"));
+    let pending: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(pending["listed_count"], 2);
+    assert_eq!(pending["locally_present_count"], 0);
+    assert_eq!(pending["missing_count"], 2);
+    assert_eq!(pending["more_missing"], true);
+    assert_eq!(pending["missing_record_ids"], serde_json::json!([revision_id.to_string()]));
+    assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
+    assert_eq!(snapshot(&data), before);
     for want in [
         "HTTP 404",
         "HTTP 302",
@@ -692,7 +736,11 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         "仕様に適合",
         "record_id_mismatch",
     ] {
-        let out = fetch(knowledge, revision_id, "untrusted");
+        let out = if want == "HTTP 404" {
+            next("untrusted")
+        } else {
+            fetch(knowledge, revision_id, "untrusted")
+        };
         assert!(String::from_utf8_lossy(&out.stderr).contains(want));
         reject(out, 1);
         assert_eq!(snapshot(&data), before);
@@ -714,12 +762,30 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         [],
     )
     .unwrap();
-    let raw = success(fetch(knowledge, revision_id, "untrusted"));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["outcome"],
-        "record_stored"
-    );
+    let raw = success(next("untrusted"));
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(report["outcome"], "record_stored");
+    assert_eq!(report["record_id"], revision_id.to_string());
+    let pending: serde_json::Value = serde_json::from_str(&success(queue("untrusted", "1"))).unwrap();
+    assert_eq!(pending["locally_present_count"], 1);
+    assert_eq!(pending["missing_count"], 1);
+    assert_eq!(pending["more_missing"], false);
+    assert_eq!(pending["missing_record_ids"], serde_json::json!([invalid_id.to_string()]));
+    success(source_cli(
+        &data,
+        "source-save-listing",
+        &[
+            "--knowledge-id",
+            &knowledge.to_string(),
+            "--genesis-id",
+            &genesis_id.to_string(),
+        ],
+    ));
     server.join().unwrap();
+    let raw = success(next("public"));
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(report["outcome"], "no_missing_listed_records");
+    assert!(report.get("records_complete").is_none());
     let after = snapshot(&data);
     let raw = success(fetch(knowledge, revision_id, "untrusted"));
     assert_eq!(

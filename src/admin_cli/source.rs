@@ -2,7 +2,7 @@ use super::{AppError, Command, Error};
 use lngnb::id::{Id, Kind};
 use lngnb::replication::{info, listing, record as remote_record, transport};
 use lngnb::storage::{
-    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError, RecordStore,
+    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError, MAX_RECORD_QUEUE_LIMIT, RecordStore,
     SourceName, SourceRegistration,
 };
 use std::{
@@ -16,6 +16,7 @@ use std::{
 pub(super) enum Action {
     Register(SourceRegistration),
     Show(SourceName),
+    Queue(SourceName, listing::Selection, usize),
     Contact {
         name: SourceName,
         ca: Option<PathBuf>,
@@ -27,7 +28,7 @@ pub(super) enum Action {
 pub(super) enum Operation {
     Probe,
     Info,
-    FetchRecord(listing::Selection, Id),
+    FetchRecord(listing::Selection, Option<Id>),
     Records {
         selection: listing::Selection,
         page_size: usize,
@@ -41,8 +42,10 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let save = command == "source-save-listing";
     let records = save || command == "source-records";
     let fetch = command == "source-fetch-record";
-    let selected = records || fetch;
-    let contact = selected || matches!(command, "source-probe" | "source-info");
+    let next = command == "source-fetch-next";
+    let queue = command == "source-record-queue";
+    let contact = records || fetch || next || matches!(command, "source-probe" | "source-info");
+    let selected = records || fetch || next || queue;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
@@ -50,6 +53,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let (mut data, mut name, mut url) = (None, None, None);
     let mut ca = None;
     let mut record_id = None;
+    let mut queue_limit = None;
     let (mut knowledge, mut genesis, mut scope, mut mode, mut page_size) =
         (None, None, None, None, None);
     let (mut internal, mut loopback) = (Vec::new(), Vec::new());
@@ -117,6 +121,16 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .ok_or_else(usage)?,
                 );
             }
+            Some("--limit") if queue && queue_limit.is_none() => {
+                queue_limit = Some(
+                    value
+                        .to_str()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| (1..=MAX_RECORD_QUEUE_LIMIT).contains(n))
+                        .ok_or_else(usage)?,
+                );
+            }
             Some("--allow-internal-ip") if register => internal.push(
                 value
                     .to_str()
@@ -146,6 +160,8 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             SourceRegistration::check(name, url.ok_or_else(usage)?, &internal, &loopback)
                 .ok_or_else(usage)?,
         )
+    } else if queue {
+        Action::Queue(name, selection()?, queue_limit.unwrap_or(100))
     } else if contact {
         Action::Contact {
             name,
@@ -158,8 +174,9 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                     save,
                 },
                 "source-fetch-record" => {
-                    Operation::FetchRecord(selection()?, record_id.ok_or_else(usage)?)
+                    Operation::FetchRecord(selection()?, Some(record_id.ok_or_else(usage)?))
                 }
+                "source-fetch-next" => Operation::FetchRecord(selection()?, None),
                 _ => Operation::Probe,
             },
         }
@@ -185,6 +202,29 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 .ok_or(Error::SourceMissing)?,
             "saved",
         ),
+        Action::Queue(name, selection, limit) => {
+            let queue = RecordStore::read_source_record_queue(path, &name, selection, limit)
+                .map_err(Error::Source)?
+                .ok_or(Error::SourceRecordNoListing)?;
+            let missing: Vec<_> = queue.missing_ids.iter().map(ToString::to_string).collect();
+            let missing_count = queue.listed_count - queue.locally_present_count;
+            let report = serde_json::json!({
+                "outcome": "record_queue",
+                "name": name.as_str(),
+                "knowledge_id": selection.knowledge.to_string(),
+                "genesis_record_id": selection.genesis.to_string(),
+                "scope": selection.scope.as_str(),
+                "mode": selection.mode.as_str(),
+                "listed_count": queue.listed_count,
+                "locally_present_count": queue.locally_present_count,
+                "missing_count": missing_count,
+                "more_missing": missing_count > missing.len(),
+                "missing_record_ids": missing,
+            });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
         Action::Contact {
             name,
             ca,
@@ -280,36 +320,44 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                     report
                 }
                 Operation::FetchRecord(selection, id) => {
-                    let result = store
-                        .take()
-                        .expect("fetch uses stopped storage")
-                        .fetch_listed_record(&source, ca.as_deref(), selection, id)
-                        .map_err(|error| match error {
-                            ListedRecordError::NotListed => Error::SourceRecordNotListed,
-                            ListedRecordError::Storage(error) => Error::Source(error),
-                            ListedRecordError::Remote(remote_record::Error::Remote(error)) => {
-                                Error::SourceRecordHttp(error)
-                            }
-                            ListedRecordError::Remote(remote_record::Error::Record(error)) => {
-                                Error::SourceRecordInvalid(error)
-                            }
-                            ListedRecordError::Remote(remote_record::Error::ScopeMismatch) => {
-                                Error::SourceRecordScope
-                            }
-                        })?;
-                    let outcome = match result {
-                        ListedRecordOutcome::Stored => "record_stored",
-                        ListedRecordOutcome::AlreadyStored => "record_already_stored",
-                    };
-                    serde_json::json!({
-                        "outcome": outcome,
+                    let store = store.take().expect("fetch uses stopped storage");
+                    let result = match id {
+                        Some(id) => store
+                            .fetch_listed_record(&source, ca.as_deref(), selection, id)
+                            .map(|outcome| Some((id, outcome))),
+                        None => store.fetch_next_listed_record(&source, ca.as_deref(), selection),
+                    }
+                    .map_err(|error| match error {
+                        ListedRecordError::NotListed => Error::SourceRecordNotListed,
+                        ListedRecordError::NoListing => Error::SourceRecordNoListing,
+                        ListedRecordError::Storage(error) => Error::Source(error),
+                        ListedRecordError::Remote(remote_record::Error::Remote(error)) => {
+                            Error::SourceRecordHttp(error)
+                        }
+                        ListedRecordError::Remote(remote_record::Error::Record(error)) => {
+                            Error::SourceRecordInvalid(error)
+                        }
+                        ListedRecordError::Remote(remote_record::Error::ScopeMismatch) => {
+                            Error::SourceRecordScope
+                        }
+                    })?;
+                    let mut report = serde_json::json!({
+                        "outcome": "no_missing_listed_records",
                         "name": source.name().as_str(),
-                        "record_id": id.to_string(),
                         "knowledge_id": selection.knowledge.to_string(),
                         "genesis_record_id": selection.genesis.to_string(),
                         "scope": selection.scope.as_str(),
                         "mode": selection.mode.as_str(),
-                    })
+                    });
+                    if let Some((id, outcome)) = result {
+                        report["record_id"] = id.to_string().into();
+                        report["outcome"] = match outcome {
+                            ListedRecordOutcome::Stored => "record_stored",
+                            ListedRecordOutcome::AlreadyStored => "record_already_stored",
+                        }
+                        .into();
+                    }
+                    report
                 }
                 Operation::Probe => {
                     let connection =

@@ -15,6 +15,7 @@ use std::collections::HashSet;
 
 const MAX_LISTINGS: u32 = 1024;
 const MAX_RETAINED_IDS: usize = 100_000;
+pub const MAX_RECORD_QUEUE_LIMIT: usize = 500;
 pub(super) const SCHEMA: &str = "
 CREATE TABLE replication_listings (
  source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
@@ -122,6 +123,7 @@ pub enum ListedRecordOutcome {
 pub enum ListedRecordError {
     Storage(StorageError),
     NotListed,
+    NoListing,
     Remote(remote_record::Error),
 }
 
@@ -137,6 +139,12 @@ impl From<remote_record::Error> for ListedRecordError {
     }
 }
 
+pub struct RecordQueue {
+    pub listed_count: usize,
+    pub locally_present_count: usize,
+    pub missing_ids: Vec<Id>,
+}
+
 struct ScopeKey {
     source_generation: i64,
     selection: Selection,
@@ -145,6 +153,22 @@ struct ScopeKey {
 }
 
 impl ScopeKey {
+    fn load(conn: &Connection, name: &SourceName, selection: Selection) -> Result<Self> {
+        if selection.knowledge.kind != Kind::Knowledge || selection.genesis.kind != Kind::Record {
+            return Err(StorageError::Corrupt);
+        }
+        Ok(Self {
+            source_generation: conn.query_row(
+                "SELECT generation FROM replication_sources WHERE name=?1",
+                [name.as_str()],
+                |row| row.get(0),
+            )?,
+            selection,
+            scope: selection.scope.as_str(),
+            mode: selection.mode.as_str(),
+        })
+    }
+
     fn params(&self) -> [&dyn ToSql; 6] {
         [
             &self.source_generation,
@@ -249,6 +273,69 @@ fn load_progress(conn: &Connection, key: i64) -> Result<Progress> {
     })
 }
 
+fn complete_listing_ids(conn: &Connection, key: &ScopeKey) -> Result<Option<Vec<[u8; 32]>>> {
+    if source_registry::schema_version(conn)? < COMPLETE_LISTING_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let bytes: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT CASE WHEN length(record_ids)<=?7 THEN record_ids END
+             FROM replication_listings WHERE source_generation=?1 AND profile=?2
+             AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6",
+            params![
+                key.source_generation,
+                PROFILE,
+                key.selection.knowledge.bytes,
+                key.selection.genesis.bytes,
+                key.scope,
+                key.mode,
+                32 * MAX_RETAINED_IDS,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let bytes = bytes.ok_or(StorageError::Corrupt)?;
+    let chunks = bytes.chunks_exact(32);
+    if !chunks.remainder().is_empty() {
+        return Err(StorageError::Corrupt);
+    }
+    let ids: Vec<[u8; 32]> = chunks
+        .map(|chunk| chunk.try_into().expect("32-byte chunk"))
+        .collect();
+    if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(Some(ids))
+}
+
+fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Option<RecordQueue>> {
+    let Some(ids) = complete_listing_ids(conn, key)? else {
+        return Ok(None);
+    };
+    let mut statement =
+        conn.prepare("SELECT EXISTS(SELECT 1 FROM records WHERE id=?1)")?;
+    let mut queue = RecordQueue {
+        listed_count: ids.len(),
+        locally_present_count: 0,
+        missing_ids: Vec::new(),
+    };
+    for bytes in ids {
+        let present: bool = statement.query_row([&bytes], |row| row.get(0))?;
+        if present {
+            queue.locally_present_count += 1;
+        } else if queue.missing_ids.len() < limit {
+            queue.missing_ids.push(Id {
+                kind: Kind::Record,
+                bytes,
+            });
+        }
+    }
+    Ok(Some(queue))
+}
+
 impl RecordStore {
     /// 停止中の同じ排他を保持したまま、照合に使う同期元を返す。
     pub fn source_for_listing(&self, name: &SourceName) -> Result<Option<SourceRegistration>> {
@@ -270,16 +357,44 @@ impl RecordStore {
         if self.source_for_listing(source.name())?.as_ref() != Some(source) {
             return Err(StorageError::SourceNameConflict);
         }
-        Ok(ScopeKey {
-            source_generation: self.conn.query_row(
-                "SELECT generation FROM replication_sources WHERE name=?1",
-                [source.name().as_str()],
-                |row| row.get(0),
-            )?,
-            selection,
-            scope: selection.scope.as_str(),
-            mode: selection.mode.as_str(),
+        ScopeKey::load(&self.conn, source.name(), selection)
+    }
+
+    /// 停止中の確定一覧と通常保存領域から未取得IDを求める。
+    pub fn read_source_record_queue(
+        path: &Path,
+        name: &SourceName,
+        selection: Selection,
+        limit: usize,
+    ) -> Result<Option<RecordQueue>> {
+        if !(1..=MAX_RECORD_QUEUE_LIMIT).contains(&limit) {
+            return Err(StorageError::BudgetExceeded);
+        }
+        Self::read_stopped_snapshot(path, |conn| {
+            if source_registry::schema_version(conn)? < COMPLETE_LISTING_SCHEMA_VERSION
+                || source_registry::load(conn, name)?.is_none()
+            {
+                return Ok(None);
+            }
+            let key = ScopeKey::load(conn, name, selection)?;
+            record_queue(conn, &key, limit)
         })
+    }
+
+    /// 同じ排他下で未取得の先頭一件を選び、通常の保存経路へ渡す。
+    pub fn fetch_next_listed_record(
+        self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        selection: Selection,
+    ) -> std::result::Result<Option<(Id, ListedRecordOutcome)>, ListedRecordError> {
+        let key = self.source_scope(source, selection)?;
+        let queue = record_queue(&self.conn, &key, 1)?.ok_or(ListedRecordError::NoListing)?;
+        let Some(id) = queue.missing_ids.first().copied() else {
+            return Ok(None);
+        };
+        let outcome = self.store_remote_record(source, ca, selection, id)?;
+        Ok(Some((id, outcome)))
     }
 
     /// 確定一覧の一件を受信側で局所検査し、通常の保存writerへ渡す。
@@ -297,13 +412,25 @@ impl RecordStore {
             return Err(remote_record::Error::ScopeMismatch.into());
         }
         let key = self.source_scope(source, selection)?;
-        if !self.listing_contains(&key, id)? {
+        if !complete_listing_ids(&self.conn, &key)?
+            .is_some_and(|ids| ids.binary_search(&id.bytes).is_ok())
+        {
             return Err(ListedRecordError::NotListed);
         }
         if let Some(record) = self.record(id)? {
             remote_record::check_scope(&record, selection)?;
             return Ok(ListedRecordOutcome::AlreadyStored);
         }
+        self.store_remote_record(source, ca, selection, id)
+    }
+
+    fn store_remote_record(
+        self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        selection: Selection,
+        id: Id,
+    ) -> std::result::Result<ListedRecordOutcome, ListedRecordError> {
         let record = remote_record::fetch(source.endpoint(), ca, selection, id)?;
         if record.kind() == crate::record::RecordKind::Revision {
             if let Some(genesis) = self.record(selection.genesis)? {
@@ -328,48 +455,6 @@ impl RecordStore {
             }
             Err(error) => Err(error.into()),
         }
-    }
-
-    fn listing_contains(&self, key: &ScopeKey, id: Id) -> Result<bool> {
-        if source_registry::schema_version(&self.conn)? < COMPLETE_LISTING_SCHEMA_VERSION {
-            return Ok(false);
-        }
-        let bytes: Option<Option<Vec<u8>>> = self
-            .conn
-            .query_row(
-                "SELECT CASE WHEN length(record_ids)<=?7 THEN record_ids END
-                 FROM replication_listings WHERE source_generation=?1 AND profile=?2
-                 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6",
-                params![
-                    key.source_generation,
-                    PROFILE,
-                    key.selection.knowledge.bytes,
-                    key.selection.genesis.bytes,
-                    key.scope,
-                    key.mode,
-                    32 * MAX_RETAINED_IDS,
-                ],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(bytes) = bytes else {
-            return Ok(false);
-        };
-        let bytes = bytes.ok_or(StorageError::Corrupt)?;
-        let chunks = bytes.chunks_exact(32);
-        if !chunks.remainder().is_empty() {
-            return Err(StorageError::Corrupt);
-        }
-        let mut previous = None;
-        let mut found = false;
-        for current in chunks {
-            if previous.is_some_and(|before| before >= current) {
-                return Err(StorageError::Corrupt);
-            }
-            found |= current == id.bytes.as_slice();
-            previous = Some(current);
-        }
-        Ok(found)
     }
 
     /// 停止中の排他下で、照合済みのページ境界から一覧の照合を進める。
