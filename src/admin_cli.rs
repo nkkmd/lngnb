@@ -60,7 +60,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         | "source-record-queue"
         | "source-fetch-next"
         | "source-fetch-parent"
-        | "source-parent-step"),
+        | "source-parent-step"
+        | "source-fetch-blob"),
     ) = action.to_str()
     {
         return source::parse(action, rest);
@@ -608,6 +609,10 @@ pub enum Error {
     SourceRecordNoListing,
     SourceChildNotStored,
     SourceNotRequiredParent,
+    SourceBlobNeedsPayloadMode,
+    SourceBlobNeedsRevision,
+    SourceBlobLength,
+    SourceBlobHttp(lngnb::replication::info::Error),
     SourceRecordHttp(lngnb::replication::info::Error),
     SourceRecordInvalid(lngnb::Error),
     SourceRecordScope,
@@ -683,6 +688,16 @@ impl fmt::Display for Error {
             Self::SourceRecordNotListed => "指定範囲の確定一覧にこのRecord IDがありません。",
             Self::SourceChildNotStored => "確定一覧にある子Recordの検査可能な保存版がありません。",
             Self::SourceNotRequiredParent => "指定した親IDは子Revisionの署名済み親またはGenesis参照ではありません。",
+            Self::SourceBlobNeedsPayloadMode => "Blob取得には with_payloads の同期範囲を指定してください。",
+            Self::SourceBlobNeedsRevision => "Blob取得には署名済みのRevisionを指定してください。",
+            Self::SourceBlobLength => "Blobの実長がRevisionの署名済み宣言長と一致しません。",
+            Self::SourceBlobHttp(error) => match error {
+                lngnb::replication::info::Error::Transport(_) => "同期元への接続またはBlob応答の読取りに失敗しました。",
+                lngnb::replication::info::Error::HttpStatus(status) => return write!(f, "同期元からBlobを取得できません（HTTP {status}）。"),
+                lngnb::replication::info::Error::Malformed => "同期元のBlobまたは情報応答が仕様に適合しません。",
+                lngnb::replication::info::Error::Incompatible => "同期元がBlob取得の互換性条件を満たしていません。",
+                lngnb::replication::info::Error::PolicyLimit => "Blobの宣言長または応答が取得上限に達しました（policy_limit）。",
+            },
             Self::SourceRecordHttp(error) => match error {
                 lngnb::replication::info::Error::Transport(_) => "同期元への接続またはRecord応答の読取りに失敗しました。",
                 lngnb::replication::info::Error::HttpStatus(status) => return write!(f, "同期元からRecordを取得できません（HTTP {status}）。"),

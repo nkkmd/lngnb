@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     record::{PROFILE, RecordKind},
     replication::{
-        info,
+        blob as remote_blob, info,
         listing::{self, CheckedPage, Position, Requests, Selection},
         record as remote_record,
         transport::Timeouts,
@@ -148,6 +148,10 @@ pub enum ListedRecordError {
     NoListing,
     ChildNotStored,
     NotRequiredParent,
+    BlobNeedsPayloadMode,
+    BlobNeedsRevision,
+    BlobLength,
+    BlobRemote(info::Error),
     Remote(remote_record::Error),
 }
 
@@ -555,6 +559,87 @@ impl RecordStore {
             Err(error) => return Err(error),
         };
         self.save_remote_record(key, &record, Some(attempts))
+    }
+
+    /// 確定一覧の署名済みRevisionにある本文を一件だけ取得・保持する。
+    pub fn fetch_listed_blob(
+        self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        selection: Selection,
+        id: Id,
+    ) -> std::result::Result<BlobStored, ListedRecordError> {
+        if selection.mode != listing::Mode::WithPayloads {
+            return Err(ListedRecordError::BlobNeedsPayloadMode);
+        }
+        if id.kind != Kind::Record {
+            return Err(ListedRecordError::BlobNeedsRevision);
+        }
+        let key = self.source_scope(source, selection)?;
+        let ids = complete_listing_ids(&self.conn, &key)?.ok_or(ListedRecordError::NoListing)?;
+        if ids.binary_search(&id.bytes).is_err() {
+            return Err(ListedRecordError::NotListed);
+        }
+        let revision = self.record(id)?.ok_or(ListedRecordError::ChildNotStored)?;
+        remote_record::check_scope(&revision, selection)?;
+        let (blob, declared) = revision
+            .payload()
+            .map_err(remote_record::Error::Record)?
+            .ok_or(ListedRecordError::BlobNeedsRevision)?;
+        if let Some(genesis) = self.record(selection.genesis)? {
+            revision
+                .check_genesis(&genesis)
+                .map_err(remote_record::Error::Record)?;
+        }
+
+        let id = Id {
+            kind: Kind::Blob,
+            bytes: blob,
+        };
+        if let Some((_, actual)) =
+            Self::verified_blob(&self.conn, &self.dir, self.limits.scan_blob_bytes, id)?
+        {
+            if actual != declared {
+                return Err(ListedRecordError::BlobLength);
+            }
+            return Ok(BlobStored {
+                id,
+                byte_length: actual,
+                newly_retained: false,
+            });
+        }
+        if declared > self.limits.max_blob_bytes {
+            return Err(ListedRecordError::BlobRemote(info::Error::PolicyLimit));
+        }
+        self.blob_write_reserve(0, 0, 0)?;
+        let bytes = remote_blob::fetch(
+            source.endpoint(),
+            ca,
+            selection,
+            id,
+            declared,
+            self.limits.max_blob_bytes,
+        )
+        .map_err(ListedRecordError::BlobRemote)?;
+        if bytes.len() as u64 != declared {
+            return Err(ListedRecordError::BlobLength);
+        }
+        let mut writer = self.begin()?;
+        match writer.put_blob(id, &bytes[..]) {
+            Ok(stored) => {
+                writer.finish()?;
+                Ok(stored)
+            }
+            Err(
+                error @ (StorageError::BlobHashMismatch
+                | StorageError::Capacity
+                | StorageError::BudgetExceeded),
+            ) => {
+                writer.finish()?;
+                Err(error.into())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// 確定一覧の一件を受信側で局所検査し、通常の保存writerへ渡す。

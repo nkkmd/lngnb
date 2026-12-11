@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` / `source-fetch-blob` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -169,6 +169,15 @@
 取得失敗は固定Record取得と同じ台帳で管理します。再試行できるIDがなく待機中のものがある場合は、先頭のID、深さ、理由、次の試行許可時刻と `parent_search_waiting` を返します。手動待ちの親は、探索で照合済みの子とその署名済み親IDを `source-fetch-parent` に明示して再取得できます。確定一覧を更新した場合は署名済みの辺を再照合し、保存済みのRecordは再利用します。
 
 保存形式43以前では、最初の探索位置と同時に保存形式44へ移行します。旧バイナリを使う場合は、操作前に停止中の領域全体を別の場所に保全してください。
+
+
+`source-fetch-blob` は、`with_payloads` の確定一覧に掲載された保存済みRevisionの署名を根拠として、その本文一件を同じ同期元から取得します。`--record-id` にはRevision IDを指定します。署名のBlob IDと宣言長を受信側で照合し、同期元には現在のscopeとGenesis IDを条件に送ります。
+
+```sh
+./target/release/lngnb admin source-fetch-blob --data-dir /path/to/data --name library --knowledge-id "$KNOWLEDGE_ID" --genesis-id "$GENESIS_ID" --record-id "$REVISION_ID"
+```
+
+保存済み本文のハッシュと長さを照合できれば、通信なしで `blob_already_stored` を返します。取得した本文を検査・保持したときは `blob_stored` です。ローカルの既定は16 MiBで、同期元の公表上限との小さい方を使います。容量と保存予算は通信前に確認します。配布停止、転送上限超過、宣言長やハッシュの不一致では終了1です。ハッシュが合わない転送は本文の失敗観測として記録し、そのバイト列は保持しません。取得成功は本文モード全体の完了や公開許可を表しません。
 
 ## Restricted投稿トークンの管理
 

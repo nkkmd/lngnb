@@ -73,6 +73,7 @@ pub(super) fn get_json(
 pub(super) enum Media {
     Json,
     Cbor,
+    OctetStream,
 }
 
 impl Media {
@@ -80,6 +81,7 @@ impl Media {
         match self {
             Self::Json => "application/json",
             Self::Cbor => "application/cbor",
+            Self::OctetStream => "application/octet-stream",
         }
     }
 
@@ -96,7 +98,7 @@ impl Media {
                     p.eq_ignore_ascii_case("charset=utf-8")
                         || p.eq_ignore_ascii_case("charset=\"utf-8\"")
                 }
-                (Self::Cbor, Some(_)) => false,
+                (Self::Cbor | Self::OctetStream, Some(_)) => false,
             }
     }
 }

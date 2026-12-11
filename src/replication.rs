@@ -7,6 +7,8 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+pub(crate) mod blob;
+#[cfg(target_os = "linux")]
 pub mod info;
 #[cfg(target_os = "linux")]
 pub mod listing;

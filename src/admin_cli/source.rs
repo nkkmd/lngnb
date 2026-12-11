@@ -30,6 +30,7 @@ pub(super) enum Operation {
     Probe,
     Info,
     FetchRecord(listing::Selection, Option<Id>),
+    FetchBlob(listing::Selection, Id),
     ParentStep(listing::Selection, Id),
     FetchParent {
         selection: listing::Selection,
@@ -52,14 +53,16 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let next = command == "source-fetch-next";
     let parent = command == "source-fetch-parent";
     let parent_step = command == "source-parent-step";
+    let blob = command == "source-fetch-blob";
     let queue = command == "source-record-queue";
     let contact = records
         || fetch
         || next
         || parent
         || parent_step
+        || blob
         || matches!(command, "source-probe" | "source-info");
-    let selected = records || fetch || next || parent || parent_step || queue;
+    let selected = records || fetch || next || parent || parent_step || blob || queue;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
@@ -104,7 +107,9 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .map_err(|_| usage())?,
                 );
             }
-            Some("--record-id") if (fetch || parent || parent_step) && record_id.is_none() => {
+            Some("--record-id")
+                if (fetch || parent || parent_step || blob) && record_id.is_none() =>
+            {
                 record_id = Some(
                     Id::parse(Kind::Record, value.to_str().ok_or_else(usage)?)
                         .map_err(|_| usage())?,
@@ -173,7 +178,11 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             knowledge: knowledge.ok_or_else(usage)?,
             genesis: genesis.ok_or_else(usage)?,
             scope: scope.unwrap_or(listing::Scope::Public),
-            mode: mode.unwrap_or(listing::Mode::Metadata),
+            mode: mode.unwrap_or(if blob {
+                listing::Mode::WithPayloads
+            } else {
+                listing::Mode::Metadata
+            }),
         })
     };
     let action = if register {
@@ -198,6 +207,9 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                     Operation::FetchRecord(selection()?, Some(record_id.ok_or_else(usage)?))
                 }
                 "source-fetch-next" => Operation::FetchRecord(selection()?, None),
+                "source-fetch-blob" => {
+                    Operation::FetchBlob(selection()?, record_id.ok_or_else(usage)?)
+                }
                 "source-parent-step" => {
                     Operation::ParentStep(selection()?, record_id.ok_or_else(usage)?)
                 }
@@ -281,6 +293,7 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                     | Operation::FetchRecord(..)
                     | Operation::FetchParent { .. }
                     | Operation::ParentStep(..)
+                    | Operation::FetchBlob(..)
             ) {
                 Some(RecordStore::open(path, Default::default()).map_err(Error::Source)?)
             } else {
@@ -431,6 +444,24 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                         "parent_record_id": parent.to_string(),
                     })
                 }
+                Operation::FetchBlob(selection, revision) => {
+                    let blob = store
+                        .take()
+                        .expect("fetch uses stopped storage")
+                        .fetch_listed_blob(&source, ca.as_deref(), selection, revision)
+                        .map_err(fetch_error)?;
+                    serde_json::json!({
+                        "outcome": if blob.newly_retained { "blob_stored" } else { "blob_already_stored" },
+                        "name": source.name().as_str(),
+                        "knowledge_id": selection.knowledge.to_string(),
+                        "genesis_record_id": selection.genesis.to_string(),
+                        "scope": selection.scope.as_str(),
+                        "mode": selection.mode.as_str(),
+                        "record_id": revision.to_string(),
+                        "blob_id": blob.id.to_string(),
+                        "byte_length": blob.byte_length.to_string(),
+                    })
+                }
                 Operation::ParentStep(selection, root) => {
                     let step = store
                         .take()
@@ -510,6 +541,10 @@ fn fetch_error(error: ListedRecordError) -> Error {
         ListedRecordError::NoListing => Error::SourceRecordNoListing,
         ListedRecordError::ChildNotStored => Error::SourceChildNotStored,
         ListedRecordError::NotRequiredParent => Error::SourceNotRequiredParent,
+        ListedRecordError::BlobNeedsPayloadMode => Error::SourceBlobNeedsPayloadMode,
+        ListedRecordError::BlobNeedsRevision => Error::SourceBlobNeedsRevision,
+        ListedRecordError::BlobLength => Error::SourceBlobLength,
+        ListedRecordError::BlobRemote(error) => Error::SourceBlobHttp(error),
         ListedRecordError::Storage(error) => Error::Source(error),
         ListedRecordError::Remote(remote_record::Error::Remote(error)) => {
             Error::SourceRecordHttp(error)

@@ -57,6 +57,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb admin source-fetch-next --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--ca-file PEM]
   lngnb admin source-fetch-parent --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --record-id CHILD_ID --parent-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--ca-file PEM]
   lngnb admin source-parent-step --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --record-id ROOT_ID [--scope public|untrusted] [--mode metadata|with_payloads] [--ca-file PEM]
+  lngnb admin source-fetch-blob --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --record-id REVISION_ID [--scope public|untrusted] [--ca-file PEM]
   lngnb admin config-save --data-dir PATH --request-timeout-ms N --max-new-records N --max-diagnostic-records N --startup-records-per-step N
   lngnb admin token-issue --data-dir PATH --expires-at UNIX_SECONDS|never (--scope all | --knowledge-id ID [--knowledge-id ID]...)
   lngnb admin token-reissue --data-dir PATH --token-id ID --expires-at UNIX_SECONDS|never

@@ -391,6 +391,27 @@ impl RecordStore {
             _ => Err(StorageError::Corrupt),
         }
     }
+    pub(super) fn blob_write_reserve(&self, blobs: u64, bytes: u64, reserved: u64) -> Result<u64> {
+        let max = self.limits.max_blob_bytes;
+        let transfer_reserve = max.checked_add(1).ok_or(StorageError::BudgetExceeded)?;
+        if blobs >= self.limits.session_blobs
+            || transfer_reserve > self.limits.session_bytes.saturating_sub(bytes)
+        {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let reserve = max.checked_add(65536).ok_or(StorageError::Capacity)?;
+        let capacity = self.capacity()?;
+        if capacity.available
+            <= capacity
+                .reserved_floor
+                .saturating_add(reserved)
+                .saturating_add(reserve)
+        {
+            return Err(StorageError::Capacity);
+        }
+        Ok(reserve)
+    }
+
     pub(super) fn scan_blobs(&self) -> Result<BlobRecovery> {
         let dir = blob_directory(&self.dir, "blobs")?;
         let staging = blob_directory(&self.dir, "staging")?;
@@ -636,22 +657,9 @@ impl RecordWriter {
             return Err(StorageError::InvalidBlobId);
         }
         let max = self.store.limits.max_blob_bytes;
-        let transfer_reserve = max.checked_add(1).ok_or(StorageError::BudgetExceeded)?;
-        if self.blobs >= self.store.limits.session_blobs
-            || transfer_reserve > self.store.limits.session_bytes.saturating_sub(self.bytes)
-        {
-            return Err(StorageError::BudgetExceeded);
-        }
-        let reserve = max.checked_add(65536).ok_or(StorageError::Capacity)?;
-        let capacity = self.store.capacity()?;
-        if capacity.available
-            <= capacity
-                .reserved_floor
-                .saturating_add(self.reserved)
-                .saturating_add(reserve)
-        {
-            return Err(StorageError::Capacity);
-        }
+        let reserve = self
+            .store
+            .blob_write_reserve(self.blobs, self.bytes, self.reserved)?;
         self.reserved += reserve;
         self.blobs += 1;
         let mut clean_abort = false;
