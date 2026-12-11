@@ -114,7 +114,7 @@ pub(super) fn get(
     let mut connection = transport::connect(source, ca, timeouts)?;
     write!(
         connection,
-        "GET {}/{route} HTTP/1.1\r\nHost: {}\r\nAccept: {}\r\nConnection: close\r\n\r\n",
+        "GET {}/{route} HTTP/1.1\r\nHost: {}\r\nAccept: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
         source.api_base_path(),
         source.authority(),
         media.name(),
