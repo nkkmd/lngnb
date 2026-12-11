@@ -411,8 +411,8 @@ impl RecordStore {
             return Err(remote_record::Error::ScopeMismatch.into());
         }
         let key = self.source_scope(source, selection)?;
-        if !complete_listing_ids(&self.conn, &key)?
-            .is_some_and(|ids| ids.binary_search(&id.bytes).is_ok())
+        if complete_listing_ids(&self.conn, &key)?
+            .is_none_or(|ids| ids.binary_search(&id.bytes).is_err())
         {
             return Err(ListedRecordError::NotListed);
         }
