@@ -1444,6 +1444,7 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
                 "{request}"
             );
             assert!(request.contains(&format!("\r\nAccept: {media}\r\n")));
+            assert!(request.contains("\r\nAccept-Encoding: identity\r\n"));
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
                 body.len()
