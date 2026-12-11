@@ -756,9 +756,15 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
     assert_eq!(attempt["record_id"], revision_id.to_string());
     assert_eq!(attempt["attempts"], 1);
     assert_eq!(attempt["reason"], "http_503");
-    assert!(attempt["next_attempt_unix"].as_i64().unwrap() >= attempt["last_attempt_unix"].as_i64().unwrap() + 5);
-    conn.execute("UPDATE replication_record_attempts SET next_at=253402300799", [])
-        .unwrap();
+    assert!(
+        attempt["next_attempt_unix"].as_i64().unwrap()
+            >= attempt["last_attempt_unix"].as_i64().unwrap() + 5
+    );
+    conn.execute(
+        "UPDATE replication_record_attempts SET next_at=253402300799",
+        [],
+    )
+    .unwrap();
     let out = next("untrusted");
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid_signature"));
     reject(out, 1);
@@ -794,7 +800,8 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         conn.execute(
             "UPDATE replication_record_attempts SET next_at=last_at WHERE record_id=?1",
             [&revision_id.bytes],
-        ).unwrap();
+        )
+        .unwrap();
         let out = next("untrusted");
         assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP 503"));
         reject(out, 1);
@@ -802,7 +809,10 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         let attempt = &report["waiting_records"][0];
         assert_eq!(attempt["attempts"], count);
         if let Some(seconds) = seconds {
-            assert!(attempt["next_attempt_unix"].as_i64().unwrap() >= attempt["last_attempt_unix"].as_i64().unwrap() + seconds);
+            assert!(
+                attempt["next_attempt_unix"].as_i64().unwrap()
+                    >= attempt["last_attempt_unix"].as_i64().unwrap() + seconds
+            );
         } else {
             assert!(attempt["next_attempt_unix"].is_null());
         }

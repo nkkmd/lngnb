@@ -61,7 +61,10 @@ CREATE TABLE replication_listing_pages (
 pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
     for (table, supported_since) in [
         ("replication_listings", COMPLETE_LISTING_SCHEMA_VERSION),
-        ("replication_listing_progress", LISTING_PROGRESS_SCHEMA_VERSION),
+        (
+            "replication_listing_progress",
+            LISTING_PROGRESS_SCHEMA_VERSION,
+        ),
         ("replication_listing_pages", LISTING_PROGRESS_SCHEMA_VERSION),
         ("replication_record_attempts", SCHEMA_VERSION),
     ] {
@@ -83,7 +86,9 @@ fn upgrade(tx: &Transaction<'_>, version: i64) -> Result<()> {
     }
     if version < LISTING_PROGRESS_SCHEMA_VERSION {
         if version == COMPLETE_LISTING_SCHEMA_VERSION {
-            tx.execute_batch("ALTER TABLE replication_listings RENAME TO replication_listings_41;")?;
+            tx.execute_batch(
+                "ALTER TABLE replication_listings RENAME TO replication_listings_41;",
+            )?;
         }
         tx.execute_batch(SCHEMA)?;
         if version == COMPLETE_LISTING_SCHEMA_VERSION {
@@ -363,7 +368,9 @@ fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Optio
         if let Some(attempt) = attempts.get(&bytes).filter(|attempt| attempt.waiting(now)) {
             queue.waiting_count += 1;
             if queue.waiting_records.len() < limit {
-                queue.waiting_records.push(retry::WaitingRecord::new(id, attempt));
+                queue
+                    .waiting_records
+                    .push(retry::WaitingRecord::new(id, attempt));
             }
         } else {
             queue.first_ready.get_or_insert(id);

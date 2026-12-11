@@ -898,8 +898,8 @@ mod source_listing;
 mod source_registry;
 pub use admin_config::AdminConfig;
 pub use source_listing::{
-    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError, NextListedRecordOutcome,
-    MAX_RECORD_QUEUE_LIMIT, RecordQueue,
+    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError,
+    MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome, RecordQueue,
 };
 pub use source_registry::{SourceName, SourceRegistration};
 impl RecordStore {

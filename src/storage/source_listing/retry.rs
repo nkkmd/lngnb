@@ -88,7 +88,9 @@ pub(super) fn load(conn: &Connection, key: &ScopeKey) -> Result<HashMap<[u8; 32]
         };
         if !(1..=MAX_ATTEMPTS).contains(&attempt.count)
             || attempt.last < 0
-            || attempt.next.is_some_and(|next| next < attempt.last || attempt.count == MAX_ATTEMPTS)
+            || attempt
+                .next
+                .is_some_and(|next| next < attempt.last || attempt.count == MAX_ATTEMPTS)
         {
             return Err(StorageError::Corrupt);
         }
@@ -145,9 +147,15 @@ pub(super) fn fail(
             format!("http_{status}"),
             matches!(*status, 408 | 429 | 500..=599),
         ),
-        remote_record::Error::Remote(info::Error::PolicyLimit) => ("policy_limit".to_owned(), false),
-        remote_record::Error::Remote(info::Error::Incompatible) => ("incompatible".to_owned(), false),
-        remote_record::Error::Remote(info::Error::Malformed) => ("malformed_response".to_owned(), false),
+        remote_record::Error::Remote(info::Error::PolicyLimit) => {
+            ("policy_limit".to_owned(), false)
+        }
+        remote_record::Error::Remote(info::Error::Incompatible) => {
+            ("incompatible".to_owned(), false)
+        }
+        remote_record::Error::Remote(info::Error::Malformed) => {
+            ("malformed_response".to_owned(), false)
+        }
         remote_record::Error::Record(error) => (error.to_string(), false),
         remote_record::Error::ScopeMismatch => ("scope_mismatch".to_owned(), false),
     };
