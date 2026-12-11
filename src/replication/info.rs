@@ -73,6 +73,7 @@ pub(super) fn get_json(
 pub(super) enum Media {
     Json,
     Cbor,
+    OctetStream,
 }
 
 impl Media {
@@ -80,6 +81,7 @@ impl Media {
         match self {
             Self::Json => "application/json",
             Self::Cbor => "application/cbor",
+            Self::OctetStream => "application/octet-stream",
         }
     }
 
@@ -96,7 +98,7 @@ impl Media {
                     p.eq_ignore_ascii_case("charset=utf-8")
                         || p.eq_ignore_ascii_case("charset=\"utf-8\"")
                 }
-                (Self::Cbor, Some(_)) => false,
+                (Self::Cbor | Self::OctetStream, Some(_)) => false,
             }
     }
 }
@@ -112,7 +114,7 @@ pub(super) fn get(
     let mut connection = transport::connect(source, ca, timeouts)?;
     write!(
         connection,
-        "GET {}/{route} HTTP/1.1\r\nHost: {}\r\nAccept: {}\r\nConnection: close\r\n\r\n",
+        "GET {}/{route} HTTP/1.1\r\nHost: {}\r\nAccept: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
         source.api_base_path(),
         source.authority(),
         media.name(),

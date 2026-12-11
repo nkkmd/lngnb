@@ -1356,6 +1356,234 @@ fn source_parent_step_resumes_past_depth_budget_and_waits_for_missing_parent() {
 }
 
 #[test]
+fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
+    use lngnb::{
+        cbor::Value,
+        id::Kind,
+        storage::{PayloadReason, PayloadStatus, Validation},
+    };
+    use serde_json::json;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    success(source_cli(
+        &data,
+        "source-register",
+        &[
+            "--url",
+            &format!("http://{peer}/library"),
+            "--allow-loopback-ip",
+            "127.0.0.1",
+        ],
+    ));
+
+    let fixture = fixture();
+    let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
+    let genesis = record("genesis");
+    let genesis_id = genesis.id();
+    let revision = record("revision");
+    let revision_id = revision.id();
+    let mut wrong = revision.body().clone();
+    let Value::Map(fields) = &mut wrong else {
+        panic!("body map")
+    };
+    let Value::Map(payload) = &mut fields
+        .iter_mut()
+        .find(|(key, _)| key == "payload")
+        .unwrap()
+        .1
+    else {
+        panic!("payload map")
+    };
+    let Value::Int(length) = &mut payload
+        .iter_mut()
+        .find(|(key, _)| key == "byte_length")
+        .unwrap()
+        .1
+    else {
+        panic!("declared length")
+    };
+    *length += 1;
+    // A13公開試験seed。運用の署名には使用しない。
+    let key = ed25519_dalek::SigningKey::from_bytes(
+        &unhex(fixture["seed_hex"].as_str().unwrap())
+            .try_into()
+            .unwrap(),
+    );
+    let wrong = LocalRecord::sign(wrong, &key).unwrap();
+    let wrong_id = wrong.id();
+
+    let body = unhex(fixture["blob_hex"].as_str().unwrap());
+    let blob_id = id::blob_id(&body);
+    let expected = body.clone();
+    let options = [
+        "--knowledge-id",
+        &knowledge.to_string(),
+        "--genesis-id",
+        &genesis_id.to_string(),
+    ];
+    let fetch = |id: Id, mode, scope| {
+        let mut args = options.to_vec();
+        let id = id.to_string();
+        args.extend(["--record-id", &id, "--mode", mode, "--scope", scope]);
+        source_cli(&data, "source-fetch-blob", &args)
+    };
+    let server = std::thread::spawn(move || {
+        let reply = |target: &str, status: &str, media: &str, body: &[u8]| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_source_request(&mut stream);
+            assert!(
+                request.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
+                "{request}"
+            );
+            assert!(request.contains(&format!("\r\nAccept: {media}\r\n")));
+            assert!(request.contains("\r\nAccept-Encoding: identity\r\n"));
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        };
+        let info = |limit: &str| {
+            reply("/library/v1/info", "200 OK", "application/json", json!({
+            "api_version":"lngnb-http-1", "validation_rules":"lngnb-validation-1",
+            "record_profiles":[lngnb::record::PROFILE], "features":["pull_listing"],
+            "limits":{"max_record_bytes":"2097152","max_blob_bytes":limit,"max_page_size":500,"snapshot_ttl_seconds":600}
+        }).to_string().as_bytes())
+        };
+        info("16777216");
+        let mut ids = [genesis_id, revision_id, wrong_id];
+        ids.sort_by_key(|id| id.bytes);
+        reply(&format!("/library/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode=with_payloads&page_size=100"),
+            "200 OK", "application/json", json!({
+                "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
+                "knowledge_id":knowledge.to_string(),"genesis_record_id":genesis_id.to_string(),
+                "scope":"public","mode":"with_payloads","snapshot_id":format!("st1_{}", "a".repeat(52)),
+                "expires_at":"2099-12-11T00:00:00.000Z","next_cursor":null,
+                "record_ids":ids.map(|id|id.to_string()),"listing_complete":true
+            }).to_string().as_bytes());
+        let route = format!("/library/v1/blobs/{blob_id}?scope=public&genesis_id={genesis_id}");
+        info("1");
+        reply(&route, "200 OK", "application/octet-stream", &body);
+        info("16777216");
+        reply(&route, "404 Not Found", "application/octet-stream", &[]);
+        info("16777216");
+        reply(
+            &route,
+            "200 OK",
+            "application/octet-stream",
+            &body[..body.len() - 1],
+        );
+        let mut damaged = body.clone();
+        damaged[0] ^= 1;
+        info("16777216");
+        reply(&route, "200 OK", "application/octet-stream", &damaged);
+        info("16777216");
+        reply(&route, "200 OK", "application/octet-stream", &body);
+    });
+
+    reject(fetch(revision_id, "with_payloads", "public"), 1);
+    let mut with_payloads = options.to_vec();
+    with_payloads.extend(["--mode", "with_payloads"]);
+    success(source_cli(&data, "source-save-listing", &with_payloads));
+    reject(fetch(revision_id, "with_payloads", "public"), 1);
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.insert(&genesis).unwrap();
+    writer.insert(&revision).unwrap();
+    writer.insert(&wrong).unwrap();
+    writer.finish().unwrap();
+    reject(fetch(revision_id, "metadata", "public"), 1);
+    reject(fetch(revision_id, "with_payloads", "untrusted"), 1);
+    reject(fetch(genesis_id, "with_payloads", "public"), 1);
+
+    for reason in [
+        "policy_limit",
+        "HTTP 404",
+        "transfer_hash_mismatch",
+        "transfer_hash_mismatch",
+    ] {
+        let out = fetch(revision_id, "with_payloads", "public");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+        reject(out, 1);
+        let store = RecordStore::open(&data, Limits::default()).unwrap();
+        assert!(store.blob(blob_id).unwrap().is_none());
+    }
+    let mismatched = fetch(wrong_id, "with_payloads", "public");
+    assert!(String::from_utf8_lossy(&mismatched.stderr).contains("署名済み宣言長"));
+    reject(mismatched, 1);
+    let mut automatic_mode = options.to_vec();
+    let revision_arg = revision_id.to_string();
+    automatic_mode.extend(["--record-id", &revision_arg]);
+    let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();
+    let stored = report(source_cli(&data, "source-fetch-blob", &automatic_mode));
+    assert_eq!(stored["outcome"], "blob_already_stored");
+    assert_eq!(stored["blob_id"], blob_id.to_string());
+    assert_eq!(stored["byte_length"], expected.len().to_string());
+    server.join().unwrap();
+
+    let before = snapshot(&data);
+    assert_eq!(
+        report(fetch(revision_id, "with_payloads", "public"))["outcome"],
+        "blob_already_stored"
+    );
+    assert_eq!(snapshot(&data), before);
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    let mut actual = Vec::new();
+    store
+        .blob(blob_id)
+        .unwrap()
+        .unwrap()
+        .read_to_end(&mut actual)
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        store
+            .evaluate(Default::default())
+            .unwrap()
+            .records
+            .into_iter()
+            .find(|result| result.record_id == revision_id,)
+            .unwrap()
+            .payload_status,
+        Some(PayloadStatus::Verified)
+    );
+    let wrong = store
+        .evaluate(Default::default())
+        .unwrap()
+        .records
+        .into_iter()
+        .find(|record| record.record_id == wrong_id)
+        .unwrap();
+    assert_eq!(wrong.validation, Validation::Invalid);
+    assert_eq!(
+        wrong.payload_reason,
+        Some(PayloadReason::DeclaredLengthMismatch)
+    );
+    assert!(store.saved_pin(knowledge).unwrap().is_none());
+    let db = Connection::open(data.join("database.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM publication_changes", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn source_parent_step_rechecks_provisional_parents_when_genesis_arrives() {
     use lngnb::{
         cbor::Value,
