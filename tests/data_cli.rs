@@ -726,7 +726,10 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
     assert_eq!(pending["locally_present_count"], 0);
     assert_eq!(pending["missing_count"], 2);
     assert_eq!(pending["more_missing"], true);
-    assert_eq!(pending["missing_record_ids"], serde_json::json!([revision_id.to_string()]));
+    assert_eq!(
+        pending["missing_record_ids"],
+        serde_json::json!([revision_id.to_string()])
+    );
     assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
     assert_eq!(snapshot(&data), before);
     for want in [
@@ -766,11 +769,15 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
     let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(report["outcome"], "record_stored");
     assert_eq!(report["record_id"], revision_id.to_string());
-    let pending: serde_json::Value = serde_json::from_str(&success(queue("untrusted", "1"))).unwrap();
+    let pending: serde_json::Value =
+        serde_json::from_str(&success(queue("untrusted", "1"))).unwrap();
     assert_eq!(pending["locally_present_count"], 1);
     assert_eq!(pending["missing_count"], 1);
     assert_eq!(pending["more_missing"], false);
-    assert_eq!(pending["missing_record_ids"], serde_json::json!([invalid_id.to_string()]));
+    assert_eq!(
+        pending["missing_record_ids"],
+        serde_json::json!([invalid_id.to_string()])
+    );
     success(source_cli(
         &data,
         "source-save-listing",

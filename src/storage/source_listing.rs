@@ -315,8 +315,7 @@ fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Optio
     let Some(ids) = complete_listing_ids(conn, key)? else {
         return Ok(None);
     };
-    let mut statement =
-        conn.prepare("SELECT EXISTS(SELECT 1 FROM records WHERE id=?1)")?;
+    let mut statement = conn.prepare("SELECT EXISTS(SELECT 1 FROM records WHERE id=?1)")?;
     let mut queue = RecordQueue {
         listed_count: ids.len(),
         locally_present_count: 0,

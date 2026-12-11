@@ -2,8 +2,8 @@ use super::{AppError, Command, Error};
 use lngnb::id::{Id, Kind};
 use lngnb::replication::{info, listing, record as remote_record, transport};
 use lngnb::storage::{
-    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError, MAX_RECORD_QUEUE_LIMIT, RecordStore,
-    SourceName, SourceRegistration,
+    ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError,
+    MAX_RECORD_QUEUE_LIMIT, RecordStore, SourceName, SourceRegistration,
 };
 use std::{
     ffi::OsString,
