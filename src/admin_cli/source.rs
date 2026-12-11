@@ -3,7 +3,8 @@ use lngnb::id::{Id, Kind};
 use lngnb::replication::{info, listing, record as remote_record, transport};
 use lngnb::storage::{
     ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError,
-    MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome, RecordStore, SourceName, SourceRegistration,
+    MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome, ParentStep, RecordStore, SourceName,
+    SourceRegistration,
 };
 use std::{
     ffi::OsString,
@@ -29,6 +30,7 @@ pub(super) enum Operation {
     Probe,
     Info,
     FetchRecord(listing::Selection, Option<Id>),
+    ParentStep(listing::Selection, Id),
     FetchParent {
         selection: listing::Selection,
         child: Id,
@@ -49,10 +51,15 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let fetch = command == "source-fetch-record";
     let next = command == "source-fetch-next";
     let parent = command == "source-fetch-parent";
+    let parent_step = command == "source-parent-step";
     let queue = command == "source-record-queue";
-    let contact =
-        records || fetch || next || parent || matches!(command, "source-probe" | "source-info");
-    let selected = records || fetch || next || parent || queue;
+    let contact = records
+        || fetch
+        || next
+        || parent
+        || parent_step
+        || matches!(command, "source-probe" | "source-info");
+    let selected = records || fetch || next || parent || parent_step || queue;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
@@ -97,7 +104,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .map_err(|_| usage())?,
                 );
             }
-            Some("--record-id") if (fetch || parent) && record_id.is_none() => {
+            Some("--record-id") if (fetch || parent || parent_step) && record_id.is_none() => {
                 record_id = Some(
                     Id::parse(Kind::Record, value.to_str().ok_or_else(usage)?)
                         .map_err(|_| usage())?,
@@ -191,6 +198,9 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                     Operation::FetchRecord(selection()?, Some(record_id.ok_or_else(usage)?))
                 }
                 "source-fetch-next" => Operation::FetchRecord(selection()?, None),
+                "source-parent-step" => {
+                    Operation::ParentStep(selection()?, record_id.ok_or_else(usage)?)
+                }
                 "source-fetch-parent" => Operation::FetchParent {
                     selection: selection()?,
                     child: record_id.ok_or_else(usage)?,
@@ -270,6 +280,7 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 Operation::Records { save: true, .. }
                     | Operation::FetchRecord(..)
                     | Operation::FetchParent { .. }
+                    | Operation::ParentStep(..)
             ) {
                 Some(RecordStore::open(path, Default::default()).map_err(Error::Source)?)
             } else {
@@ -419,6 +430,48 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                         "record_id": child.to_string(),
                         "parent_record_id": parent.to_string(),
                     })
+                }
+                Operation::ParentStep(selection, root) => {
+                    let step = store
+                        .take()
+                        .expect("parent search uses stopped storage")
+                        .run_source_parent_step(&source, ca.as_deref(), selection, root)
+                        .map_err(fetch_error)?;
+                    let mut report = serde_json::json!({
+                        "name": source.name().as_str(),
+                        "knowledge_id": selection.knowledge.to_string(),
+                        "genesis_record_id": selection.genesis.to_string(),
+                        "scope": selection.scope.as_str(),
+                        "mode": selection.mode.as_str(),
+                        "root_record_id": root.to_string(),
+                    });
+                    report["outcome"] = match step {
+                        ParentStep::Stored { id, depth } => {
+                            report["parent_record_id"] = id.to_string().into();
+                            report["depth"] = depth.into();
+                            "parent_stored"
+                        }
+                        ParentStep::Partial { depth } => {
+                            report["next_depth"] = depth.into();
+                            "parent_search_partial"
+                        }
+                        ParentStep::Waiting {
+                            id,
+                            depth,
+                            reason,
+                            next_attempt_unix,
+                        } => {
+                            report["parent_record_id"] = id.to_string().into();
+                            report["depth"] = depth.into();
+                            report["reason"] = reason.into();
+                            report["next_attempt_unix"] = next_attempt_unix.into();
+                            "parent_search_waiting"
+                        }
+                        ParentStep::Drained => "parent_search_drained",
+                        ParentStep::Rejected => "parent_search_rejected",
+                    }
+                    .into();
+                    report
                 }
                 Operation::Probe => {
                     let connection =

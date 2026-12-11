@@ -27,9 +27,17 @@ pub(crate) fn fetch(
     ca: Option<&Path>,
     selection: Selection,
     id: Id,
+    job_deadline: Option<Instant>,
 ) -> Result<LocalRecord, Error> {
     let mut timeouts = Timeouts::default();
-    let deadline = Instant::now() + timeouts.total;
+    let start = Instant::now();
+    let deadline = job_deadline.map_or(start + timeouts.total, |limit| {
+        limit.min(start + timeouts.total)
+    });
+    timeouts.total = deadline.saturating_duration_since(start);
+    if timeouts.total.is_zero() {
+        return Err(info::Error::PolicyLimit.into());
+    }
     let info = info::fetch(source, ca, timeouts)?;
     let route = format!(
         "records/{id}?scope={}&genesis_id={}",

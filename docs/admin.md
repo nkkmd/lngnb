@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` / `source-fetch-parent` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -107,7 +107,7 @@
 
 出力はローカル管理用のJSONです。`registered` は新規登録、`unchanged` は同じ名前と設定の再実行、`saved` は照会を示します。同じ名前の別設定は拒否します。未登録・排他競合・名前の競合では終了1、入力不正では終了2です。保存・照会時のSQLiteやI/Oのエラーでは終了3を返し、保存結果は `source-show` で確認できます。登録はネットワーク接続、pin採用、複製開始から独立しています。
 
-新しく初期化する領域はschema 40です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
+新しく初期化する領域はschema 44です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
 
 `source-probe` は接続のたびに登録名を解決し、許可済みの数値IPとポートへ直接接続します。HTTPSでは登録ホスト名またはIPに対して、TLS 1.3の証明書を照合します。内部リレーのCAが必要な場合は `--ca-file PEM` を明示します。DNS解決からTLSの完了までの既定期限は10秒です。`connected` はTCP接続と、HTTPSの場合のTLS検証の成功を表します。HTTP要求は送らず、互換性確認、同期、保存設定の変更は行いません。
 
@@ -156,6 +156,19 @@
 保存済みの親はID・署名・種別・取得範囲を再検査して `parent_already_stored` を返します。未保存なら通信前に試行を保存し、受信側で同じ項目を照合して保存したときに `parent_stored` を返します。Genesisを保持している場合はRevisionの発行鍵も照合します。配布停止や取得失敗は試行に記録し、再取得は同じコマンドの明示実行で行います。一覧を更新すると新しい一覧に掲載されないIDの試行は整理されます。1回の操作で進む深さと取得件数は各1、通信期限は60秒、応答本文の上限は情報が64 KiB、Recordが2 MiB以下です。
 
 親不足の判定は受信側の既存の評価で確認できます。停止中の `data status` は再検査の集計を表示し、稼働中の `admin evaluate` はローカルの評価を確定します。親の保存成功だけでは依存評価の確定や公開許可を表しません。
+
+
+`source-parent-step` は、確定一覧に載った保存済みRevisionを起点として、署名済みの親を順に探索します。停止中の排他下で、同期元・取得範囲・起点ごとに未探索のIDと探索位置を保存します。同じ引数で続きを実行できます。
+
+```sh
+./target/release/lngnb admin source-parent-step --data-dir /path/to/data --name library --knowledge-id "$KNOWLEDGE_ID" --genesis-id "$GENESIS_ID" --record-id "$ROOT_ID"
+```
+
+一回に進む探索深度は32、照合は10,000 IDまで、処理期限は60秒です。一回の転送は情報応答と固定Record一件までなので、本文合計は64 MiBの上限内です。`parent_search_partial` は上限到達、`parent_stored` は一件の受信保存、`parent_search_drained` は指定起点の探索キューに残りがないことを示します。局所検査で不適合な保存入力があれば `parent_search_rejected` です。全一覧の取得や依存評価の確定は、別の処理で確認します。
+
+取得失敗は固定Record取得と同じ台帳で管理します。再試行できるIDがなく待機中のものがある場合は、先頭のID、深さ、理由、次の試行許可時刻と `parent_search_waiting` を返します。手動待ちの親は、探索で照合済みの子とその署名済み親IDを `source-fetch-parent` に明示して再取得できます。確定一覧を更新した場合は署名済みの辺を再照合し、保存済みのRecordは再利用します。
+
+保存形式43以前では、最初の探索位置と同時に保存形式44へ移行します。旧バイナリを使う場合は、操作前に停止中の領域全体を別の場所に保全してください。
 
 ## Restricted投稿トークンの管理
 

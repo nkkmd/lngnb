@@ -13,7 +13,10 @@ use crate::{
 use rusqlite::ToSql;
 use std::collections::HashSet;
 
+mod parents;
 mod retry;
+pub(super) use parents::PARENT_SCHEMA;
+pub use parents::ParentStep;
 pub(super) use retry::RETRY_SCHEMA;
 
 const MAX_LISTINGS: u32 = 1024;
@@ -66,7 +69,8 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             LISTING_PROGRESS_SCHEMA_VERSION,
         ),
         ("replication_listing_pages", LISTING_PROGRESS_SCHEMA_VERSION),
-        ("replication_record_attempts", SCHEMA_VERSION),
+        ("replication_record_attempts", RECORD_RETRY_SCHEMA_VERSION),
+        ("replication_parent_frontier", SCHEMA_VERSION),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -81,7 +85,7 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
 }
 
 fn upgrade(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    if version == SCHEMA_VERSION {
+    if version >= RECORD_RETRY_SCHEMA_VERSION {
         return Ok(());
     }
     if version < LISTING_PROGRESS_SCHEMA_VERSION {
@@ -100,7 +104,7 @@ fn upgrade(tx: &Transaction<'_>, version: i64) -> Result<()> {
         tx.execute_batch(PROGRESS_SCHEMA)?;
     }
     tx.execute_batch(RETRY_SCHEMA)?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", RECORD_RETRY_SCHEMA_VERSION)?;
     Ok(())
 }
 
@@ -381,6 +385,13 @@ fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Optio
     Ok(Some(queue))
 }
 
+#[derive(Default)]
+struct FetchPolicy {
+    expected_kind: Option<RecordKind>,
+    manual: bool,
+    deadline: Option<std::time::Instant>,
+}
+
 fn check_parent(
     record: &LocalRecord,
     selection: Selection,
@@ -462,11 +473,12 @@ impl RecordStore {
                 NextListedRecordOutcome::Empty
             });
         };
-        let outcome = self.fetch_record_with_attempt(source, ca, &key, id, None)?;
+        let outcome =
+            self.fetch_record_with_attempt(source, ca, &key, id, FetchPolicy::default())?;
         Ok(NextListedRecordOutcome::Fetched(id, outcome))
     }
 
-    /// 確定一覧に掲載された保存済みRevisionから、直接依存する一件を取得する。
+    /// 確定一覧または保存済みの探索で到達したRevisionから、直接依存する一件を取得する。
     pub fn fetch_listed_record_parent(
         self,
         source: &SourceRegistration,
@@ -480,7 +492,8 @@ impl RecordStore {
         }
         let key = self.source_scope(source, selection)?;
         let ids = complete_listing_ids(&self.conn, &key)?.ok_or(ListedRecordError::NoListing)?;
-        if ids.binary_search(&child.bytes).is_err() {
+        if ids.binary_search(&child.bytes).is_err() && !parents::expanded(&self.conn, &key, child)?
+        {
             return Err(ListedRecordError::NotListed);
         }
         let child = self
@@ -509,7 +522,17 @@ impl RecordStore {
             check_parent(&record, selection, kind, genesis.as_ref())?;
             return Ok(ListedRecordOutcome::AlreadyStored);
         }
-        self.fetch_record_with_attempt(source, ca, &key, parent, Some(kind))
+        self.fetch_record_with_attempt(
+            source,
+            ca,
+            &key,
+            parent,
+            FetchPolicy {
+                expected_kind: Some(kind),
+                manual: true,
+                ..Default::default()
+            },
+        )
     }
 
     fn fetch_record_with_attempt(
@@ -518,12 +541,12 @@ impl RecordStore {
         ca: Option<&Path>,
         key: &ScopeKey,
         id: Id,
-        parent_kind: Option<RecordKind>,
+        policy: FetchPolicy,
     ) -> std::result::Result<ListedRecordOutcome, ListedRecordError> {
         let version = source_registry::schema_version(&self.conn)?;
         self.listing_write_capacity(version, 0)?;
-        let attempts = retry::start(&mut self.conn, key, id, version, parent_kind.is_some())?;
-        let record = match self.checked_remote_record(source, ca, key.selection, id, parent_kind) {
+        let attempts = retry::start(&mut self.conn, key, id, version, policy.manual)?;
+        let record = match self.checked_remote_record(source, ca, key.selection, id, policy) {
             Ok(record) => record,
             Err(ListedRecordError::Remote(error)) => {
                 retry::fail(&self.conn, key, id, attempts, &error)?;
@@ -558,7 +581,8 @@ impl RecordStore {
             remote_record::check_scope(&record, selection)?;
             return Ok(ListedRecordOutcome::AlreadyStored);
         }
-        let record = self.checked_remote_record(source, ca, selection, id, None)?;
+        let record =
+            self.checked_remote_record(source, ca, selection, id, FetchPolicy::default())?;
         self.save_remote_record(&key, &record, None)
     }
 
@@ -568,10 +592,13 @@ impl RecordStore {
         ca: Option<&Path>,
         selection: Selection,
         id: Id,
-        parent_kind: Option<RecordKind>,
+        policy: FetchPolicy,
     ) -> std::result::Result<LocalRecord, ListedRecordError> {
-        let record = remote_record::fetch(source.endpoint(), ca, selection, id)?;
-        if parent_kind.is_some_and(|kind| record.kind() != kind) {
+        let record = remote_record::fetch(source.endpoint(), ca, selection, id, policy.deadline)?;
+        if policy
+            .expected_kind
+            .is_some_and(|kind| record.kind() != kind)
+        {
             return Err(remote_record::Error::ScopeMismatch.into());
         }
         if record.kind() == RecordKind::Revision {
@@ -593,7 +620,7 @@ impl RecordStore {
         let version = source_registry::schema_version(&self.conn)?;
         let mut writer = self.begin()?;
         match writer.insert_inner(record, "store_record", |tx| {
-            if version == SCHEMA_VERSION {
+            if version >= RECORD_RETRY_SCHEMA_VERSION {
                 retry::clear(tx, key, &record.id().bytes)?;
             }
             Ok(())
@@ -869,6 +896,9 @@ impl RecordStore {
         }
         if let Some(id) = progress_id {
             tx.execute("DELETE FROM replication_listing_progress WHERE id=?1", [id])?;
+        }
+        if version >= SCHEMA_VERSION {
+            parents::clear(&tx, key)?;
         }
         retry::prune(&tx, key, ids)?;
         tx.commit()?;
