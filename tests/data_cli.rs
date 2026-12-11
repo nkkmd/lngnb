@@ -693,7 +693,12 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
         };
         let target =
             |id| format!("/library/v1/records/{id}?scope=untrusted&genesis_id={genesis_id}");
-        listing(knowledge, "untrusted", "metadata", vec![revision_id, invalid_id]);
+        listing(
+            knowledge,
+            "untrusted",
+            "metadata",
+            vec![revision_id, invalid_id],
+        );
         let unavailable = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
         info();
         send(&target(revision_id), "application/cbor", unavailable, &[]);
