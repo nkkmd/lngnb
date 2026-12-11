@@ -1,4 +1,4 @@
-//! 確定一覧の自動選択に使う取得試行と待機状態。
+//! 確定一覧と署名済みの親参照に対する取得試行と待機状態。
 
 use super::*;
 use std::collections::HashMap;
@@ -99,7 +99,13 @@ pub(super) fn load(conn: &Connection, key: &ScopeKey) -> Result<HashMap<[u8; 32]
     Ok(attempts)
 }
 
-pub(super) fn start(conn: &mut Connection, key: &ScopeKey, id: Id, version: i64) -> Result<u32> {
+pub(super) fn start(
+    conn: &mut Connection,
+    key: &ScopeKey,
+    id: Id,
+    version: i64,
+    manual: bool,
+) -> Result<u32> {
     let tx = conn.transaction()?;
     upgrade(&tx, version)?;
     let now = clock(&tx)?;
@@ -107,12 +113,20 @@ pub(super) fn start(conn: &mut Connection, key: &ScopeKey, id: Id, version: i64)
     let attempts = tx
         .query_row(
             "INSERT INTO replication_record_attempts
-             VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,'in_progress')
+             SELECT ?1,?2,?3,?4,?5,?6,?7,1,?8,?9,'in_progress'
+             WHERE EXISTS(SELECT 1 FROM replication_record_attempts
+               WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+               AND scope=?5 AND mode=?6 AND record_id=?7)
+             OR (SELECT count(*) FROM replication_record_attempts
+               WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+               AND scope=?5 AND mode=?6) < ?12
              ON CONFLICT(source_generation,profile,knowledge,genesis,scope,mode,record_id)
-             DO UPDATE SET attempts=attempts+1,last_at=excluded.last_at,
-                 next_at=CASE WHEN attempts+1<?10 THEN excluded.next_at END,
+             DO UPDATE SET attempts=CASE WHEN ?11 THEN attempts ELSE attempts+1 END,
+                 last_at=excluded.last_at,
+                 next_at=CASE WHEN attempts + (NOT ?11) < ?10 THEN excluded.next_at END,
                  reason=excluded.reason
-             WHERE attempts<?10 AND last_at<=excluded.last_at AND next_at<=excluded.last_at
+             WHERE last_at<=excluded.last_at
+               AND (?11 OR (attempts<?10 AND next_at<=excluded.last_at))
              RETURNING attempts",
             params![
                 key.source_generation,
@@ -125,6 +139,8 @@ pub(super) fn start(conn: &mut Connection, key: &ScopeKey, id: Id, version: i64)
                 now,
                 next,
                 MAX_ATTEMPTS,
+                manual,
+                MAX_RETAINED_IDS,
             ],
             |row| row.get(0),
         )

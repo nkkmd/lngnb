@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    record::PROFILE,
+    record::{PROFILE, RecordKind},
     replication::{
         info,
         listing::{self, CheckedPage, Position, Requests, Selection},
@@ -142,6 +142,8 @@ pub enum ListedRecordError {
     Storage(StorageError),
     NotListed,
     NoListing,
+    ChildNotStored,
+    NotRequiredParent,
     Remote(remote_record::Error),
 }
 
@@ -379,6 +381,26 @@ fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Optio
     Ok(Some(queue))
 }
 
+fn check_parent(
+    record: &LocalRecord,
+    selection: Selection,
+    kind: RecordKind,
+    genesis: Option<&LocalRecord>,
+) -> std::result::Result<(), remote_record::Error> {
+    remote_record::check_scope(record, selection)?;
+    if record.kind() != kind {
+        return Err(remote_record::Error::ScopeMismatch);
+    }
+    if kind == RecordKind::Revision {
+        if let Some(genesis) = genesis {
+            record
+                .check_genesis(genesis)
+                .map_err(remote_record::Error::Record)?;
+        }
+    }
+    Ok(())
+}
+
 impl RecordStore {
     /// 停止中の同じ排他を保持したまま、照合に使う同期元を返す。
     pub fn source_for_listing(&self, name: &SourceName) -> Result<Option<SourceRegistration>> {
@@ -426,7 +448,7 @@ impl RecordStore {
 
     /// 同じ排他下で未取得の先頭一件を選び、通常の保存経路へ渡す。
     pub fn fetch_next_listed_record(
-        mut self,
+        self,
         source: &SourceRegistration,
         ca: Option<&Path>,
         selection: Selection,
@@ -440,19 +462,76 @@ impl RecordStore {
                 NextListedRecordOutcome::Empty
             });
         };
+        let outcome = self.fetch_record_with_attempt(source, ca, &key, id, None)?;
+        Ok(NextListedRecordOutcome::Fetched(id, outcome))
+    }
+
+    /// 確定一覧に掲載された保存済みRevisionから、直接依存する一件を取得する。
+    pub fn fetch_listed_record_parent(
+        self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        selection: Selection,
+        child: Id,
+        parent: Id,
+    ) -> std::result::Result<ListedRecordOutcome, ListedRecordError> {
+        if child.kind != Kind::Record || parent.kind != Kind::Record {
+            return Err(ListedRecordError::NotRequiredParent);
+        }
+        let key = self.source_scope(source, selection)?;
+        let ids = complete_listing_ids(&self.conn, &key)?.ok_or(ListedRecordError::NoListing)?;
+        if ids.binary_search(&child.bytes).is_err() {
+            return Err(ListedRecordError::NotListed);
+        }
+        let child = self
+            .record(child)?
+            .ok_or(ListedRecordError::ChildNotStored)?;
+        remote_record::check_scope(&child, selection)?;
+        if child.kind() != RecordKind::Revision {
+            return Err(ListedRecordError::NotRequiredParent);
+        }
+        let parents = child.parents().map_err(remote_record::Error::Record)?;
+        let kind = if parents.binary_search(&parent.bytes).is_ok() {
+            RecordKind::Revision
+        } else if parent == selection.genesis {
+            RecordKind::Genesis
+        } else {
+            return Err(ListedRecordError::NotRequiredParent);
+        };
+
+        let genesis = self.record(selection.genesis)?;
+        if let Some(genesis) = &genesis {
+            child
+                .check_genesis(genesis)
+                .map_err(remote_record::Error::Record)?;
+        }
+        if let Some(record) = self.record(parent)? {
+            check_parent(&record, selection, kind, genesis.as_ref())?;
+            return Ok(ListedRecordOutcome::AlreadyStored);
+        }
+        self.fetch_record_with_attempt(source, ca, &key, parent, Some(kind))
+    }
+
+    fn fetch_record_with_attempt(
+        mut self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        key: &ScopeKey,
+        id: Id,
+        parent_kind: Option<RecordKind>,
+    ) -> std::result::Result<ListedRecordOutcome, ListedRecordError> {
         let version = source_registry::schema_version(&self.conn)?;
         self.listing_write_capacity(version, 0)?;
-        let attempts = retry::start(&mut self.conn, &key, id, version)?;
-        let record = match self.checked_remote_record(source, ca, selection, id) {
+        let attempts = retry::start(&mut self.conn, key, id, version, parent_kind.is_some())?;
+        let record = match self.checked_remote_record(source, ca, key.selection, id, parent_kind) {
             Ok(record) => record,
             Err(ListedRecordError::Remote(error)) => {
-                retry::fail(&self.conn, &key, id, attempts, &error)?;
+                retry::fail(&self.conn, key, id, attempts, &error)?;
                 return Err(error.into());
             }
             Err(error) => return Err(error),
         };
-        let outcome = self.save_remote_record(&key, &record, Some(attempts))?;
-        Ok(NextListedRecordOutcome::Fetched(id, outcome))
+        self.save_remote_record(key, &record, Some(attempts))
     }
 
     /// 確定一覧の一件を受信側で局所検査し、通常の保存writerへ渡す。
@@ -479,7 +558,7 @@ impl RecordStore {
             remote_record::check_scope(&record, selection)?;
             return Ok(ListedRecordOutcome::AlreadyStored);
         }
-        let record = self.checked_remote_record(source, ca, selection, id)?;
+        let record = self.checked_remote_record(source, ca, selection, id, None)?;
         self.save_remote_record(&key, &record, None)
     }
 
@@ -489,9 +568,13 @@ impl RecordStore {
         ca: Option<&Path>,
         selection: Selection,
         id: Id,
+        parent_kind: Option<RecordKind>,
     ) -> std::result::Result<LocalRecord, ListedRecordError> {
         let record = remote_record::fetch(source.endpoint(), ca, selection, id)?;
-        if record.kind() == crate::record::RecordKind::Revision {
+        if parent_kind.is_some_and(|kind| record.kind() != kind) {
+            return Err(remote_record::Error::ScopeMismatch.into());
+        }
+        if record.kind() == RecordKind::Revision {
             if let Some(genesis) = self.record(selection.genesis)? {
                 record
                     .check_genesis(&genesis)
