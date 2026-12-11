@@ -895,7 +895,7 @@ pub mod management;
 mod source_listing;
 mod source_registry;
 pub use admin_config::AdminConfig;
-pub use source_listing::{ListingOutcome, ListingRunError};
+pub use source_listing::{ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError};
 pub use source_registry::{SourceName, SourceRegistration};
 impl RecordStore {
     /// 新しい最終ディレクトリだけを作る。既存/未完了領域を上書きしない。

@@ -11,6 +11,8 @@ pub mod info;
 #[cfg(target_os = "linux")]
 pub mod listing;
 #[cfg(target_os = "linux")]
+pub mod record;
+#[cfg(target_os = "linux")]
 pub mod transport;
 
 /// 同期元一件のorigin・API基底パス・個別の接続許可。

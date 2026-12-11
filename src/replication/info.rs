@@ -58,16 +58,60 @@ pub(super) fn get_json(
     route: &str,
     body_limit: usize,
 ) -> Result<(Value, usize), Error> {
+    let body = get(source, ca, timeouts, route, body_limit.min(MAX_JSON), Media::Json)?;
+    Ok((decode_json(&body)?, body.len()))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Media {
+    Json,
+    Cbor,
+}
+
+impl Media {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Cbor => "application/cbor",
+        }
+    }
+
+    fn matches(self, value: &str) -> bool {
+        let (media, parameter) = value
+            .split_once(';')
+            .map_or((value, None), |(media, param)| {
+                (media.trim_end(), Some(param.trim()))
+            });
+        media.eq_ignore_ascii_case(self.name())
+            && match (self, parameter) {
+                (_, None) => true,
+                (Self::Json, Some(p)) => {
+                    p.eq_ignore_ascii_case("charset=utf-8")
+                        || p.eq_ignore_ascii_case("charset=\"utf-8\"")
+                }
+                (Self::Cbor, Some(_)) => false,
+            }
+    }
+}
+
+pub(super) fn get(
+    source: &SourceEndpoint,
+    ca: Option<&Path>,
+    timeouts: Timeouts,
+    route: &str,
+    body_limit: usize,
+    media: Media,
+) -> Result<Vec<u8>, Error> {
     let mut connection = transport::connect(source, ca, timeouts)?;
     write!(
         connection,
-        "GET {}/{route} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        "GET {}/{route} HTTP/1.1\r\nHost: {}\r\nAccept: {}\r\nConnection: close\r\n\r\n",
         source.api_base_path(),
         source.authority(),
+        media.name(),
     )?;
     connection.flush()?;
-    let body = read_body(&mut BufReader::new(connection), body_limit.min(MAX_JSON))?;
-    Ok((decode_json(&body)?, body.len()))
+    read_body(&mut BufReader::new(connection), body_limit, media)
 }
 
 fn line(reader: &mut impl BufRead) -> Result<String, Error> {
@@ -95,7 +139,7 @@ fn header(line: &str) -> Result<(&str, &str), Error> {
     Ok((key, value.trim_matches([' ', '\t'])))
 }
 
-fn read_body(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Error> {
+fn read_body(reader: &mut impl BufRead, limit: usize, media: Media) -> Result<Vec<u8>, Error> {
     let mut headers = reader.take(MAX_HEADERS);
     let status = line(&mut headers)?;
     let (version, rest) = status.split_once(' ').ok_or(Error::Malformed)?;
@@ -110,7 +154,7 @@ fn read_body(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Error> 
     if code != 200 {
         return Err(Error::HttpStatus(code));
     }
-    let (mut length, mut chunked, mut json, mut identity) = (None, false, false, false);
+    let (mut length, mut chunked, mut content_type, mut identity) = (None, false, false, false);
     loop {
         let text = line(&mut headers)?;
         if text.is_empty() {
@@ -128,21 +172,10 @@ fn read_body(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Error> 
             }
             chunked = true;
         } else if key.eq_ignore_ascii_case("content-type") {
-            let (media, parameter) = value
-                .split_once(';')
-                .map_or((value, None), |(media, param)| {
-                    (media.trim_end(), Some(param.trim()))
-                });
-            if json
-                || !media.eq_ignore_ascii_case("application/json")
-                || parameter.is_some_and(|p| {
-                    !p.eq_ignore_ascii_case("charset=utf-8")
-                        && !p.eq_ignore_ascii_case("charset=\"utf-8\"")
-                })
-            {
+            if content_type || !media.matches(value) {
                 return Err(Error::Malformed);
             }
-            json = true;
+            content_type = true;
         } else if key.eq_ignore_ascii_case("content-encoding") {
             if identity || !value.eq_ignore_ascii_case("identity") {
                 return Err(Error::Malformed);
@@ -150,7 +183,7 @@ fn read_body(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Error> 
             identity = true;
         }
     }
-    if !json || chunked && length.is_some() {
+    if !content_type || chunked && length.is_some() {
         return Err(Error::Malformed);
     }
     if chunked {
@@ -454,7 +487,7 @@ mod tests {
 
     #[test]
     fn bounded_http_framing_and_redirects() {
-        let parse = |bytes: &[u8]| read_body(&mut BufReader::new(bytes), MAX_JSON);
+        let parse = |bytes: &[u8]| read_body(&mut BufReader::new(bytes), MAX_JSON, Media::Json);
         for raw in [
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n1;foo=bar\r\n{\r\n1\r\n}\r\n0\r\nX-Extra: value\r\n\r\n",

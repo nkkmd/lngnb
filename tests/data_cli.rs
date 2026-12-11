@@ -535,6 +535,153 @@ fn source_save_listing_continues_after_the_job_id_budget() {
 }
 
 #[test]
+fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
+    use lngnb::id::Kind;
+    use std::{io::Write, net::TcpListener};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    success(source_cli(
+        &data,
+        "source-register",
+        &["--url", &format!("http://{peer}/library"), "--allow-loopback-ip", "127.0.0.1"],
+    ));
+
+    let fixture = fixture();
+    let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
+    let other = Id { kind: Kind::Knowledge, bytes: [240; 32] };
+    let genesis = record("genesis");
+    let genesis_id = genesis.id();
+    let revision = record("revision");
+    let revision_id = revision.id();
+    let signature = unhex(fixture["revision"]["signature_hex"].as_str().unwrap());
+    let mut invalid = revision.bytes().to_vec();
+    let start = invalid.windows(signature.len()).position(|v| v == signature).unwrap();
+    invalid[start] ^= 1;
+    let invalid_id = id::record_id(&invalid);
+    let fetch = |knowledge: Id, id: Id, scope: &str| {
+        source_cli(
+            &data,
+            "source-fetch-record",
+            &[
+                "--knowledge-id", &knowledge.to_string(), "--genesis-id", &genesis_id.to_string(),
+                "--record-id", &id.to_string(), "--scope", scope,
+            ],
+        )
+    };
+    let list = |knowledge: Id| {
+        source_cli(
+            &data,
+            "source-save-listing",
+            &[
+                "--knowledge-id", &knowledge.to_string(), "--genesis-id", &genesis_id.to_string(),
+                "--scope", "untrusted",
+            ],
+        )
+    };
+    let server = std::thread::spawn(move || {
+        let send = |target: &str, media: &str, headers: &str, body: &[u8]| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_source_request(&mut stream);
+            assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")), "{request}");
+            assert!(request.contains(&format!("\r\nHost: {peer}\r\n")));
+            assert!(request.contains(&format!("\r\nAccept: {media}\r\n")));
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        };
+        let ok = |target: &str, media: &str, body: &[u8]| {
+            send(target, media, &format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ), body);
+        };
+        let json = |target: &str, body: serde_json::Value| {
+            ok(target, "application/json", body.to_string().as_bytes());
+        };
+        let info = || json("/library/v1/info", serde_json::json!({
+            "api_version":"lngnb-http-1", "validation_rules":"lngnb-validation-1",
+            "record_profiles":[lngnb::record::PROFILE],"features":["pull_listing"],
+            "limits":{"max_record_bytes":"10000","max_blob_bytes":"16777216","max_page_size":500,"snapshot_ttl_seconds":600}
+        }));
+        let listing = |knowledge: Id, mut ids: Vec<Id>| {
+            info();
+            ids.sort_by_key(|id| id.bytes);
+            let ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
+            let target = format!(
+                "/library/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=untrusted&mode=metadata&page_size=100"
+            );
+            json(&target, serde_json::json!({
+                "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
+                "knowledge_id":knowledge.to_string(),"genesis_record_id":genesis_id.to_string(),
+                "scope":"untrusted","mode":"metadata","snapshot_id":format!("st1_{}", "a".repeat(52)),
+                "expires_at":"2099-12-11T00:00:00.000Z","next_cursor":null,"record_ids":ids,"listing_complete":true
+            }));
+        };
+        let target = |id| format!("/library/v1/records/{id}?scope=untrusted&genesis_id={genesis_id}");
+        listing(knowledge, vec![revision_id, invalid_id]);
+        for headers in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: /somewhere-else\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/cbor\r\nContent-Length: 10001\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            info();
+            send(&target(revision_id), "application/cbor", headers, &[]);
+        }
+        info();
+        ok(&target(revision_id), "application/cbor", genesis.bytes());
+        info();
+        ok(&target(invalid_id), "application/cbor", &invalid);
+        listing(other, vec![revision_id]);
+        info();
+        ok(&target(revision_id), "application/cbor", revision.bytes());
+        info();
+        ok(&target(revision_id), "application/cbor", revision.bytes());
+    });
+
+    reject(fetch(knowledge, revision_id, "untrusted"), 1);
+    success(list(knowledge));
+    reject(fetch(knowledge, genesis_id, "untrusted"), 1);
+    reject(fetch(knowledge, revision_id, "public"), 1);
+    let before = snapshot(&data);
+    for want in ["HTTP 404", "HTTP 302", "policy_limit", "仕様に適合", "record_id_mismatch"] {
+        let out = fetch(knowledge, revision_id, "untrusted");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(want));
+        reject(out, 1);
+        assert_eq!(snapshot(&data), before);
+    }
+    let out = fetch(knowledge, invalid_id, "untrusted");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid_signature"));
+    reject(out, 1);
+    assert_eq!(snapshot(&data), before);
+    success(list(other));
+    let both = snapshot(&data);
+    let out = fetch(other, revision_id, "untrusted");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("取得範囲と一致しません"));
+    reject(out, 1);
+    assert_eq!(snapshot(&data), both);
+
+    let conn = Connection::open(data.join("database.sqlite")).unwrap();
+    conn.execute("UPDATE replication_listings SET expires_at='2001-01-01T00:00:00.000Z'", [])
+        .unwrap();
+    let raw = success(fetch(knowledge, revision_id, "untrusted"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["outcome"], "record_stored");
+    server.join().unwrap();
+    let after = snapshot(&data);
+    let raw = success(fetch(knowledge, revision_id, "untrusted"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["outcome"], "record_already_stored");
+    assert_eq!(snapshot(&data), after);
+    let store = RecordStore::open(&data, Limits::default()).unwrap();
+    assert_eq!(store.record(revision_id).unwrap().unwrap().bytes(), record("revision").bytes());
+    assert!(store.saved_pin(knowledge).unwrap().is_none());
+    let publication_count: u32 = conn.query_row("SELECT count(*) FROM publication_changes", [], |row| row.get(0)).unwrap();
+    assert_eq!(publication_count, 0);
+}
+
+#[test]
 fn source_registration_is_local_exact_and_idempotent() {
     let temp = Temp::new();
     let data = temp.data();
