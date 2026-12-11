@@ -1018,12 +1018,11 @@ fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() 
                 request.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
                 "{request}"
             );
-            write!(
-                stream,
+            let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
                 body.len()
-            )
-            .unwrap();
+            );
+            stream.write_all(response.as_bytes()).unwrap();
             stream.write_all(body).unwrap();
         };
         let json = |target: &str, body: serde_json::Value| {
