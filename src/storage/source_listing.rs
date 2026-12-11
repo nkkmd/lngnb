@@ -451,7 +451,7 @@ impl RecordStore {
             }
             Err(error) => return Err(error),
         };
-        let outcome = self.save_remote_record(&key, &record)?;
+        let outcome = self.save_remote_record(&key, &record, Some(attempts))?;
         Ok(NextListedRecordOutcome::Fetched(id, outcome))
     }
 
@@ -480,7 +480,7 @@ impl RecordStore {
             return Ok(ListedRecordOutcome::AlreadyStored);
         }
         let record = self.checked_remote_record(source, ca, selection, id)?;
-        self.save_remote_record(&key, &record)
+        self.save_remote_record(&key, &record, None)
     }
 
     fn checked_remote_record(
@@ -505,6 +505,7 @@ impl RecordStore {
         self,
         key: &ScopeKey,
         record: &LocalRecord,
+        attempts: Option<u32>,
     ) -> std::result::Result<ListedRecordOutcome, ListedRecordError> {
         let version = source_registry::schema_version(&self.conn)?;
         let mut writer = self.begin()?;
@@ -523,6 +524,20 @@ impl RecordStore {
                 Ok(ListedRecordOutcome::AlreadyStored)
             }
             Err(error @ (StorageError::BudgetExceeded | StorageError::Capacity)) => {
+                if let Some(attempts) = attempts {
+                    let reason = match error {
+                        StorageError::BudgetExceeded => "storage_budget",
+                        _ => "storage_capacity",
+                    };
+                    retry::finish_failure(
+                        &writer.store.conn,
+                        key,
+                        record.id(),
+                        attempts,
+                        reason,
+                        None,
+                    )?;
+                }
                 writer.finish()?;
                 Err(error.into())
             }

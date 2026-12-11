@@ -142,7 +142,7 @@
 
 `source-fetch-next` は同じ範囲の未取得IDを先頭から1件選び、固定Record取得と同じ受信側検査を経て保存します。次回は確定一覧と保存済みIDを再照合し、残りから選びます。待機中のIDは飛ばして取得可能な先頭を選びます。確定一覧がなく途中一覧だけの場合は終了1です。`no_missing_listed_records` は確定一覧の全IDが通常保存領域に存在することを表します。親・Blobの取得と検査の完了は別に判定します。両操作のscopeとmodeの既定値は `public` と `metadata` です。
 
-`source-fetch-next` は接続前に試行を保存します。通信障害、HTTP 408・429・5xxは5秒、30秒、120秒の待機を挟んで最大3回再試行できます。HTTP 404や検査不一致、転送上限超過などは手動待ちに移します。未取得IDがすべて待機中なら、通信せず `waiting_listed_records` を返します。待機状態は `source-record-queue` の `waiting_count` と上限付きの `waiting_records` に表示します。各行には試行回数、理由、最後の試行時刻と次の許可時刻（Unix秒。手動待ちはnull）が含まれます。
+`source-fetch-next` は接続前に試行を保存します。通信障害、HTTP 408・429・5xxは5秒、30秒、120秒の待機を挟んで最大3回再試行できます。HTTP 404、検査不一致、転送上限超過、受信側の保存容量・予算不足などは手動待ちに移します。未取得IDがすべて待機中なら、通信せず `waiting_listed_records` を返します。待機状態は `source-record-queue` の `waiting_count` と上限付きの `waiting_records` に表示します。各行には試行回数、理由、最後の試行時刻と次の許可時刻（Unix秒。手動待ちはnull）が含まれます。
 
 `source-fetch-record` でIDを明示すると待機中でも1回取得できます。保存が確定したときは、その範囲の待機状態も同時に解消します。確定一覧を更新した場合は、引き続き掲載されるIDの待機状態を保持します。
 

@@ -165,6 +165,17 @@ pub(super) fn fail(
     } else {
         None
     };
+    finish_failure(conn, key, id, attempts, &reason, next)
+}
+
+pub(super) fn finish_failure(
+    conn: &Connection,
+    key: &ScopeKey,
+    id: Id,
+    attempts: u32,
+    reason: &str,
+    next: Option<i64>,
+) -> Result<()> {
     let changed = conn.execute(
         "UPDATE replication_record_attempts SET next_at=max(?8,last_at),reason=?9
          WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
