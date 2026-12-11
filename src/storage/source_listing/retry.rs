@@ -66,7 +66,7 @@ pub(super) fn clock(conn: &Connection) -> Result<i64> {
 }
 
 pub(super) fn load(conn: &Connection, key: &ScopeKey) -> Result<HashMap<[u8; 32], Attempt>> {
-    if source_registry::schema_version(conn)? < SCHEMA_VERSION {
+    if source_registry::schema_version(conn)? < RECORD_RETRY_SCHEMA_VERSION {
         return Ok(HashMap::new());
     }
     let mut stmt = conn.prepare(

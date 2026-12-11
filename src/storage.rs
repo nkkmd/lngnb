@@ -20,7 +20,8 @@ mod get_rate;
 pub const MAX_GET_RATE: u16 = 4096;
 pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 43;
+pub const SCHEMA_VERSION: i64 = 44;
+const RECORD_RETRY_SCHEMA_VERSION: i64 = 43;
 const LISTING_PROGRESS_SCHEMA_VERSION: i64 = 42;
 const COMPLETE_LISTING_SCHEMA_VERSION: i64 = 41;
 const REGISTRY_SCHEMA_VERSION: i64 = 40;
@@ -738,6 +739,7 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
             | REGISTRY_SCHEMA_VERSION
             | COMPLETE_LISTING_SCHEMA_VERSION
             | LISTING_PROGRESS_SCHEMA_VERSION
+            | RECORD_RETRY_SCHEMA_VERSION
             | SCHEMA_VERSION
     ) {
         return Err(StorageError::UnsupportedFormat);
@@ -899,7 +901,7 @@ mod source_registry;
 pub use admin_config::AdminConfig;
 pub use source_listing::{
     ListedRecordError, ListedRecordOutcome, ListingOutcome, ListingRunError,
-    MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome, RecordQueue,
+    MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome, ParentStep, RecordQueue,
 };
 pub use source_registry::{SourceName, SourceRegistration};
 impl RecordStore {
@@ -942,6 +944,7 @@ impl RecordStore {
         tx.execute_batch(source_listing::SCHEMA)?;
         tx.execute_batch(source_listing::PROGRESS_SCHEMA)?;
         tx.execute_batch(source_listing::RETRY_SCHEMA)?;
+        tx.execute_batch(source_listing::PARENT_SCHEMA)?;
         let mut namespace = [0u8; 32];
         getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
         tx.execute(
