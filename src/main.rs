@@ -55,6 +55,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb admin source-fetch-record --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --record-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--ca-file PEM]
   lngnb admin source-record-queue --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--limit N]
   lngnb admin source-record-coverage-step --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--limit N]
+  lngnb admin source-validation-coverage-step --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--limit N]
   lngnb admin source-payload-coverage-step --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID [--scope public|untrusted] [--mode with_payloads] [--limit N]
   lngnb admin source-fetch-next --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--ca-file PEM]
   lngnb admin source-fetch-parent --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --record-id CHILD_ID --parent-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--ca-file PEM]

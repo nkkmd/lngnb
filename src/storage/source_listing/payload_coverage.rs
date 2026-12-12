@@ -82,7 +82,7 @@ fn start(tx: &Transaction<'_>, key: &ScopeKey) -> Result<Job> {
     load(tx, key)?.ok_or(StorageError::Corrupt)
 }
 
-fn stamp(dir: &OwnedFd, id: &[u8; 32]) -> Result<Option<String>> {
+pub(super) fn stamp(dir: &OwnedFd, id: &[u8; 32]) -> Result<Option<String>> {
     match blobs::checked_file(dir, &blobs::hex(id)) {
         Ok(file) => Ok(Some(fingerprint(&file.metadata()?))),
         Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -171,7 +171,7 @@ pub(super) fn read(
     summarize(conn, root, &dir, &job, listed, deadline).map(Some)
 }
 
-fn verify(
+pub(super) fn verify(
     conn: &Connection,
     root: &OwnedFd,
     dir: &OwnedFd,
@@ -277,6 +277,15 @@ fn step(
     summarize(tx, root, &dir, &job, ids.len(), deadline)
 }
 
+pub(super) fn prepare_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < PAYLOAD_COVERAGE_SCHEMA_VERSION {
+        record_coverage::prepare_schema(tx, version)?;
+        tx.execute_batch(PAYLOAD_COVERAGE_SCHEMA)?;
+        tx.pragma_update(None, "user_version", PAYLOAD_COVERAGE_SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
 impl RecordStore {
     /// 確定一覧の本文宣言とローカルBlobを読み、集計の進捗だけを書き込む。
     pub fn run_source_payload_coverage_step(
@@ -316,13 +325,7 @@ impl RecordStore {
             return Err(StorageError::Capacity.into());
         }
         let tx = store.conn.transaction().map_err(StorageError::from)?;
-        if version < SCHEMA_VERSION {
-            record_coverage::prepare_schema(&tx, version)?;
-            tx.execute_batch(PAYLOAD_COVERAGE_SCHEMA)
-                .map_err(StorageError::from)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(StorageError::from)?;
-        }
+        prepare_schema(&tx, version)?;
         let result = step(&tx, &store.dir, &key, &ids, limit, deadline, limits)?;
         tx.commit().map_err(StorageError::from)?;
         Ok(Some(result))
