@@ -82,8 +82,8 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let live_status = command == "source-status-live";
     let status = live_status || command == "source-status";
     let schedule_enable = command == "source-schedule-enable";
-    let schedule = schedule_enable
-        || matches!(command, "source-schedule-show" | "source-schedule-disable");
+    let schedule =
+        schedule_enable || matches!(command, "source-schedule-show" | "source-schedule-disable");
     let allow_freshness = command == "source-freshness-allow";
     let freshness_disclosure = allow_freshness || command == "source-freshness-revoke";
     let contact = records

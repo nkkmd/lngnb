@@ -100,14 +100,24 @@ fn source_schedule_changes_only_the_explicit_scope_and_rolls_back_on_audit_failu
     );
     for value in ["0", "-1", "4294967296"] {
         reject(
-            run("source-schedule-enable", "metadata", &["--interval-seconds", value]),
+            run(
+                "source-schedule-enable",
+                "metadata",
+                &["--interval-seconds", value],
+            ),
             2,
         );
     }
     reject(source_cli(&data, "source-schedule-show", &scope), 2);
     assert_eq!(snapshot(&data), before);
 
-    let enable = |seconds| run("source-schedule-enable", "metadata", &["--interval-seconds", seconds]);
+    let enable = |seconds| {
+        run(
+            "source-schedule-enable",
+            "metadata",
+            &["--interval-seconds", seconds],
+        )
+    };
     let enabled = json(enable("3600"));
     assert_eq!(enabled["enabled"], true);
     assert_eq!(enabled["interval_seconds"], 3600);
@@ -121,10 +131,20 @@ fn source_schedule_changes_only_the_explicit_scope_and_rolls_back_on_audit_failu
     assert_eq!(unchanged["configured_at"], enabled["configured_at"]);
 
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
     assert_eq!(version, 52);
-    for table in ["replication_listings", "replication_listing_observations", "replication_public_scopes"] {
-        let count: u32 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+    for table in [
+        "replication_listings",
+        "replication_listing_observations",
+        "replication_public_scopes",
+    ] {
+        let count: u32 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
         assert_eq!(count, 0);
     }
     conn.execute_batch(
@@ -137,7 +157,8 @@ fn source_schedule_changes_only_the_explicit_scope_and_rolls_back_on_audit_failu
         json(run("source-schedule-show", "metadata", &[]))["interval_seconds"],
         3600
     );
-    conn.execute_batch("DROP TRIGGER reject_schedule_history;").unwrap();
+    conn.execute_batch("DROP TRIGGER reject_schedule_history;")
+        .unwrap();
     let updated = json(enable("7200"));
     assert_eq!(updated["interval_seconds"], 7200);
     assert_eq!(updated["changed"], true);

@@ -31,22 +31,21 @@ fn read(conn: &Connection, key: &ScopeKey, version: i64) -> Result<Option<Source
     if version < SOURCE_SCHEDULE_SCHEMA_VERSION {
         return Ok(None);
     }
-    conn
-        .query_row(
-            "SELECT interval_seconds,configured_at FROM replication_schedules
-             WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
-               AND scope=?5 AND mode=?6",
-            key.params(),
-            |row| Ok((row.get::<_, u32>(0)?, row.get(1)?)),
-        )
-        .optional()?
-        .map(|(interval, configured_at)| {
-            Ok(SourceSchedule {
-                interval_seconds: NonZeroU32::new(interval).ok_or(StorageError::Corrupt)?,
-                configured_at,
-            })
+    conn.query_row(
+        "SELECT interval_seconds,configured_at FROM replication_schedules
+         WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+           AND scope=?5 AND mode=?6",
+        key.params(),
+        |row| Ok((row.get::<_, u32>(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .map(|(interval, configured_at)| {
+        Ok(SourceSchedule {
+            interval_seconds: NonZeroU32::new(interval).ok_or(StorageError::Corrupt)?,
+            configured_at,
         })
-        .transpose()
+    })
+    .transpose()
 }
 
 impl RecordStore {
