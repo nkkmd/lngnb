@@ -296,16 +296,7 @@ impl RecordStore {
             return Ok(None);
         };
         let ids = complete_listing_ids(&tx, &key)?.ok_or(ListedRecordError::NoListing)?;
-        if version < PUBLIC_RECORD_SCHEMA_VERSION {
-            if version < PUBLIC_PAYLOAD_SCHEMA_VERSION {
-                tx.execute_batch(large_payload::LARGE_PUBLIC_PAYLOAD_SCHEMA)
-                    .map_err(StorageError::from)?;
-            }
-            tx.execute_batch(LARGE_PUBLIC_RECORD_SCHEMA)
-                .map_err(StorageError::from)?;
-            tx.pragma_update(None, "user_version", PUBLIC_RECORD_SCHEMA_VERSION)
-                .map_err(StorageError::from)?;
-        }
+        prepare_record_schema(&tx, version)?;
         let progress = step(&tx, &key, &ids, limit, new_rows, deadline)?;
         refresh_generation(&tx, &key, Some(before))?;
         tx.commit().map_err(StorageError::from)?;

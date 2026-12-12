@@ -241,6 +241,21 @@ pub(super) fn refresh_generation(
     Ok(())
 }
 
+pub(super) fn prepare_record_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < SCHEMA_VERSION {
+        validation_coverage::prepare_schema(tx, version)?;
+        tx.execute_batch(PUBLIC_OBSERVATION_SCHEMA)?;
+    }
+    if version < PUBLIC_PAYLOAD_SCHEMA_VERSION {
+        tx.execute_batch(large_payload::LARGE_PUBLIC_PAYLOAD_SCHEMA)?;
+    }
+    if version < PUBLIC_RECORD_SCHEMA_VERSION {
+        tx.execute_batch(large_record::LARGE_PUBLIC_RECORD_SCHEMA)?;
+        tx.pragma_update(None, "user_version", PUBLIC_RECORD_SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
 impl RecordStore {
     /// 運用停止中の管理操作。登録単体では開示許可を作らない。
     pub fn set_source_freshness_disclosure(

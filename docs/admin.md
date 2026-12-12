@@ -229,6 +229,17 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 稼働中に直接読む上限は128 ID・RecordとBlob各1 MiBです。集計済みの結果は、一覧・入力世代・評価世代・根拠ファイルが現在も一致する場合に参照します。判定できない項目は `null`、本文を要求しないmodeは `not_requested` です。集計中に保存読取りの異常を検出した場合は `coverage_unavailable` を返します。所要時間は処理境界の予算で、OSのI/O待ちを強制中断するものではありません。
 
 
+### 定期同期の設定
+
+停止中に、有効化する同期元、Knowledge、Genesis、公開区分とmodeを明示します。登録直後の定期設定は無効です。
+
+```sh
+./target/release/lngnb admin source-schedule-enable --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public --mode metadata --interval-seconds 3600
+```
+
+`source-schedule-show` と `source-schedule-disable` は同じ対象指定を受け取り、`--interval-seconds` は不要です。間隔は正の32ビット整数秒で、同じ設定を繰り返しても設定時刻は変わりません。最初の有効化で保存形式を52へ更新します。設定は停止中の管理CLIで扱います。定期ジョブの実行と再開は後続です。
+
+
 ## Restricted投稿トークンの管理
 
 停止中の既存領域で、全起動検査と排他取得を経て投稿資格を変更します。

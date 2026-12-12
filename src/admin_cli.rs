@@ -69,6 +69,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         | "source-fetch-blob"
         | "source-status"
         | "source-status-live"
+        | "source-schedule-enable"
+        | "source-schedule-show"
+        | "source-schedule-disable"
         | "source-freshness-allow"
         | "source-freshness-revoke"),
     ) = action.to_str()

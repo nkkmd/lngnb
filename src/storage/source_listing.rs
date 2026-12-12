@@ -20,6 +20,7 @@ mod payload_coverage;
 mod public_observation;
 mod record_coverage;
 mod retry;
+mod schedule;
 mod validation_coverage;
 pub use observation::{DEFAULT_FRESHNESS_SECONDS, DiscoveryStatus};
 pub(super) use observation::{FreshnessClock, OBSERVATION_SCHEMA};
@@ -32,6 +33,7 @@ pub use public_observation::PublicRecordProgress;
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub(super) use retry::RETRY_SCHEMA;
+pub use schedule::{SourceSchedule, SourceScheduleStatus};
 pub(super) use validation_coverage::VALIDATION_COVERAGE_SCHEMA;
 pub use validation_coverage::ValidationCoverageProgress;
 
@@ -140,6 +142,7 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             "replication_public_record_queue",
             PUBLIC_RECORD_SCHEMA_VERSION,
         ),
+        ("replication_schedules", SOURCE_SCHEDULE_SCHEMA_VERSION),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
