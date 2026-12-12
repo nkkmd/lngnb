@@ -21,6 +21,7 @@ pub(super) enum Action {
     Queue(SourceName, listing::Selection, usize),
     RecordCoverageStep(SourceName, listing::Selection, usize),
     PayloadCoverageStep(SourceName, listing::Selection, usize),
+    PublicPayloadStep(SourceName, listing::Selection, usize),
     ValidationCoverageStep(SourceName, listing::Selection, usize),
     Status(SourceName, listing::Selection, u64),
     LiveStatus(SourceName, listing::Selection, u64),
@@ -64,7 +65,9 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let queue = command == "source-record-queue";
     let coverage = command == "source-record-coverage-step";
     let payload_coverage = command == "source-payload-coverage-step";
+    let public_payload = command == "source-public-payload-step";
     let validation_coverage = command == "source-validation-coverage-step";
+    let coverage_step = coverage || payload_coverage || public_payload || validation_coverage;
     let live_status = command == "source-status-live";
     let status = live_status || command == "source-status";
     let allow_freshness = command == "source-freshness-allow";
@@ -85,9 +88,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         || queue
         || status
         || freshness_disclosure
-        || coverage
-        || payload_coverage
-        || validation_coverage;
+        || coverage_step;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
@@ -173,11 +174,8 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--limit")
-                if (queue || coverage || payload_coverage || validation_coverage)
-                    && queue_limit.is_none() =>
-            {
-                let maximum = if coverage || payload_coverage || validation_coverage {
+            Some("--limit") if (queue || coverage_step) && queue_limit.is_none() => {
+                let maximum = if coverage_step {
                     MAX_RECORD_COVERAGE_STEP_IDS
                 } else {
                     MAX_RECORD_QUEUE_LIMIT
@@ -222,7 +220,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             knowledge: knowledge.ok_or_else(usage)?,
             genesis: genesis.ok_or_else(usage)?,
             scope: scope.unwrap_or(listing::Scope::Public),
-            mode: mode.unwrap_or(if blob || payload_coverage {
+            mode: mode.unwrap_or(if blob || payload_coverage || public_payload {
                 listing::Mode::WithPayloads
             } else {
                 listing::Mode::Metadata
@@ -246,6 +244,16 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         Action::PayloadCoverageStep(
             name,
             selection()?,
+            queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
+        )
+    } else if public_payload {
+        let selected = selection()?;
+        if selected.mode != listing::Mode::WithPayloads {
+            return Err(usage());
+        }
+        Action::PublicPayloadStep(
+            name,
+            selected,
             queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
         )
     } else if validation_coverage {
@@ -399,6 +407,26 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "payloads_complete": payloads.map(|value| value.complete),
                 "missing_payloads": payloads.and_then(|value| value.missing),
                 "payload_length_mismatches": payloads.map(|value| value.length_mismatches),
+            });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
+        Action::PublicPayloadStep(name, selection, limit) => {
+            let (position, listed_count) =
+                RecordStore::run_source_public_payload_step(path, &name, selection, limit)
+                    .map_err(fetch_error)?
+                    .ok_or(Error::SourceMissing)?;
+            let report = serde_json::json!({
+                "outcome": if position.is_some() { "public_payload_step" } else { "uses_inline_coverage" },
+                "name": name.as_str(),
+                "knowledge_id": selection.knowledge.to_string(),
+                "genesis_record_id": selection.genesis.to_string(),
+                "scope": selection.scope.as_str(),
+                "mode": selection.mode.as_str(),
+                "processed_count": position,
+                "listed_count": listed_count,
+                "scan_finished": position.map(|count| count == listed_count),
             });
             return writeln!(output, "{report}")
                 .and_then(|()| output.flush())

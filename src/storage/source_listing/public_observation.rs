@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod large_payload;
+
 const MAX_DISCLOSED_PER_SCOPE: usize = 32;
 const MAX_COVERAGE_RECORDS: usize = listing::MAX_IDS;
 const COVERAGE_BATCH_SIZE: usize = 128;
@@ -58,26 +60,9 @@ struct Coverage {
     missing_payloads: Option<usize>,
 }
 
-fn disclosed_coverage(
-    conn: &Connection,
-    key: &ScopeKey,
-    listed_count: Option<usize>,
-) -> Result<Coverage> {
-    let Some(count) = listed_count.filter(|&count| count <= MAX_COVERAGE_RECORDS) else {
-        return Ok(Coverage::default());
-    };
-    let listed = complete_listing_ids(conn, key)?.ok_or(StorageError::Corrupt)?;
-    if listed.len() != count {
-        return Err(StorageError::Corrupt);
-    }
-    let mut pending = listed.clone();
-    let mut seen: HashSet<_> = listed.iter().copied().collect();
-    // 空一覧には依存がない。Revisionの起点は一覧に載らない場合も照合する。
-    if !listed.is_empty() && seen.insert(key.selection.genesis.bytes) {
-        pending.push(key.selection.genesis.bytes);
-    }
+fn coverage_query(conn: &Connection) -> Result<rusqlite::CachedStatement<'_>> {
     // 同一の開示区分で確定したRecordだけを使い、その親だけを探索する。
-    let mut public_records = conn.prepare_cached(
+    conn.prepare_cached(
         "WITH RECURSIVE offsets(i) AS (
              SELECT 1 WHERE length(?1)>=32
              UNION ALL SELECT i+32 FROM offsets WHERE i+32<=length(?1)
@@ -88,7 +73,70 @@ fn disclosed_coverage(
              AND d.knowledge_id=?2 AND d.genesis=?3 AND d.visible_scope=?4
          LEFT JOIN evaluations e ON e.record_id=d.record_id AND e.validation='valid'
          LEFT JOIN parent_edges p ON ?5 AND p.child=e.record_id",
-    )?;
+    )
+    .map_err(StorageError::from)
+}
+
+fn payload_batch(
+    query: &mut rusqlite::CachedStatement<'_>,
+    key: &ScopeKey,
+    batch: &[[u8; 32]],
+    mut missing: impl FnMut([u8; 32]) -> Result<()>,
+) -> Result<bool> {
+    let genesis = key.selection.genesis.bytes;
+    let mut rows = query.query(params![
+        batch.as_flattened(),
+        key.selection.knowledge.bytes,
+        genesis,
+        key.disclosure_scope(),
+        false
+    ])?;
+    let mut checked = usize::from(batch.binary_search(&genesis).is_ok());
+    while let Some(row) = rows.next()? {
+        let Some(record) = row.get::<_, Option<[u8; 32]>>(0)? else {
+            continue;
+        };
+        if record == genesis {
+            continue;
+        }
+        match (
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<[u8; 32]>>(2)?,
+        ) {
+            (None, None) => (),
+            (Some(state), Some(_)) if state == "verified" => (),
+            (Some(state), Some(blob)) if state == "missing" => {
+                missing(blob)?;
+            }
+            _ => continue,
+        }
+        checked += 1;
+    }
+    Ok(checked == batch.len())
+}
+
+fn disclosed_coverage(
+    conn: &Connection,
+    key: &ScopeKey,
+    listed_count: Option<usize>,
+) -> Result<Coverage> {
+    let Some(count) = listed_count else {
+        return Ok(Coverage::default());
+    };
+    if count > MAX_COVERAGE_RECORDS {
+        return large_payload::read(conn, key, count);
+    }
+    let listed = complete_listing_ids(conn, key)?.ok_or(StorageError::Corrupt)?;
+    if listed.len() != count {
+        return Err(StorageError::Corrupt);
+    }
+    let mut pending = listed.clone();
+    let mut seen: HashSet<_> = listed.iter().copied().collect();
+    // 空一覧には依存がない。Revisionの起点は一覧に載らない場合も照合する。
+    if !listed.is_empty() && seen.insert(key.selection.genesis.bytes) {
+        pending.push(key.selection.genesis.bytes);
+    }
+    let mut public_records = coverage_query(conn)?;
     let knowledge = key.selection.knowledge.bytes;
     let genesis = key.selection.genesis.bytes;
     let scope = key.disclosure_scope();
@@ -97,38 +145,13 @@ fn disclosed_coverage(
     let mut coverage = Coverage::default();
     if key.selection.mode == listing::Mode::WithPayloads {
         let mut missing = HashSet::new();
-        let mut checked = 0;
+        let mut unknown = false;
         for batch in listed.chunks(COVERAGE_BATCH_SIZE) {
-            let mut rows = public_records.query(params![
-                batch.as_flattened(),
-                knowledge,
-                genesis,
-                scope,
-                false
-            ])?;
-            while let Some(row) = rows.next()? {
-                let Some(id) = row.get::<_, Option<[u8; 32]>>(0)? else {
-                    continue;
-                };
-                if id == genesis {
-                    continue;
-                }
-                match (
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<[u8; 32]>>(2)?,
-                ) {
-                    (None, None) => (),
-                    (Some(state), Some(_)) if state == "verified" => (),
-                    (Some(state), Some(blob)) if state == "missing" => {
-                        missing.insert(blob);
-                    }
-                    _ => continue,
-                }
-                checked += 1;
-            }
+            unknown |= !payload_batch(&mut public_records, key, batch, |blob| {
+                missing.insert(blob);
+                Ok(())
+            })?;
         }
-        let expected = listed.len() - usize::from(listed.binary_search(&genesis).is_ok());
-        let unknown = checked != expected;
         coverage.payloads_complete = match (missing.is_empty(), unknown) {
             (false, _) => Some(false),
             (true, false) => Some(true),
@@ -437,7 +460,7 @@ mod tests {
             .conn
             .execute_batch(
                 "DROP TABLE replication_public_scopes; DROP TABLE replication_public_sources;
-             PRAGMA user_version=48;",
+                 PRAGMA user_version=48;",
             )
             .unwrap();
         let genesis = fixture();
@@ -630,6 +653,38 @@ mod tests {
         assert!(scope["validation_complete"].is_null());
         assert_eq!(scope["missing_payloads"], "1");
 
+        let mut large_ids: Vec<_> = (0..MAX_COVERAGE_RECORDS)
+            .map(|i| {
+                let mut bytes = [0; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                Id {
+                    kind: Kind::Record,
+                    bytes,
+                }
+            })
+            .collect();
+        large_ids.push(revision.id());
+        let advance_public = |limit| {
+            RecordStore::run_source_public_payload_step(&path, &name, payloads, limit)
+                .unwrap_or_else(|_| panic!("public payload step failed"))
+                .unwrap()
+        };
+        save_listing(&large_ids);
+        let large_count = large_ids.len();
+        assert_eq!(advance_public(1), (Some(1), large_count));
+        assert!(read()["completeness"]["scopes"][0]["payloads_complete"].is_null());
+        assert_eq!(
+            advance_public(MAX_COVERAGE_RECORDS),
+            (Some(large_count), large_count)
+        );
+        let large = read();
+        assert_eq!(
+            large["completeness"]["scopes"][0]["payloads_complete"],
+            false
+        );
+        assert!(large["completeness"]["scopes"][0]["missing_payloads"].is_null());
+        assert_ne!(large["local_state"], private_parent["local_state"]);
+
         let mut writer = RecordStore::open(&path, Limits::default())
             .unwrap()
             .begin()
@@ -646,6 +701,13 @@ mod tests {
             .unwrap();
         writer.revalidate(Default::default()).unwrap();
         writer.finish().unwrap();
+        assert!(read()["completeness"]["scopes"][0]["payloads_complete"].is_null());
+        assert_eq!(advance_public(1), (Some(1), large_count));
+        large_ids[0].bytes[31] = 1;
+        save_listing(&large_ids);
+        assert_eq!(advance_public(1), (Some(1), large_count));
+        save_listing(&[revision.id()]);
+
         let complete = read();
         let scope = &complete["completeness"]["scopes"][0];
         assert_eq!(scope["records_complete"], true);

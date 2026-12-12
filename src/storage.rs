@@ -21,6 +21,7 @@ pub const MAX_GET_RATE: u16 = 4096;
 pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
 pub const SCHEMA_VERSION: i64 = 49;
+const PUBLIC_PAYLOAD_SCHEMA_VERSION: i64 = 50;
 const VALIDATION_COVERAGE_SCHEMA_VERSION: i64 = 48;
 const PAYLOAD_COVERAGE_SCHEMA_VERSION: i64 = 47;
 const RECORD_COVERAGE_SCHEMA_VERSION: i64 = 46;
@@ -751,6 +752,7 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
             | PAYLOAD_COVERAGE_SCHEMA_VERSION
             | VALIDATION_COVERAGE_SCHEMA_VERSION
             | SCHEMA_VERSION
+            | PUBLIC_PAYLOAD_SCHEMA_VERSION
     ) {
         return Err(StorageError::UnsupportedFormat);
     }

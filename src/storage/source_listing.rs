@@ -123,6 +123,14 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
         ),
         ("replication_public_sources", SCHEMA_VERSION),
         ("replication_public_scopes", SCHEMA_VERSION),
+        (
+            "replication_public_payload_steps",
+            PUBLIC_PAYLOAD_SCHEMA_VERSION,
+        ),
+        (
+            "replication_public_payload_missing",
+            PUBLIC_PAYLOAD_SCHEMA_VERSION,
+        ),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -130,6 +138,17 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             |row| row.get(0),
         )?;
         if present != (version >= supported_since) {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    if version >= PUBLIC_PAYLOAD_SCHEMA_VERSION {
+        let triggers: usize = conn.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='trigger'
+             AND name IN ('replication_public_payload_visibility','replication_public_payload_replace')",
+            [],
+            |row| row.get(0),
+        )?;
+        if triggers != 2 {
             return Err(StorageError::Corrupt);
         }
     }
