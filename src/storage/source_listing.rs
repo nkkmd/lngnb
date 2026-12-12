@@ -27,7 +27,7 @@ pub(super) use parents::PARENT_SCHEMA;
 pub use parents::ParentStep;
 pub(super) use payload_coverage::PAYLOAD_COVERAGE_SCHEMA;
 pub use payload_coverage::PayloadCoverageProgress;
-pub(super) use public_observation::PUBLIC_OBSERVATION_SCHEMA;
+pub(super) use public_observation::{BATCHED_COVERAGE_SCHEMA, PUBLIC_OBSERVATION_SCHEMA};
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub(super) use retry::RETRY_SCHEMA;
@@ -121,8 +121,15 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             "replication_validation_coverage_evidence",
             VALIDATION_COVERAGE_SCHEMA_VERSION,
         ),
-        ("replication_public_sources", SCHEMA_VERSION),
-        ("replication_public_scopes", SCHEMA_VERSION),
+        (
+            "replication_public_sources",
+            PUBLIC_OBSERVATION_SCHEMA_VERSION,
+        ),
+        (
+            "replication_public_scopes",
+            PUBLIC_OBSERVATION_SCHEMA_VERSION,
+        ),
+        ("replication_batched_coverage_listings", SCHEMA_VERSION),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -1070,6 +1077,7 @@ impl RecordStore {
             validation_coverage::clear(&tx, key)?;
         }
         retry::prune(&tx, key, ids)?;
+        public_observation::mark_batched_listing(&tx, key, version)?;
         observation::finish(&tx, key, "success", None, before)?;
         tx.commit()?;
         Ok(())

@@ -20,7 +20,8 @@ mod get_rate;
 pub const MAX_GET_RATE: u16 = 4096;
 pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
-pub const SCHEMA_VERSION: i64 = 49;
+pub const SCHEMA_VERSION: i64 = 50;
+const PUBLIC_OBSERVATION_SCHEMA_VERSION: i64 = 49;
 const VALIDATION_COVERAGE_SCHEMA_VERSION: i64 = 48;
 const PAYLOAD_COVERAGE_SCHEMA_VERSION: i64 = 47;
 const RECORD_COVERAGE_SCHEMA_VERSION: i64 = 46;
@@ -750,6 +751,7 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
             | RECORD_COVERAGE_SCHEMA_VERSION
             | PAYLOAD_COVERAGE_SCHEMA_VERSION
             | VALIDATION_COVERAGE_SCHEMA_VERSION
+            | PUBLIC_OBSERVATION_SCHEMA_VERSION
             | SCHEMA_VERSION
     ) {
         return Err(StorageError::UnsupportedFormat);
@@ -962,6 +964,7 @@ impl RecordStore {
         tx.execute_batch(source_listing::PAYLOAD_COVERAGE_SCHEMA)?;
         tx.execute_batch(source_listing::VALIDATION_COVERAGE_SCHEMA)?;
         tx.execute_batch(source_listing::PUBLIC_OBSERVATION_SCHEMA)?;
+        tx.execute_batch(source_listing::BATCHED_COVERAGE_SCHEMA)?;
         let mut namespace = [0u8; 32];
         getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
         tx.execute(
