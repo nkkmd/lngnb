@@ -123,11 +123,11 @@ pub(super) fn scan(
     selection: Selection,
     listed: &[[u8; 32]],
     limits: Limits,
+    deadline: Instant,
 ) -> Result<Coverage> {
     if listed.len() > listing::MAX_IDS {
         return Err(StorageError::BudgetExceeded);
     }
-    let deadline = Instant::now() + Timeouts::default().total;
     let mut pending: VecDeque<_> = listed.iter().copied().collect();
     let mut seen: HashSet<_> = listed.iter().copied().collect();
     let evaluate: bool = conn.query_row(
@@ -349,6 +349,7 @@ mod tests {
                     Selection { mode, ..selection },
                     &[revision.id().bytes],
                     limit,
+                    Instant::now() + Timeouts::default().total,
                 )
             })
             .unwrap()
