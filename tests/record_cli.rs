@@ -1587,6 +1587,12 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
         source(&downstream, "source-freshness-allow", &opted)["changed"],
         true
     );
+    let public_records = source(&downstream, "source-public-record-step", &opted);
+    assert_eq!(public_records["coverage"], "complete");
+    assert_eq!(
+        public_records["listed_processed"],
+        public_records["listed_count"]
+    );
     let public_payload = source(&downstream, "source-public-payload-step", &opted);
     assert_eq!(public_payload["outcome"], "uses_inline_coverage");
     assert!(public_payload["processed_count"].is_null());

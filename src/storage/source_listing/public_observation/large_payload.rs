@@ -47,7 +47,7 @@ CREATE TRIGGER replication_public_payload_replace
  END;";
 
 // 公開Recordの変更だけを参照する。観測結果の掲載だけでは集計根拠を失効させない。
-fn namespace(conn: &Connection, key: &ScopeKey) -> Result<Option<[u8; 32]>> {
+pub(super) fn namespace(conn: &Connection, key: &ScopeKey) -> Result<Option<[u8; 32]>> {
     Ok(conn
         .query_row(
             "SELECT namespace FROM disclosure_generations

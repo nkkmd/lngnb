@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-record-coverage-step` / `source-payload-coverage-step` / `source-public-payload-step` / `source-validation-coverage-step` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` / `source-fetch-blob` / `source-status` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-record-coverage-step` / `source-payload-coverage-step` / `source-public-payload-step` / `source-public-record-step` / `source-validation-coverage-step` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` / `source-fetch-blob` / `source-status` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -220,9 +220,11 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 
 一般の `resolve` へ一覧の照合完了と鮮度を表示するには、停止中に `admin source-freshness-allow --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public --mode with_payloads` を実行します。公開区分は `public` または `untrusted`、modeは `metadata` または `with_payloads` を明示します。現在その公開経路で閲覧可能な同じKnowledge・Genesisに限り、同期元に割り当てた不透明IDと最後の一覧照合成功・直近試行・24時間基準の鮮度を表示します。同じ同期元の別modeは別許可です。公開応答には登録名・URL・失敗理由を出しません。同じ引数で `source-freshness-revoke` を実行すると許可を取り消します。この許可は同期開始・pin採用・Record公開の許可から独立します。
 
-許可した範囲では、照合済み一覧のRecord・Genesis・必要親を、同じ公開区分の確定済み評価から確認します。一範囲の処理予算は掲載ID 10,000件で、Record保持と検査完了の確認ではGenesisと必要親も含めて重複なしで10,000件まで扱います。掲載IDが一括照合の予算を超えた場合は保持・検査を未判定とし、本文は分割集計の確定結果があれば用います。親探索だけが予算を超えた場合はRecord保持と検査を未判定とします。公開できない依存や未取得の依存があれば、区別せず完了欄とRecord欠落数を `null` にします。本文は `with_payloads` の一覧に載った公開Revisionを対象とし、確認済みの欠落は同じBlobを重複計上しません。本文の状態を全件確認できないときは欠落数を `null` にします。
+許可した範囲では、照合済み一覧のRecord・Genesis・必要親を、同じ公開区分の確定済み評価から確認します。一範囲の処理予算は掲載ID 10,000件で、Record保持と検査完了の確認ではGenesisと必要親も含めて重複なしで10,000件まで扱います。掲載IDや必要親が一括照合の予算を超えた場合は、対応する分割集計で結論が確定するまで未判定とします。公開できない依存や未取得の依存があれば、区別せず完了欄とRecord欠落数を `null` にします。本文は `with_payloads` の一覧に載った公開Revisionを対象とし、確認済みの欠落は同じBlobを重複計上しません。本文の状態を全件確認できないときは欠落数を `null` にします。
 
-掲載IDが10,000件を超える `with_payloads` の明示開示範囲では、停止中に `source-public-payload-step` を実行すると本文の公開用集計を進められます。引数は `source-payload-coverage-step` と同じです。一操作に最大10,000 IDを処理し、`processed_count` と `listed_count` で進捗を示します。10,000件以下の場合は `uses_inline_coverage` を返します。分割集計は全件処理後に限り、一般の `resolve` が本文状態を参照します。公開Recordの開示状態が変わった場合や掲載ID集合の差替え時は、古い集計を失効させます。初めて大規模範囲を集計する操作で保存形式を50へ更新します。Record保持と検査完了の公開用分割集計は後続です。
+掲載IDが10,000件を超える `with_payloads` の明示開示範囲では、停止中に `source-public-payload-step` を実行すると本文の公開用集計を進められます。引数は `source-payload-coverage-step` と同じです。一操作に最大10,000 IDを処理し、`processed_count` と `listed_count` で進捗を示します。10,000件以下の場合は `uses_inline_coverage` を返します。分割集計は全件処理後に限り、一般の `resolve` が本文状態を参照します。公開Recordの開示状態が変わった場合や掲載ID集合の差替え時は、古い集計を失効させます。初めて大規模範囲を集計する操作で保存形式を50へ更新します。
+
+停止中の `source-public-record-step` は、明示開示した確定一覧の掲載Record、Genesis、必要親を、同じ公開区分の確定済み評価に基づいて分割照合します。引数は `source-record-coverage-step` と同じです。一操作で最大10,000 IDを確認し、掲載の処理位置と掲載外の探索キューを保存します。公開可能な根拠が不足すると `unknown` となり、一般の `resolve` ではRecord保持・検査完了を未判定とします。全件と必要親の確認が終わると `complete` です。公開条件・掲載集合の変更や許可取消しで以前の集計を失効させます。初回実行で保存形式を51へ更新します。
 
 稼働中に直接読む上限は128 ID・RecordとBlob各1 MiBです。集計済みの結果は、一覧・入力世代・評価世代・根拠ファイルが現在も一致する場合に参照します。判定できない項目は `null`、本文を要求しないmodeは `not_requested` です。集計中に保存読取りの異常を検出した場合は `coverage_unavailable` を返します。所要時間は処理境界の予算で、OSのI/O待ちを強制中断するものではありません。
 

@@ -3,6 +3,9 @@
 use super::*;
 
 mod large_payload;
+mod large_record;
+
+pub use large_record::PublicRecordProgress;
 
 const MAX_DISCLOSED_PER_SCOPE: usize = 32;
 const MAX_COVERAGE_RECORDS: usize = listing::MAX_IDS;
@@ -123,8 +126,11 @@ fn disclosed_coverage(
     let Some(count) = listed_count else {
         return Ok(Coverage::default());
     };
+    let saved_complete = large_record::is_complete(conn, key, count)?;
     if count > MAX_COVERAGE_RECORDS {
-        return large_payload::read(conn, key, count);
+        let mut coverage = large_payload::read(conn, key, count)?;
+        coverage.records_complete = saved_complete.then_some(true);
+        return Ok(coverage);
     }
     let listed = complete_listing_ids(conn, key)?.ok_or(StorageError::Corrupt)?;
     if listed.len() != count {
@@ -160,6 +166,10 @@ fn disclosed_coverage(
         coverage.missing_payloads = (!unknown).then_some(missing.len());
     }
 
+    if saved_complete {
+        coverage.records_complete = Some(true);
+        return Ok(coverage);
+    }
     while !pending.is_empty() {
         if seen.len() > MAX_COVERAGE_RECORDS {
             return Ok(coverage);
@@ -708,6 +718,16 @@ mod tests {
         assert_eq!(advance_public(1), (Some(1), large_count));
         save_listing(&[revision.id()]);
 
+        let record_step = |limit| {
+            RecordStore::run_source_public_record_step(&path, &name, payloads, limit)
+                .unwrap_or_else(|_| panic!("public record step failed"))
+                .unwrap()
+        };
+        let partial_record = record_step(1);
+        assert_eq!(partial_record.listed_processed, 1);
+        assert_eq!(partial_record.outcome, "pending");
+        assert_eq!(record_step(10).outcome, "complete");
+
         let complete = read();
         let scope = &complete["completeness"]["scopes"][0];
         assert_eq!(scope["records_complete"], true);
@@ -786,6 +806,7 @@ mod tests {
 
         ids.push(private.id());
         save_listing(&ids);
+        assert_eq!(record_step(200).outcome, "unknown");
         let hidden_in_large = read();
         let scope = &hidden_in_large["completeness"]["scopes"][0];
         assert!(scope["records_complete"].is_null());
@@ -795,6 +816,7 @@ mod tests {
         let absent_id = rev(&[], body.len() as u64, "absent from downstream").id();
         *ids.last_mut().unwrap() = absent_id;
         save_listing(&ids);
+        assert_eq!(record_step(200).outcome, "unknown");
         let absent_in_large = read();
         assert_eq!(
             hidden_in_large["completeness"],
@@ -804,5 +826,69 @@ mod tests {
             hidden_in_large["local_state"],
             absent_in_large["local_state"]
         );
+
+        // 照合位置と必要親のキューを、1万件超の公開判定を直接固定して試験する。
+        large_ids.sort_unstable_by_key(|id| id.bytes);
+        save_listing(&large_ids);
+        let mut store = RecordStore::open_locked(&path, Limits::default()).unwrap();
+        let key = ScopeKey::load(&store.conn, &name, payloads).unwrap();
+        let tx = store.conn.transaction().unwrap();
+        for id in &large_ids {
+            if id == &revision.id() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO records(id,bytes) VALUES(?1,x'01')",
+                [&id.bytes],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO evaluations(record_id,validation) VALUES(?1,'valid')",
+                [&id.bytes],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO disclosure_records(record_id,knowledge_id,genesis,visible_scope)
+                 VALUES(?1,?2,?3,x'')",
+                params![id.bytes, payloads.knowledge.bytes, payloads.genesis.bytes],
+            )
+            .unwrap();
+        }
+        let ids = complete_listing_ids(&tx, &key).unwrap().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let partial =
+            large_record::step(&tx, &key, &ids, MAX_COVERAGE_RECORDS, 1_024, deadline).unwrap();
+        assert_eq!(partial.listed_processed, MAX_COVERAGE_RECORDS);
+        assert_eq!(partial.outcome, "pending");
+        assert!(!large_record::is_complete(&tx, &key, ids.len()).unwrap());
+        let finished = large_record::step(&tx, &key, &ids, 10, 1_024, deadline).unwrap();
+        assert_eq!(finished.listed_processed, large_count);
+        assert_eq!(finished.outcome, "complete");
+        assert_eq!(
+            disclosed_coverage(&tx, &key, Some(ids.len()))
+                .unwrap()
+                .records_complete,
+            Some(true)
+        );
+        let enough = [revision.id().bytes];
+        let check_parent = |parent_id: Id| {
+            tx.execute("DELETE FROM replication_public_record_steps", [])
+                .unwrap();
+            tx.execute(
+                "INSERT INTO parent_edges(child,parent) VALUES(?1,?2)",
+                params![revision.id().bytes, parent_id.bytes],
+            )
+            .unwrap();
+            let result = large_record::step(&tx, &key, &enough, 10, 1_024, deadline).unwrap();
+            tx.execute(
+                "DELETE FROM parent_edges WHERE child=?1 AND parent=?2",
+                params![revision.id().bytes, parent_id.bytes],
+            )
+            .unwrap();
+            result.outcome
+        };
+        assert_eq!(check_parent(private.id()), "unknown");
+        assert_eq!(check_parent(absent_id), "unknown");
+        tx.rollback().unwrap();
     }
 }
