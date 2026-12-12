@@ -37,7 +37,7 @@ pub struct PayloadCoverage {
     pub length_mismatches: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct ValidationCoverage {
     pub valid: usize,
     pub invalid: usize,

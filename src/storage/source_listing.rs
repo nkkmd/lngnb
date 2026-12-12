@@ -19,6 +19,7 @@ mod parents;
 mod payload_coverage;
 mod record_coverage;
 mod retry;
+mod validation_coverage;
 pub(super) use observation::OBSERVATION_SCHEMA;
 pub use observation::{DEFAULT_FRESHNESS_SECONDS, DiscoveryStatus};
 pub(super) use parents::PARENT_SCHEMA;
@@ -28,6 +29,8 @@ pub use payload_coverage::PayloadCoverageProgress;
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub(super) use retry::RETRY_SCHEMA;
+pub(super) use validation_coverage::VALIDATION_COVERAGE_SCHEMA;
+pub use validation_coverage::ValidationCoverageProgress;
 
 const MAX_LISTINGS: u32 = 1024;
 const MAX_RETAINED_IDS: usize = 100_000;
@@ -96,8 +99,17 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             "replication_record_coverage_queue",
             RECORD_COVERAGE_SCHEMA_VERSION,
         ),
-        ("replication_payload_coverage", SCHEMA_VERSION),
-        ("replication_payload_coverage_facts", SCHEMA_VERSION),
+        (
+            "replication_payload_coverage",
+            PAYLOAD_COVERAGE_SCHEMA_VERSION,
+        ),
+        (
+            "replication_payload_coverage_facts",
+            PAYLOAD_COVERAGE_SCHEMA_VERSION,
+        ),
+        ("replication_validation_coverage", SCHEMA_VERSION),
+        ("replication_validation_coverage_queue", SCHEMA_VERSION),
+        ("replication_validation_coverage_evidence", SCHEMA_VERSION),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -1034,8 +1046,11 @@ impl RecordStore {
         if version >= RECORD_COVERAGE_SCHEMA_VERSION {
             record_coverage::clear(&tx, key)?;
         }
-        if version >= SCHEMA_VERSION {
+        if version >= PAYLOAD_COVERAGE_SCHEMA_VERSION {
             payload_coverage::clear(&tx, key)?;
+        }
+        if version >= SCHEMA_VERSION {
+            validation_coverage::clear(&tx, key)?;
         }
         retry::prune(&tx, key, ids)?;
         observation::finish(&tx, key, "success", None)?;

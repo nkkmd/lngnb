@@ -14,7 +14,7 @@
 | 起動・保存sessionの処理予算を選ぶ | `admin serve`のoption | [予算の指定](#予算の指定) |
 | 停止中に投稿トークンを管理する | `admin token-issue` / `token-reissue` / `token-revoke` | [Restricted投稿トークンの管理](#restricted投稿トークンの管理) |
 | 停止中の保存値を確認・保存する | `admin config-show` / `config-save` | [設定の保存と変更](#設定の保存と変更) |
-| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-record-coverage-step` / `source-payload-coverage-step` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` / `source-fetch-blob` / `source-status` | [同期元の登録](#同期元の登録) |
+| 停止中に同期元を登録し、一覧と固定Recordを取得する | `admin source-register` / `source-show` / `source-probe` / `source-info` / `source-records` / `source-save-listing` / `source-fetch-record` / `source-record-queue` / `source-record-coverage-step` / `source-payload-coverage-step` / `source-validation-coverage-step` / `source-fetch-next` / `source-fetch-parent` / `source-parent-step` / `source-fetch-blob` / `source-status` | [同期元の登録](#同期元の登録) |
 | 稼働中に設定を変更する | `admin config-change` | [稼働中の設定変更](#稼働中の設定変更) |
 | 接続先だけを診断する | `admin probe` | [接続先の診断](#接続先の診断) |
 | 稼働中の実行時情報を取得する | `admin status` | [実行時情報](#実行時情報) |
@@ -107,7 +107,7 @@
 
 出力はローカル管理用のJSONです。`registered` は新規登録、`unchanged` は同じ名前と設定の再実行、`saved` は照会を示します。同じ名前の別設定は拒否します。未登録・排他競合・名前の競合では終了1、入力不正では終了2です。保存・照会時のSQLiteやI/Oのエラーでは終了3を返し、保存結果は `source-show` で確認できます。登録はネットワーク接続、pin採用、複製開始から独立しています。
 
-新しく初期化する領域はschema 47です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
+新しく初期化する領域はschema 48です。既存のschema 39は従来の操作で引き続き使え、`source-show` では未登録として扱います。schema 39で初回登録を行うと、設定と来歴を保存するトランザクションでschema 40へ更新します。旧バイナリでも領域を使う予定がある場合は、初回登録の前にリレーを停止し、領域全体を別の場所に保全してください。旧バイナリで確認する場合は、その保全したschema 39の領域を用います。
 
 `source-probe` は接続のたびに登録名を解決し、許可済みの数値IPとポートへ直接接続します。HTTPSでは登録ホスト名またはIPに対して、TLS 1.3の証明書を照合します。内部リレーのCAが必要な場合は `--ca-file PEM` を明示します。DNS解決からTLSの完了までの既定期限は10秒です。`connected` はTCP接続と、HTTPSの場合のTLS検証の成功を表します。HTTP要求は送らず、互換性確認、同期、保存設定の変更は行いません。
 
@@ -211,6 +211,10 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 確定一覧に掲載されたRevisionが参照するBlobの保持を、停止中に `source-payload-coverage-step` で分割集計します。引数は `source-record-coverage-step` と同じで、modeは `with_payloads` です。一操作に掲載ID最大1万件、RecordとBlobそれぞれ64 MiB、60秒の予算を適用します。同じBlobは一度ハッシュを照合し、参照する各Revisionの宣言長と比較します。最後に保持ファイルのメタデータを照合し、途中で変わったファイルの結果は使用しません。
 
 `payload_coverage` は一覧上の位置と、途中 (`partial`)、現在の結果 (`current`)、検査後のファイル変更 (`stale`)、照合時間の予算到達 (`budget`) を示します。ファイル変更を検出した場合は次の分割操作で再集計します。確定一覧の差替え、Record・Blobの入力世代や保存領域の名前空間の変更でも集計を新しく始めます。集計済みの保持結果は `source-status` から確認でき、単発診断の予算に達した場合にも参照します。保持するBlobの照合結果は領域全体で100万IDを上限とします。初回のBlob分割集計で旧形式をschema 47へ更新します。
+
+停止中の `source-validation-coverage-step` は、確定一覧の掲載Recordと必要親について、現在確定している依存評価を分割して集計します。扱う範囲と引数は `source-record-coverage-step` と同じです。Recordと根拠Blobそれぞれ64 MiB、最大1万ID・60秒の予算で進みます。本文を要求しない `metadata` でも、不正の根拠に使うローカルBlobは再検査します。評価を確定する操作は独立しており、評価待ちは `awaiting_evaluation` と表示します。
+
+`validation_coverage` は、集計の位置と `partial` / `current` / `stale` / `budget` を表示します。根拠ファイルの変更や予算到達で現在の検査を確かめられない場合は未判定です。集計後に必要Recordの欠落や保留が残る場合は検査未完了となり、有効・不正・保留の内訳を表示します。確定評価の世代、保存入力や一覧が切り替わると集計を再開します。初回保存で旧形式をschema 48へ更新します。
 
 ## Restricted投稿トークンの管理
 

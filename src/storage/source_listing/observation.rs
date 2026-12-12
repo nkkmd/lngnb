@@ -30,6 +30,7 @@ pub struct DiscoveryStatus {
     pub coverage_status: &'static str,
     pub record_coverage: Option<RecordCoverageProgress>,
     pub payload_coverage: Option<PayloadCoverageProgress>,
+    pub validation_coverage: Option<ValidationCoverageProgress>,
 }
 
 pub(super) fn start(conn: &mut Connection, key: &ScopeKey, version: i64) -> Result<()> {
@@ -197,10 +198,16 @@ impl RecordStore {
             let deadline = Instant::now() + Timeouts::default().total;
             let payload_coverage = match listed_count {
                 Some(count)
-                    if version >= SCHEMA_VERSION
+                    if version >= PAYLOAD_COVERAGE_SCHEMA_VERSION
                         && selection.mode == listing::Mode::WithPayloads =>
                 {
                     payload_coverage::read(conn, directory, &key, count, deadline)?
+                }
+                _ => None,
+            };
+            let validation_coverage = match listed_count {
+                Some(count) if version >= SCHEMA_VERSION => {
+                    validation_coverage::read(conn, directory, &key, count, deadline)?
                 }
                 _ => None,
             };
@@ -254,6 +261,7 @@ impl RecordStore {
                 coverage_status,
                 record_coverage,
                 payload_coverage,
+                validation_coverage,
             }))
         })
     }

@@ -5,7 +5,7 @@ use lngnb::storage::{
     DEFAULT_FRESHNESS_SECONDS, ListedRecordError, ListedRecordOutcome, ListingOutcome,
     ListingRunError, MAX_RECORD_COVERAGE_STEP_IDS, MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome,
     ParentStep, PayloadCoverageProgress, RecordCoverageProgress, RecordStore, SourceName,
-    SourceRegistration,
+    SourceRegistration, ValidationCoverageProgress,
 };
 use std::{
     ffi::OsString,
@@ -21,6 +21,7 @@ pub(super) enum Action {
     Queue(SourceName, listing::Selection, usize),
     RecordCoverageStep(SourceName, listing::Selection, usize),
     PayloadCoverageStep(SourceName, listing::Selection, usize),
+    ValidationCoverageStep(SourceName, listing::Selection, usize),
     Status(SourceName, listing::Selection, u64),
     Contact {
         name: SourceName,
@@ -61,6 +62,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let queue = command == "source-record-queue";
     let coverage = command == "source-record-coverage-step";
     let payload_coverage = command == "source-payload-coverage-step";
+    let validation_coverage = command == "source-validation-coverage-step";
     let status = command == "source-status";
     let contact = records
         || fetch
@@ -78,7 +80,8 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         || queue
         || status
         || coverage
-        || payload_coverage;
+        || payload_coverage
+        || validation_coverage;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
@@ -164,8 +167,11 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--limit") if (queue || coverage || payload_coverage) && queue_limit.is_none() => {
-                let maximum = if coverage || payload_coverage {
+            Some("--limit")
+                if (queue || coverage || payload_coverage || validation_coverage)
+                    && queue_limit.is_none() =>
+            {
+                let maximum = if coverage || payload_coverage || validation_coverage {
                     MAX_RECORD_COVERAGE_STEP_IDS
                 } else {
                     MAX_RECORD_QUEUE_LIMIT
@@ -232,6 +238,12 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         )
     } else if payload_coverage {
         Action::PayloadCoverageStep(
+            name,
+            selection()?,
+            queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
+        )
+    } else if validation_coverage {
+        Action::ValidationCoverageStep(
             name,
             selection()?,
             queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
@@ -375,6 +387,28 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 .and_then(|()| output.flush())
                 .map_err(|_| Error::SourceOutput);
         }
+        Action::ValidationCoverageStep(name, selection, limit) => {
+            let progress =
+                RecordStore::run_source_validation_coverage_step(path, &name, selection, limit)
+                    .map_err(fetch_error)?
+                    .ok_or(Error::SourceMissing)?;
+            let report = serde_json::json!({
+                "outcome":"validation_coverage_step",
+                "name":name.as_str(),
+                "knowledge_id":selection.knowledge.to_string(),
+                "genesis_record_id":selection.genesis.to_string(),
+                "scope":selection.scope.as_str(),
+                "mode":selection.mode.as_str(),
+                "validation_coverage":validation_coverage_json(&progress),
+                "validation_complete":progress.complete,
+                "validation":progress.counts.map(|counts| serde_json::json!({
+                    "valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending,
+                })),
+            });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
         Action::Status(name, selection, threshold) => {
             let status =
                 RecordStore::read_source_discovery_status(path, &name, selection, threshold)
@@ -393,7 +427,8 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                         .as_ref()
                         .and_then(|progress| progress.result.as_ref())
                 });
-            let validation = coverage.and_then(|value| value.validation.as_ref()).map(|counts| {
+            let saved_validation = status.validation_coverage.as_ref();
+            let validation = coverage.and_then(|value| value.validation.as_ref()).or_else(|| saved_validation.and_then(|progress|progress.counts.as_ref())).map(|counts| {
                 serde_json::json!({"valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending})
             });
             let payloads_complete = if selection.mode == listing::Mode::Metadata {
@@ -413,6 +448,7 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "coverage_status": status.coverage_status,
                 "record_coverage": status.record_coverage.as_ref().map(record_coverage_json),
                 "payload_coverage": status.payload_coverage.as_ref().map(payload_coverage_json),
+                "validation_coverage":saved_validation.map(validation_coverage_json),
                 "records_complete": coverage.map(|value| value.records_complete())
                     .or_else(|| saved_records.and_then(RecordCoverageProgress::records_complete)),
                 "missing_records": coverage.map(|value| value.missing_records)
@@ -422,7 +458,8 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "payloads_complete": payloads_complete,
                 "missing_payloads": payloads.and_then(|value| value.missing),
                 "payload_length_mismatches": payloads.map(|value| value.length_mismatches),
-                "validation_complete": coverage.and_then(|value| value.validation_complete()),
+                "validation_complete": coverage.and_then(|value| value.validation_complete())
+                    .or_else(||saved_validation.and_then(|progress|progress.complete)),
                 "validation": validation,
                 "freshness": {
                     "last_success_at": status.last_success_at,
@@ -689,6 +726,10 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
     writeln!(output, "{report}")
         .and_then(|()| output.flush())
         .map_err(|_| Error::SourceOutput)
+}
+
+fn validation_coverage_json(progress: &ValidationCoverageProgress) -> serde_json::Value {
+    serde_json::json!({"listed_cursor":progress.listed_cursor,"assessment":progress.assessment})
 }
 
 fn payload_coverage_json(progress: &PayloadCoverageProgress) -> serde_json::Value {

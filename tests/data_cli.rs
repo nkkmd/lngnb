@@ -229,7 +229,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     Connection::open(data.join("database.sqlite"))
         .unwrap()
         .execute_batch(
-            "DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
+            "DROP TABLE IF EXISTS replication_validation_coverage_evidence; DROP TABLE IF EXISTS replication_validation_coverage_queue; DROP TABLE IF EXISTS replication_validation_coverage; DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
              DROP TABLE replication_listing_progress;
              DROP TABLE replication_listings;
              PRAGMA user_version=40;",
@@ -407,7 +407,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
 
     // 形式41の確定一覧は、観測台帳への移行後に照合失敗しても維持される。
     conn.execute_batch(
-        "DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
+        "DROP TABLE IF EXISTS replication_validation_coverage_evidence; DROP TABLE IF EXISTS replication_validation_coverage_queue; DROP TABLE IF EXISTS replication_validation_coverage; DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
          DROP TABLE replication_listing_progress;
          PRAGMA user_version=41;",
     )
@@ -664,6 +664,26 @@ fn source_save_listing_continues_after_the_job_id_budget() {
     assert_eq!(status["missing_records"], 10_001);
     assert!(status["validation_complete"].is_null());
     assert_eq!(snapshot(&data), after);
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.revalidate(Default::default()).unwrap();
+    writer.finish().unwrap();
+    let validate = |limit: &str| {
+        let mut args = options[..4].to_vec();
+        args.extend(["--limit", limit]);
+        report(source_cli(&data, "source-validation-coverage-step", &args))
+    };
+    let partial = validate("1");
+    assert_eq!(partial["validation_coverage"]["listed_cursor"], 1);
+    assert!(partial["validation_complete"].is_null());
+    let final_result = validate("10000");
+    assert_eq!(final_result["validation_coverage"]["listed_cursor"], 10_001);
+    assert_eq!(final_result["validation_complete"], false);
+    let status = report(source_cli(&data, "source-status", &options[..4]));
+    assert_eq!(status["validation_complete"], false);
+    assert_eq!(status["validation_coverage"]["assessment"], "current");
 }
 
 #[test]
@@ -886,7 +906,7 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
     assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
     assert_eq!(snapshot(&data), before);
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; PRAGMA user_version=42;")
+    conn.execute_batch("DROP TABLE IF EXISTS replication_validation_coverage_evidence; DROP TABLE IF EXISTS replication_validation_coverage_queue; DROP TABLE IF EXISTS replication_validation_coverage; DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; PRAGMA user_version=42;")
         .unwrap();
     let out = next("untrusted");
     assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP 503"));
@@ -1277,6 +1297,21 @@ fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() 
     assert_eq!(waiting["missing_records"], 1);
     assert_eq!(waiting["validation_complete"], false);
     assert_eq!(waiting["validation"]["pending"], 1);
+    conn.execute_batch("DROP TABLE replication_validation_coverage_evidence; DROP TABLE replication_validation_coverage_queue;
+        DROP TABLE replication_validation_coverage; PRAGMA user_version=47;").unwrap();
+    let validate = |limit: &str| {
+        let mut args = options.to_vec();
+        args.extend(["--limit", limit]);
+        report(source_cli(&data, "source-validation-coverage-step", &args))
+    };
+    assert!(validate("1")["validation_complete"].is_null());
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        48
+    );
+    assert_eq!(validate("3")["validation"]["pending"], 1);
+
     let coverage_step = || {
         let mut args = options.to_vec();
         args.extend(["--limit", "1"]);
@@ -1306,6 +1341,12 @@ fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() 
     assert_eq!(retained["missing_records"], 0);
     assert_eq!(retained["validation_complete"], false);
     assert!(retained["validation"].is_null());
+    assert!(retained["validation_coverage"].is_null());
+    assert_eq!(
+        validate("1")["validation_coverage"]["assessment"],
+        "awaiting_evaluation"
+    );
+
     assert!(retained["record_coverage"].is_null());
     assert!(coverage_step()["records_complete"].is_null());
     assert!(coverage_step()["records_complete"].is_null());
@@ -1318,6 +1359,12 @@ fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() 
         .unwrap();
     writer.revalidate(Default::default()).unwrap();
     writer.finish().unwrap();
+    let one = validate("1");
+    assert_eq!(one["validation_coverage"]["listed_cursor"], 1);
+    assert!(one["validation_complete"].is_null());
+    let all = validate("2");
+    assert_eq!(all["validation_complete"], true);
+    assert_eq!(all["validation"]["valid"], 3);
     let before = snapshot(&data);
     let complete = status();
     assert_eq!(complete["records_complete"], true);
@@ -1328,6 +1375,15 @@ fn source_fetch_parent_requires_signed_dependency_and_leaves_evaluation_local() 
         json!({"valid":3,"invalid":0,"pending":0})
     );
     assert_eq!(snapshot(&data), before);
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.revalidate(Default::default()).unwrap();
+    writer.finish().unwrap();
+    let revalidated = status();
+    assert!(revalidated["validation_coverage"].is_null());
+    assert_eq!(revalidated["validation_complete"], true);
     for table in ["replication_record_attempts", "publication_changes"] {
         let count: u32 = conn
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
@@ -1489,7 +1545,7 @@ fn source_parent_step_resumes_past_depth_budget_and_waits_for_missing_parent() {
     success(source_cli(&data, "source-save-listing", &options));
     database
         .execute_batch(
-            "DROP TABLE replication_payload_coverage_facts; DROP TABLE replication_payload_coverage; DROP TABLE replication_record_coverage_queue; DROP TABLE replication_record_coverage; DROP TABLE replication_listing_observations; DROP TABLE replication_parent_frontier;
+            "DROP TABLE IF EXISTS replication_validation_coverage_evidence; DROP TABLE IF EXISTS replication_validation_coverage_queue; DROP TABLE IF EXISTS replication_validation_coverage; DROP TABLE replication_payload_coverage_facts; DROP TABLE replication_payload_coverage; DROP TABLE replication_record_coverage_queue; DROP TABLE replication_record_coverage; DROP TABLE replication_listing_observations; DROP TABLE replication_parent_frontier;
          PRAGMA user_version=43;",
         )
         .unwrap();
@@ -1728,7 +1784,7 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
     };
     let db = Connection::open(data.join("database.sqlite")).unwrap();
     db.execute_batch(
-        "DROP TABLE replication_payload_coverage_facts;
+        "DROP TABLE IF EXISTS replication_validation_coverage_evidence; DROP TABLE IF EXISTS replication_validation_coverage_queue; DROP TABLE IF EXISTS replication_validation_coverage; DROP TABLE replication_payload_coverage_facts;
         DROP TABLE replication_payload_coverage; PRAGMA user_version=46;",
     )
     .unwrap();
@@ -1792,11 +1848,23 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
     assert_eq!(confirmed["missing_payloads"], 0);
     assert_eq!(confirmed["payload_length_mismatches"], 1);
     assert_eq!(status()["payload_coverage"]["assessment"], "current");
+    let validate = |limit: &str| {
+        let mut args = with_payloads.clone();
+        args.extend(["--limit", limit]);
+        report(source_cli(&data, "source-validation-coverage-step", &args))
+    };
+    assert!(validate("1")["validation_complete"].is_null());
+    assert_eq!(validate("3")["validation"]["invalid"], 1);
+
     let local_blob = data
         .join("blobs")
         .join(data_encoding::HEXLOWER.encode(&blob_id.bytes));
     fs::write(local_blob, &expected).unwrap();
     assert_eq!(status()["payload_coverage"]["assessment"], "stale");
+    assert_eq!(status()["validation_coverage"]["assessment"], "stale");
+    assert!(validate("1")["validation_complete"].is_null());
+    assert_eq!(validate("3")["validation"]["invalid"], 1);
+
     assert_eq!(coverage_step("1")["payload_coverage"]["listed_cursor"], 1);
     assert_eq!(
         coverage_step("2")["payload_coverage"]["assessment"],
@@ -2136,7 +2204,7 @@ fn source_registration_upgrades_schema_39_only_on_commit() {
     assert!(writer.insert(&record("genesis")).unwrap());
     writer.finish().unwrap();
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages; DROP TABLE replication_listing_progress;
+    conn.execute_batch("DROP TABLE IF EXISTS replication_validation_coverage_evidence; DROP TABLE IF EXISTS replication_validation_coverage_queue; DROP TABLE IF EXISTS replication_validation_coverage; DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages; DROP TABLE replication_listing_progress;
         DROP TABLE replication_listings; DROP TABLE replication_sources; PRAGMA user_version=39;
         CREATE TRIGGER reject_source_history BEFORE INSERT ON history
         WHEN NEW.reason LIKE 'source_registered_local_only:%' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
