@@ -73,14 +73,21 @@ pub(super) fn clear(tx: &Transaction<'_>, key: &ScopeKey) -> Result<()> {
 }
 
 fn load(conn: &Connection, key: &ScopeKey) -> Result<Option<Job>> {
+    load_for_state(conn, key, "clean")
+}
+
+fn load_for_state(conn: &Connection, key: &ScopeKey, storage_state: &str) -> Result<Option<Job>> {
     Ok(conn.query_row(
         "SELECT c.id,c.cursor,c.valid,c.invalid,c.pending,c.incomplete,c.finished
          FROM replication_validation_coverage c, storage_state s, evaluation_state e
          WHERE c.source_generation=?1 AND c.profile=?2 AND c.knowledge=?3 AND c.genesis=?4
-         AND c.scope=?5 AND c.mode=?6 AND s.singleton=1 AND e.singleton=1 AND s.state='clean'
+         AND c.scope=?5 AND c.mode=?6 AND s.singleton=1 AND e.singleton=1 AND s.state=?7
          AND c.namespace=s.namespace AND c.record_epoch=e.record_epoch AND c.payload_epoch=e.payload_epoch
          AND e.dirty=0 AND c.evaluation_generation=e.generation",
-        key.params(), |r| Ok(Job {
+        {
+            let [source, profile, knowledge, genesis, scope, mode] = key.params();
+            [source,profile,knowledge,genesis,scope,mode,&storage_state]
+        }, |r| Ok(Job {
             id:r.get(0)?, cursor:r.get(1)?,
             counts: ValidationCoverage { valid:r.get(2)?, invalid:r.get(3)?, pending:r.get(4)? },
             incomplete:r.get(5)?, finished:r.get(6)?,
@@ -160,7 +167,18 @@ pub(super) fn read(
     listed: usize,
     deadline: Instant,
 ) -> Result<Option<ValidationCoverageProgress>> {
-    load(conn, key)?
+    read_for_state(conn, root, key, listed, deadline, "clean")
+}
+
+pub(super) fn read_for_state(
+    conn: &Connection,
+    root: &OwnedFd,
+    key: &ScopeKey,
+    listed: usize,
+    deadline: Instant,
+    storage_state: &str,
+) -> Result<Option<ValidationCoverageProgress>> {
+    load_for_state(conn, key, storage_state)?
         .as_ref()
         .map(|job| describe(conn, root, job, listed, deadline))
         .transpose()
@@ -522,5 +540,27 @@ mod tests {
         assert_eq!(resumed.complete, Some(true));
         let counts = resumed.counts.unwrap();
         assert_eq!((counts.valid, counts.invalid, counts.pending), (1, 1, 0));
+
+        let mut writer = RecordStore::open(&path, Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        for limit in [Limits::default().scan_records, 0] {
+            writer.store.limits.scan_records = limit;
+            let runtime = writer
+                .store
+                .observe_runtime_coverage(
+                    &name,
+                    selection,
+                    ids.len(),
+                    Instant::now() + Timeouts::default().total,
+                )
+                .unwrap();
+            assert_eq!(runtime.records_complete, (limit > 0).then_some(true));
+            assert_eq!(runtime.validation_complete, Some(true));
+            let counts = runtime.validation.unwrap();
+            assert_eq!((counts.valid, counts.invalid, counts.pending), (1, 1, 0));
+        }
+        writer.finish().unwrap();
     }
 }

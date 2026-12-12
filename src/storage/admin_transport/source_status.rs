@@ -125,6 +125,37 @@ impl Listener {
         })
         .map_err(|_| Error::SessionFailed)?;
         let body = if let Some(listing) = observation {
+            // 応答時間を残し、未判定はnullとして一覧観測を返す。
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let work = budget
+                .elapsed
+                .min(remaining.saturating_sub(Duration::from_millis(30)));
+            let mut coverage = None;
+            let mut coverage_unavailable = false;
+            if let Some(listed) = listing.listed_count.filter(|_| !work.is_zero()) {
+                let work_deadline = Instant::now() + work;
+                let query = crate::storage::sql_inspection::run(
+                    &store.conn,
+                    crate::storage::SqlInspectionBudget {
+                        elapsed: work,
+                        ..budget
+                    },
+                    || store.observe_runtime_coverage(&name, selection, listed, work_deadline),
+                );
+                match query {
+                    Ok(result) => coverage = Some(result),
+                    Err(StorageError::BudgetExceeded) => (),
+                    Err(_) => coverage_unavailable = true,
+                }
+            }
+            let payloads = if selection.mode == Mode::Metadata {
+                serde_json::json!("not_requested")
+            } else {
+                serde_json::json!(coverage.as_ref().and_then(|c| c.payloads_complete))
+            };
+            let validation = coverage.as_ref().and_then(|value| value.validation).map(|counts| {
+                serde_json::json!({"valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending})
+            });
             serde_json::json!({
                 "outcome":"source_status_live",
                 "name":name.as_str(),
@@ -134,6 +165,13 @@ impl Listener {
                 "mode":selection.mode.as_str(),
                 "listing_complete":listing.listed_count.is_some(),
                 "listed_count":listing.listed_count,
+                "coverage_unavailable":coverage_unavailable,
+                "records_complete":coverage.as_ref().and_then(|c| c.records_complete),
+                "payloads_complete":payloads,
+                "validation_complete":coverage.as_ref().and_then(|c| c.validation_complete),
+                "validation":validation,
+                "missing_records":coverage.as_ref().and_then(|c| c.missing_records),
+                "missing_payloads":coverage.as_ref().and_then(|c| c.missing_payloads),
                 "freshness":{
                     "last_success_at":listing.last_success_at,
                     "last_attempt_at":listing.last_attempt_at,

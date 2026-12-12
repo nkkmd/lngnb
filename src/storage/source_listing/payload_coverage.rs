@@ -61,12 +61,19 @@ pub(super) fn clear(tx: &Transaction<'_>, key: &ScopeKey) -> Result<()> {
 }
 
 fn load(conn: &Connection, key: &ScopeKey) -> Result<Option<Job>> {
+    load_for_state(conn, key, "clean")
+}
+
+fn load_for_state(conn: &Connection, key: &ScopeKey, storage_state: &str) -> Result<Option<Job>> {
     Ok(conn.query_row(
         "SELECT c.id,c.cursor,c.unknown FROM replication_payload_coverage c, storage_state s, evaluation_state e
          WHERE c.source_generation=?1 AND c.profile=?2 AND c.knowledge=?3 AND c.genesis=?4
-         AND c.scope=?5 AND c.mode=?6 AND s.singleton=1 AND e.singleton=1 AND s.state='clean'
+         AND c.scope=?5 AND c.mode=?6 AND s.singleton=1 AND e.singleton=1 AND s.state=?7
          AND c.namespace=s.namespace AND c.record_epoch=e.record_epoch AND c.payload_epoch=e.payload_epoch",
-        key.params(), |r| Ok(Job { id:r.get(0)?, cursor:r.get(1)?, unknown:r.get(2)? }),
+        {
+            let [source, profile, knowledge, genesis, scope, mode] = key.params();
+            [source,profile,knowledge,genesis,scope,mode,&storage_state]
+        }, |r| Ok(Job { id:r.get(0)?, cursor:r.get(1)?, unknown:r.get(2)? }),
     ).optional()?)
 }
 
@@ -164,7 +171,18 @@ pub(super) fn read(
     listed: usize,
     deadline: Instant,
 ) -> Result<Option<PayloadCoverageProgress>> {
-    let Some(job) = load(conn, key)? else {
+    read_for_state(conn, root, key, listed, deadline, "clean")
+}
+
+pub(super) fn read_for_state(
+    conn: &Connection,
+    root: &OwnedFd,
+    key: &ScopeKey,
+    listed: usize,
+    deadline: Instant,
+    storage_state: &str,
+) -> Result<Option<PayloadCoverageProgress>> {
+    let Some(job) = load_for_state(conn, key, storage_state)? else {
         return Ok(None);
     };
     let dir = blobs::blob_directory(root, "blobs")?;

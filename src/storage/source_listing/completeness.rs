@@ -125,7 +125,10 @@ pub(super) fn scan(
     limits: Limits,
     deadline: Instant,
 ) -> Result<Coverage> {
-    if listed.len() > listing::MAX_IDS {
+    let max_ids = usize::try_from(limits.scan_records)
+        .unwrap_or(usize::MAX)
+        .min(listing::MAX_IDS);
+    if listed.len() > max_ids {
         return Err(StorageError::BudgetExceeded);
     }
     let mut pending: VecDeque<_> = listed.iter().copied().collect();
@@ -186,7 +189,7 @@ pub(super) fn scan(
             }
         }
         for parent in parents {
-            queue(&mut seen, &mut pending, parent)?;
+            queue(&mut seen, &mut pending, parent, max_ids)?;
         }
     }
     if Instant::now() >= deadline {
@@ -239,9 +242,10 @@ fn queue(
     seen: &mut HashSet<[u8; 32]>,
     pending: &mut VecDeque<[u8; 32]>,
     id: [u8; 32],
+    max_ids: usize,
 ) -> Result<()> {
     if seen.insert(id) {
-        if seen.len() > listing::MAX_IDS {
+        if seen.len() > max_ids {
             return Err(StorageError::BudgetExceeded);
         }
         pending.push_back(id);
