@@ -1537,6 +1537,24 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
             complete["freshness"]["last_success_at"]
         );
         assert_eq!(live["freshness"]["last_attempt_result"], "success");
+        for field in [
+            "records_complete",
+            "payloads_complete",
+            "validation_complete",
+            "missing_records",
+            "missing_payloads",
+        ] {
+            assert_eq!(live[field], complete[field], "{field}");
+        }
+        assert_eq!(live["coverage_unavailable"], false);
+        let public: serde_json::Value = serde_json::from_slice(&request(
+            address,
+            &format!("/v1/knowledge/{knowledge}/resolve"),
+        ))
+        .unwrap();
+        assert_eq!(public["completeness"]["scopes"], serde_json::json!([]));
+        assert_eq!(public["freshness"]["sources"], serde_json::json!([]));
+
         let dir = fs::File::open(temp.data()).unwrap();
         let path = PathBuf::from(format!(
             "/proc/self/fd/{}",

@@ -75,14 +75,33 @@ pub(super) fn load(
     conn: &Connection,
     key: &ScopeKey,
 ) -> Result<Option<(i64, RecordCoverageProgress)>> {
+    load_for_state(conn, key, "clean")
+}
+
+pub(super) fn load_for_state(
+    conn: &Connection,
+    key: &ScopeKey,
+    storage_state: &str,
+) -> Result<Option<(i64, RecordCoverageProgress)>> {
     Ok(conn
         .query_row(
             "SELECT c.id,c.root_cursor,c.checked,c.missing,c.mismatched,c.finished
          FROM replication_record_coverage c, storage_state s, evaluation_state e
          WHERE c.source_generation=?1 AND c.profile=?2 AND c.knowledge=?3 AND c.genesis=?4
            AND c.scope=?5 AND c.mode=?6 AND s.singleton=1 AND e.singleton=1
-           AND c.namespace=s.namespace AND c.record_epoch=e.record_epoch AND s.state='clean'",
-            key.params(),
+           AND c.namespace=s.namespace AND c.record_epoch=e.record_epoch AND s.state=?7",
+            {
+                let [source, profile, knowledge, genesis, scope, mode] = key.params();
+                [
+                    source,
+                    profile,
+                    knowledge,
+                    genesis,
+                    scope,
+                    mode,
+                    &storage_state,
+                ]
+            },
             |row| {
                 Ok((
                     row.get(0)?,

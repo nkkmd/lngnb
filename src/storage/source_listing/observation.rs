@@ -313,3 +313,88 @@ impl RecordStore {
         read_listing(conn, &key, version, threshold_seconds).map(Some)
     }
 }
+
+#[derive(Default)]
+pub(in crate::storage) struct RuntimeCoverage {
+    pub records_complete: Option<bool>,
+    pub missing_records: Option<usize>,
+    pub payloads_complete: Option<bool>,
+    pub missing_payloads: Option<usize>,
+    pub validation_complete: Option<bool>,
+}
+
+impl RecordStore {
+    /// 正常起動後に同じwriterを借りている管理照会だけから使う。
+    pub(in crate::storage) fn observe_runtime_coverage(
+        &self,
+        name: &SourceName,
+        selection: Selection,
+        listed: usize,
+        deadline: Instant,
+    ) -> Result<RuntimeCoverage> {
+        let conn = &self.conn;
+        let key = ScopeKey::load(conn, name, selection)?;
+        let version = source_registry::schema_version(conn)?;
+        let limits = Limits {
+            scan_records: self.limits.scan_records.min(128),
+            scan_bytes: self.limits.scan_bytes.min(1024 * 1024),
+            scan_blob_bytes: self.limits.scan_blob_bytes.min(1024 * 1024),
+            ..self.limits
+        };
+        let mut result = RuntimeCoverage::default();
+        if listed as u64 <= limits.scan_records && Instant::now() < deadline {
+            let ids = complete_listing_ids(conn, &key)?.ok_or(StorageError::Corrupt)?;
+            match completeness::scan(conn, &self.dir, selection, &ids, limits, deadline) {
+                Ok(current) => {
+                    result.records_complete = Some(current.records_complete());
+                    result.missing_records = Some(current.missing_records);
+                    result.validation_complete = current.validation_complete();
+                    if let Some(payload) = current.payloads {
+                        result.payloads_complete = Some(payload.complete);
+                        result.missing_payloads = payload.missing;
+                    }
+                }
+                Err(StorageError::BudgetExceeded) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        if result.records_complete.is_none()
+            && version >= RECORD_COVERAGE_SCHEMA_VERSION
+            && Instant::now() < deadline
+        {
+            if let Some((_, coverage)) = record_coverage::load_for_state(conn, &key, "running")? {
+                if coverage.listed_cursor > listed
+                    || coverage.finished && coverage.listed_cursor != listed
+                {
+                    return Err(StorageError::Corrupt);
+                }
+                result.records_complete = coverage.records_complete();
+                result.missing_records = coverage.finished.then_some(coverage.missing_records);
+            }
+        }
+        if result.payloads_complete.is_none()
+            && selection.mode == listing::Mode::WithPayloads
+            && version >= PAYLOAD_COVERAGE_SCHEMA_VERSION
+            && Instant::now() < deadline
+        {
+            if let Some(payload) = payload_coverage::read_for_state(
+                conn, &self.dir, &key, listed, deadline, "running",
+            )?
+            .and_then(|progress| progress.result)
+            {
+                result.payloads_complete = Some(payload.complete);
+                result.missing_payloads = payload.missing;
+            }
+        }
+        if result.validation_complete.is_none()
+            && version >= SCHEMA_VERSION
+            && Instant::now() < deadline
+        {
+            result.validation_complete = validation_coverage::read_for_state(
+                conn, &self.dir, &key, listed, deadline, "running",
+            )?
+            .and_then(|progress| progress.complete);
+        }
+        Ok(result)
+    }
+}
