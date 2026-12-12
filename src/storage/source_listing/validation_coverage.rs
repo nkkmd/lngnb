@@ -445,17 +445,20 @@ impl RecordStore {
             return Err(StorageError::Capacity.into());
         }
         let tx = store.conn.transaction().map_err(StorageError::from)?;
-        if version < SCHEMA_VERSION {
-            payload_coverage::prepare_schema(&tx, version)?;
-            tx.execute_batch(VALIDATION_COVERAGE_SCHEMA)
-                .map_err(StorageError::from)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(StorageError::from)?;
-        }
+        prepare_schema(&tx, version)?;
         let result = step(&tx, &store.dir, &key, &ids, limit, deadline, limits)?;
         tx.commit().map_err(StorageError::from)?;
         Ok(Some(result))
     }
+}
+
+pub(super) fn prepare_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < VALIDATION_COVERAGE_SCHEMA_VERSION {
+        payload_coverage::prepare_schema(tx, version)?;
+        tx.execute_batch(VALIDATION_COVERAGE_SCHEMA)?;
+        tx.pragma_update(None, "user_version", VALIDATION_COVERAGE_SCHEMA_VERSION)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

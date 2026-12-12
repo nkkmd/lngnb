@@ -17,6 +17,7 @@ mod completeness;
 mod observation;
 mod parents;
 mod payload_coverage;
+mod public_observation;
 mod record_coverage;
 mod retry;
 mod validation_coverage;
@@ -26,6 +27,7 @@ pub(super) use parents::PARENT_SCHEMA;
 pub use parents::ParentStep;
 pub(super) use payload_coverage::PAYLOAD_COVERAGE_SCHEMA;
 pub use payload_coverage::PayloadCoverageProgress;
+pub(super) use public_observation::PUBLIC_OBSERVATION_SCHEMA;
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub(super) use retry::RETRY_SCHEMA;
@@ -107,9 +109,20 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             "replication_payload_coverage_facts",
             PAYLOAD_COVERAGE_SCHEMA_VERSION,
         ),
-        ("replication_validation_coverage", SCHEMA_VERSION),
-        ("replication_validation_coverage_queue", SCHEMA_VERSION),
-        ("replication_validation_coverage_evidence", SCHEMA_VERSION),
+        (
+            "replication_validation_coverage",
+            VALIDATION_COVERAGE_SCHEMA_VERSION,
+        ),
+        (
+            "replication_validation_coverage_queue",
+            VALIDATION_COVERAGE_SCHEMA_VERSION,
+        ),
+        (
+            "replication_validation_coverage_evidence",
+            VALIDATION_COVERAGE_SCHEMA_VERSION,
+        ),
+        ("replication_public_sources", SCHEMA_VERSION),
+        ("replication_public_scopes", SCHEMA_VERSION),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -792,14 +805,17 @@ impl RecordStore {
         match &result {
             Ok(ListingOutcome::Complete(_)) => (),
             Ok(ListingOutcome::Partial { .. }) => {
-                observation::finish(&self.conn, &key, "incomplete", Some("job_budget"))?;
+                let tx = self.conn.transaction().map_err(StorageError::from)?;
+                let before = public_observation::facts(&tx, &key)?;
+                observation::finish(&tx, &key, "incomplete", Some("job_budget"), before)?;
+                tx.commit().map_err(StorageError::from)?;
             }
             Err(error @ ListingRunError::Remote(_)) => {
-                observation::fail(&self.conn, &key, error)?;
+                observation::fail(&mut self.conn, &key, error)?;
             }
             Err(error @ ListingRunError::Storage(_)) => {
                 // 現在の失敗理由を優先し、観測の更新に失敗した場合は開始時の未完了を保つ。
-                let _ = observation::fail(&self.conn, &key, error);
+                let _ = observation::fail(&mut self.conn, &key, error);
             }
         }
         result
@@ -1013,6 +1029,7 @@ impl RecordStore {
             [MAX_LISTINGS],
             |row| row.get(0),
         )?;
+        let before = public_observation::facts(&tx, key)?;
         let changed = tx.execute(
             "INSERT INTO replication_listings
              SELECT ?1,?2,?3,?4,?5,?6,?7,?8,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?9
@@ -1049,11 +1066,11 @@ impl RecordStore {
         if version >= PAYLOAD_COVERAGE_SCHEMA_VERSION {
             payload_coverage::clear(&tx, key)?;
         }
-        if version >= SCHEMA_VERSION {
+        if version >= VALIDATION_COVERAGE_SCHEMA_VERSION {
             validation_coverage::clear(&tx, key)?;
         }
         retry::prune(&tx, key, ids)?;
-        observation::finish(&tx, key, "success", None)?;
+        observation::finish(&tx, key, "success", None, before)?;
         tx.commit()?;
         Ok(())
     }

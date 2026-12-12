@@ -1576,6 +1576,68 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
         assert!(restarted.wait().success());
         assert!(!temp.data().join("admin-source-status.sock").exists());
     }
+
+    let opted = [&status_args[..], &["--scope", "public"]].concat();
+    let status = source(&downstream, "source-status", &status_args);
+    assert_eq!(
+        source(&downstream, "source-freshness-allow", &opted)["changed"],
+        true
+    );
+    let resolve = |address| {
+        serde_json::from_slice::<serde_json::Value>(&request(
+            address,
+            &format!("/v1/knowledge/{knowledge}/resolve"),
+        ))
+        .unwrap()
+    };
+    let (mut opted_in, address) = serve(&downstream);
+    let exposed = resolve(address);
+    let sources = exposed["freshness"]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(
+        sources[0]["last_success_at"],
+        status["freshness"]["last_success_at"]
+    );
+    assert_eq!(sources[0]["last_attempt_result"], "success");
+    assert_eq!(sources[0]["mode"], "with_payloads");
+    assert_eq!(sources[0]["scope"], "public");
+    assert_eq!(sources[0]["knowledge_id"], knowledge);
+    assert_eq!(sources[0]["genesis_record_id"], genesis_arg);
+    assert!(
+        sources[0]["source_ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("sr1_")
+    );
+    assert!(!sources[0].to_string().contains("upstream"));
+    let observed_scope = &exposed["completeness"]["scopes"][0];
+    assert_eq!(observed_scope["source_ref"], sources[0]["source_ref"]);
+    assert_eq!(observed_scope["listing_complete"], true);
+    assert!(observed_scope["records_complete"].is_null());
+    assert!(observed_scope["missing_records"].is_null());
+    let verification: serde_json::Value = serde_json::from_slice(&request(
+        address,
+        &format!(
+            "/v1/records/{child_id}/verification?knowledge_id={knowledge}&genesis_id={genesis_id}"
+        ),
+    ))
+    .unwrap();
+    assert_eq!(verification["local_state"], exposed["local_state"]);
+    opted_in.signal("-TERM");
+    assert!(opted_in.wait().success());
+
+    assert_eq!(
+        source(&downstream, "source-freshness-revoke", &opted)["changed"],
+        true
+    );
+    let (mut revoked, address) = serve(&downstream);
+    let hidden = resolve(address);
+    assert_eq!(hidden["freshness"]["sources"], serde_json::json!([]));
+    assert_eq!(hidden["completeness"]["scopes"], serde_json::json!([]));
+    assert_eq!(hidden["resolution"], exposed["resolution"]);
+    assert_ne!(hidden["local_state"], exposed["local_state"]);
+    revoked.signal("-TERM");
+    assert!(revoked.wait().success());
 }
 
 #[test]

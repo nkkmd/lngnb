@@ -1,0 +1,436 @@
+//! 明示許可した同期範囲だけの鮮度を、対応する開示用世代で案内する。
+
+use super::*;
+
+const MAX_DISCLOSED_PER_SCOPE: usize = 32;
+pub(in crate::storage) const PUBLIC_OBSERVATION_SCHEMA: &str = "
+CREATE TABLE replication_public_sources (
+ source_generation INTEGER PRIMARY KEY REFERENCES replication_sources(generation),
+ source_ref BLOB NOT NULL UNIQUE CHECK(length(source_ref)=32)
+) STRICT;
+CREATE TABLE replication_public_scopes (
+ source_generation INTEGER NOT NULL REFERENCES replication_public_sources(source_generation),
+ profile TEXT NOT NULL,
+ knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+ genesis BLOB NOT NULL CHECK(length(genesis)=32),
+ scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+ mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+ PRIMARY KEY(knowledge,genesis,scope,profile,source_generation,mode)
+) STRICT;";
+
+impl ScopeKey {
+    fn disclosure_scope(&self) -> &[u8] {
+        match self.selection.scope {
+            listing::Scope::Public => &[],
+            listing::Scope::Untrusted => &self.selection.genesis.bytes,
+        }
+    }
+
+    fn visibly_published(&self, conn: &Connection) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM disclosure_records
+             WHERE knowledge_id=?1 AND visible_scope=?2 AND genesis=?3)",
+            params![
+                self.selection.knowledge.bytes,
+                self.disclosure_scope(),
+                self.selection.genesis.bytes
+            ],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+/// 時刻によって変化する鮮度評価と、公開しない失敗理由を世代の比較から外す。
+pub(super) type Facts = (Option<String>, Option<String>, Option<String>);
+
+pub(super) fn facts(conn: &Connection, key: &ScopeKey) -> Result<Option<Facts>> {
+    if source_registry::schema_version(conn)? < SCHEMA_VERSION {
+        return Ok(None);
+    }
+    Ok(conn.query_row(
+        "SELECT l.observed_at,o.last_attempt_at,o.result
+         FROM replication_public_scopes a
+         LEFT JOIN replication_listings l USING(source_generation,profile,knowledge,genesis,scope,mode)
+         LEFT JOIN replication_listing_observations o USING(source_generation,profile,knowledge,genesis,scope,mode)
+         WHERE a.source_generation=?1 AND a.profile=?2 AND a.knowledge=?3
+           AND a.genesis=?4 AND a.scope=?5 AND a.mode=?6",
+        key.params(),
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    ).optional()?)
+}
+
+pub(super) fn refresh_generation(
+    tx: &Transaction<'_>,
+    key: &ScopeKey,
+    before: Option<Facts>,
+) -> Result<()> {
+    if before.is_some() && before != facts(tx, key)? && key.visibly_published(tx)? {
+        publication::advance_disclosure(
+            tx,
+            &key.selection.knowledge.bytes,
+            key.disclosure_scope(),
+        )?;
+    }
+    Ok(())
+}
+
+impl RecordStore {
+    /// 運用停止中の管理操作。登録単体では開示許可を作らない。
+    pub fn set_source_freshness_disclosure(
+        path: &Path,
+        name: &SourceName,
+        selection: Selection,
+        allowed: bool,
+    ) -> Result<Option<bool>> {
+        let limits = Limits::default();
+        let mut store = Self::open_locked(path, limits)?;
+        if state(&store.conn)? != StartupState::Clean {
+            return Err(StorageError::NeedsReview);
+        }
+        if inspection::checkpoint(&store.conn, limits.sql_inspection)?.pending() {
+            return Err(StorageError::InspectionPending);
+        }
+        if cleanup::pending(&store.conn, limits.sql_inspection)? {
+            return Err(StorageError::CleanupPending);
+        }
+        let version = source_registry::schema_version(&store.conn)?;
+        if version < REGISTRY_SCHEMA_VERSION || source_registry::load(&store.conn, name)?.is_none()
+        {
+            return Ok(None);
+        }
+        let key = ScopeKey::load(&store.conn, name, selection)?;
+        let existing = facts(&store.conn, &key)?.is_some();
+        if existing == allowed {
+            return Ok(Some(false));
+        }
+        let capacity = store.capacity()?;
+        if capacity.available <= capacity.reserved_floor.saturating_add(65_536) {
+            return Err(StorageError::Capacity);
+        }
+        let tx = store.conn.transaction()?;
+        if version < SCHEMA_VERSION {
+            validation_coverage::prepare_schema(&tx, version)?;
+            tx.execute_batch(PUBLIC_OBSERVATION_SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        let changed = if allowed {
+            let total: usize = tx.query_row(
+                "SELECT count(*) FROM replication_public_scopes",
+                [],
+                |row| row.get(0),
+            )?;
+            let scoped: usize = tx.query_row(
+                "SELECT count(*) FROM replication_public_scopes
+                 WHERE knowledge=?1 AND genesis=?2 AND scope=?3 AND profile=?4",
+                params![
+                    selection.knowledge.bytes,
+                    selection.genesis.bytes,
+                    key.scope,
+                    PROFILE
+                ],
+                |row| row.get(0),
+            )?;
+            if total >= MAX_LISTINGS as usize || scoped >= MAX_DISCLOSED_PER_SCOPE {
+                return Err(StorageError::BudgetExceeded);
+            }
+            let assigned: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM replication_public_sources WHERE source_generation=?1)",
+                [key.source_generation],
+                |row| row.get(0),
+            )?;
+            if !assigned {
+                let mut source_ref = [0u8; 32];
+                getrandom::getrandom(&mut source_ref)
+                    .map_err(|_| StorageError::RandomUnavailable)?;
+                tx.execute(
+                    "INSERT INTO replication_public_sources VALUES(?1,?2)",
+                    params![key.source_generation, source_ref],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO replication_public_scopes
+                     (source_generation,profile,knowledge,genesis,scope,mode) VALUES(?1,?2,?3,?4,?5,?6)",
+                key.params(),
+            )?
+        } else {
+            tx.execute(
+                "DELETE FROM replication_public_scopes WHERE source_generation=?1 AND profile=?2
+                 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6",
+                key.params(),
+            )?
+        };
+        if changed != 1 {
+            return Err(StorageError::Corrupt);
+        }
+        if key.visibly_published(&tx)? {
+            publication::advance_disclosure(
+                &tx,
+                &selection.knowledge.bytes,
+                key.disclosure_scope(),
+            )?;
+        }
+        advance(&tx)?;
+        let reason = if allowed {
+            "source_freshness_disclosed"
+        } else {
+            "source_freshness_withdrawn"
+        };
+        audit(
+            &tx,
+            Some(&selection.knowledge.bytes),
+            "clean",
+            "clean",
+            reason,
+        )?;
+        tx.commit()?;
+        Ok(Some(true))
+    }
+}
+
+#[derive(Default)]
+pub(in crate::storage) struct DisclosedObservations {
+    pub scopes: Vec<serde_json::Value>,
+    pub sources: Vec<serde_json::Value>,
+}
+
+impl RecordWriter {
+    /// 呼出し側が確定した同じKnowledge・Genesis・公開区分のsnapshotから読み取る。
+    pub(in crate::storage) fn disclosed_source_observations(
+        &self,
+        tx: &Transaction<'_>,
+        knowledge: Id,
+        genesis: Id,
+        scope: &str,
+    ) -> Result<DisclosedObservations> {
+        let version = source_registry::schema_version(tx)?;
+        if version < SCHEMA_VERSION {
+            return Ok(DisclosedObservations::default());
+        }
+        let scope = listing::Scope::parse(scope).ok_or(StorageError::Corrupt)?;
+        let mut statement = tx.prepare_cached(
+            "SELECT a.source_generation,a.mode,s.source_ref FROM replication_public_scopes a
+             JOIN replication_public_sources s USING(source_generation)
+             WHERE a.knowledge=?1 AND a.genesis=?2 AND a.scope=?3 AND a.profile=?4
+             ORDER BY s.source_ref,a.mode LIMIT ?5",
+        )?;
+        let mut rows = statement.query(params![
+            knowledge.bytes,
+            genesis.bytes,
+            scope.as_str(),
+            PROFILE,
+            MAX_DISCLOSED_PER_SCOPE + 1,
+        ])?;
+        let mut results = DisclosedObservations::default();
+        while let Some(row) = rows.next()? {
+            if results.sources.len() >= MAX_DISCLOSED_PER_SCOPE {
+                return Err(StorageError::Corrupt);
+            }
+            let mode =
+                listing::Mode::parse(&row.get::<_, String>(1)?).ok_or(StorageError::Corrupt)?;
+            let source_ref: [u8; 32] = row.get(2)?;
+            let key = ScopeKey {
+                source_generation: row.get(0)?,
+                selection: Selection {
+                    knowledge,
+                    genesis,
+                    scope,
+                    mode,
+                },
+                scope: scope.as_str(),
+                mode: mode.as_str(),
+            };
+            let observed = observation::read_listing(
+                tx,
+                &key,
+                version,
+                DEFAULT_FRESHNESS_SECONDS,
+                Some(&self.freshness_clock),
+            )?;
+            let encoded = data_encoding::BASE32_NOPAD
+                .encode(&source_ref)
+                .to_ascii_lowercase();
+            let mut freshness = serde_json::json!({
+                "source_ref":format!("sr1_{encoded}"),
+                "record_profile":PROFILE,
+                "knowledge_id":knowledge.to_string(),
+                "genesis_record_id":genesis.to_string(),
+                "scope":scope.as_str(),
+                "mode":mode.as_str(),
+            });
+            let mut completeness = freshness.clone();
+            freshness["last_success_at"] = observed.last_success_at.into();
+            freshness["last_attempt_at"] = observed.last_attempt_at.into();
+            freshness["last_attempt_result"] = observed.last_attempt_result.into();
+            freshness["assessment"] = observed.assessment.into();
+            completeness["listing_complete"] = observed.listed_count.is_some().into();
+            // 管理用集計は開示可能なRecordに限定した集計ではない。
+            completeness["records_complete"] = serde_json::Value::Null;
+            completeness["payloads_complete"] = if mode == listing::Mode::Metadata {
+                "not_requested".into()
+            } else {
+                serde_json::Value::Null
+            };
+            completeness["validation_complete"] = serde_json::Value::Null;
+            completeness["missing_records"] = serde_json::Value::Null;
+            completeness["missing_payloads"] = serde_json::Value::Null;
+            results.sources.push(freshness);
+            results.scopes.push(completeness);
+        }
+        Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{
+        evaluation::tests::rev,
+        tests::{Temp, fixture},
+    };
+
+    #[test]
+    fn only_authorized_source_scopes_change_public_freshness_and_generation() {
+        let temp = Temp::new();
+        let path = temp.data();
+        let store = temp.store();
+        // 形式48の領域は明示許可を保存するまで移行しない。
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE replication_public_scopes; DROP TABLE replication_public_sources;
+             PRAGMA user_version=48;",
+            )
+            .unwrap();
+        let genesis = fixture();
+        let revision = rev(&[], 1, "public source freshness");
+        let selection = Selection {
+            knowledge: revision.revision_references().unwrap().knowledge_id,
+            genesis: genesis.id(),
+            scope: listing::Scope::Public,
+            mode: listing::Mode::Metadata,
+        };
+        let payloads = Selection {
+            mode: listing::Mode::WithPayloads,
+            ..selection
+        };
+        let mut writer = store.begin().unwrap();
+        for record in [&genesis, &revision] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(Default::default()).unwrap();
+        writer
+            .save_pin(selection.knowledge, Some(genesis.id()), "pin")
+            .unwrap();
+        writer
+            .save_manual_publication_change(
+                revision.id(),
+                ManualPublicationChange::ApprovePublic,
+                "allow",
+            )
+            .unwrap();
+        writer.finish().unwrap();
+
+        let name = SourceName::parse("private-name").unwrap();
+        let url = "https://example.org";
+        SourceRegistration::check(name.clone(), url, &[], &[])
+            .unwrap()
+            .register_stopped(&path)
+            .unwrap();
+
+        let read = || {
+            let store = RecordStore::open(&path, Limits::default()).unwrap();
+            let mut writer = store.begin().unwrap();
+            let body = writer
+                .knowledge_response(
+                    selection.knowledge,
+                    FixedRecordScope::Public { genesis_id: None },
+                    DistributionGate::Open,
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+            writer.finish().unwrap();
+            assert!(!body.contains(name.as_str()) && !body.contains(url));
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        let grant = |scope, allow| {
+            RecordStore::set_source_freshness_disclosure(&path, &name, scope, allow)
+                .unwrap()
+                .unwrap()
+        };
+        let attempt = |scope, status, reason, new| {
+            let mut store = RecordStore::open_locked(&path, Limits::default()).unwrap();
+            let key = ScopeKey::load(&store.conn, &name, scope).unwrap();
+            if new {
+                let version = source_registry::schema_version(&store.conn).unwrap();
+                observation::start(&mut store.conn, &key, version).unwrap();
+            }
+            let tx = store.conn.transaction().unwrap();
+            let previous = facts(&tx, &key).unwrap();
+            observation::finish(&tx, &key, status, Some(reason), previous).unwrap();
+            tx.commit().unwrap();
+        };
+
+        let baseline = read();
+        assert_eq!(baseline["freshness"]["sources"], serde_json::json!([]));
+        assert!(grant(selection, true));
+        let approved = read();
+        assert_ne!(approved["local_state"], baseline["local_state"]);
+        assert_eq!(approved["freshness"]["sources"][0]["mode"], "metadata");
+        assert_eq!(
+            approved["completeness"]["scopes"][0]["listing_complete"],
+            false
+        );
+        assert_eq!(
+            approved["completeness"]["scopes"][0]["payloads_complete"],
+            "not_requested"
+        );
+        assert!(approved["completeness"]["scopes"][0]["records_complete"].is_null());
+        assert_eq!(
+            approved["freshness"]["sources"][0]["assessment"],
+            "unobserved"
+        );
+        let source_ref = approved["freshness"]["sources"][0]["source_ref"]
+            .as_str()
+            .unwrap();
+        assert!(source_ref.starts_with("sr1_"));
+        assert_eq!(source_ref.len(), 56);
+
+        assert!(!grant(selection, true));
+        let wrong_genesis = Selection {
+            genesis: Id {
+                kind: Kind::Record,
+                bytes: [0; 32],
+            },
+            ..selection
+        };
+        assert!(grant(wrong_genesis, true));
+        let isolated = read();
+        assert_eq!(isolated["local_state"], approved["local_state"]);
+        assert_eq!(isolated["freshness"], approved["freshness"]);
+        assert_eq!(isolated["completeness"], approved["completeness"]);
+        attempt(payloads, "failure", "transport", true);
+        assert_eq!(read()["local_state"], approved["local_state"]);
+        attempt(selection, "failure", "transport", true);
+        let observed = read();
+        assert_ne!(observed["local_state"], approved["local_state"]);
+        let source = &observed["freshness"]["sources"][0];
+        assert_eq!(source["last_attempt_result"], "failure");
+        assert!(source["last_attempt_at"].is_string());
+        assert!(source.get("reason").is_none());
+        attempt(selection, "failure", "incompatible", false);
+        assert_eq!(read()["local_state"], observed["local_state"]);
+
+        assert!(grant(payloads, true));
+        let both = read();
+        assert_eq!(both["freshness"]["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(both["freshness"]["sources"][1]["source_ref"], source_ref);
+        assert_eq!(both["freshness"]["sources"][1]["mode"], "with_payloads");
+        assert!(grant(selection, false));
+        let revoked = read();
+        assert_ne!(revoked["local_state"], both["local_state"]);
+        let sources = revoked["freshness"]["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["mode"], "with_payloads");
+    }
+}

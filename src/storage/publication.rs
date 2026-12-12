@@ -236,7 +236,11 @@ pub(super) fn save_automatic_approval(
 }
 
 /// 空のscope_genesisは通常公開、32 bytesは未確認公開のGenesisを表す。
-fn advance_disclosure(tx: &Transaction<'_>, knowledge: &[u8; 32], scope: &[u8]) -> Result<()> {
+pub(super) fn advance_disclosure(
+    tx: &Transaction<'_>,
+    knowledge: &[u8; 32],
+    scope: &[u8],
+) -> Result<()> {
     if tx.execute(
         "UPDATE disclosure_generations SET generation=generation+1
          WHERE knowledge_id=?1 AND scope_genesis=?2",
@@ -853,15 +857,15 @@ impl RecordWriter {
                         tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
                             r.get(0)
                         })?;
-                    // この経路で状態案内できるのは現在許可したvalidな候補だけ。
-                    // 同期元の一般開示は未接続なので観測を含めない。
+                    let observations =
+                        self.disclosed_source_observations(&tx, knowledge, genesis, label)?;
                     return Ok(Some(serde_json::json!({
                         "api_version":"lngnb-http-1", "record_profile":crate::record::PROFILE,
                         "knowledge_id":knowledge.to_string(), "local_state":state, "evaluated_at":evaluated_at,
                         "resolution":{"status":status,"heads":heads,"scope":label,"genesis_record_id":genesis.to_string(),"has_pending_candidates":false},
                         "verification":{"rules_version":"lngnb-validation-1","trust_anchor":if key.is_empty() { "pinned" } else { "untrusted" },
                             "local_operation":"normal","revisions":revisions},
-                        "completeness":{"world_complete":false,"scopes":[]}, "freshness":{"sources":[]}
+                        "completeness":{"world_complete":false,"scopes":observations.scopes}, "freshness":{"sources":observations.sources}
                     }).to_string()));
                 }
                 Ok(Some(serde_json::json!({"api_version":"lngnb-http-1","knowledge_id":knowledge.to_string(),
