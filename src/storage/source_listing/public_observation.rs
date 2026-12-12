@@ -4,8 +4,6 @@ use super::*;
 
 mod large_payload;
 
-pub(in crate::storage) use large_payload::LARGE_PUBLIC_PAYLOAD_SCHEMA;
-
 const MAX_DISCLOSED_PER_SCOPE: usize = 32;
 const MAX_COVERAGE_RECORDS: usize = listing::MAX_IDS;
 const COVERAGE_BATCH_SIZE: usize = 128;
@@ -195,7 +193,7 @@ fn disclosed_coverage(
 }
 
 pub(super) fn facts(conn: &Connection, key: &ScopeKey) -> Result<Option<Facts>> {
-    if source_registry::schema_version(conn)? < PUBLIC_OBSERVATION_SCHEMA_VERSION {
+    if source_registry::schema_version(conn)? < SCHEMA_VERSION {
         return Ok(None);
     }
     let Some((last_success, last_attempt, result, listed_count)) = conn.query_row(
@@ -267,10 +265,10 @@ impl RecordStore {
             return Err(StorageError::Capacity);
         }
         let tx = store.conn.transaction()?;
-        if version < PUBLIC_OBSERVATION_SCHEMA_VERSION {
+        if version < SCHEMA_VERSION {
             validation_coverage::prepare_schema(&tx, version)?;
             tx.execute_batch(PUBLIC_OBSERVATION_SCHEMA)?;
-            tx.pragma_update(None, "user_version", PUBLIC_OBSERVATION_SCHEMA_VERSION)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         let changed = if allowed {
             let total: usize = tx.query_row(
@@ -362,7 +360,7 @@ impl RecordWriter {
         scope: &str,
     ) -> Result<DisclosedObservations> {
         let version = source_registry::schema_version(tx)?;
-        if version < PUBLIC_OBSERVATION_SCHEMA_VERSION {
+        if version < SCHEMA_VERSION {
             return Ok(DisclosedObservations::default());
         }
         let scope = listing::Scope::parse(scope).ok_or(StorageError::Corrupt)?;
@@ -461,11 +459,7 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TRIGGER replication_public_payload_replace;
-                 DROP TRIGGER replication_public_payload_visibility;
-                 DROP TABLE replication_public_payload_missing;
-                 DROP TABLE replication_public_payload_steps;
-                 DROP TABLE replication_public_scopes; DROP TABLE replication_public_sources;
+                "DROP TABLE replication_public_scopes; DROP TABLE replication_public_sources;
                  PRAGMA user_version=48;",
             )
             .unwrap();
@@ -672,7 +666,7 @@ mod tests {
         large_ids.push(revision.id());
         let advance_public = |limit| {
             RecordStore::run_source_public_payload_step(&path, &name, payloads, limit)
-                .unwrap()
+                .unwrap_or_else(|_| panic!("public payload step failed"))
                 .unwrap()
         };
         save_listing(&large_ids);

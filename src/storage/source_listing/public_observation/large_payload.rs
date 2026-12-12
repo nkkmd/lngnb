@@ -1,6 +1,7 @@
 //! 大きな確定一覧の公開本文状態を、停止中に分割して集計する。
 
 use super::*;
+use std::time::Instant;
 
 pub(in crate::storage) const LARGE_PUBLIC_PAYLOAD_SCHEMA: &str = "
 CREATE TABLE replication_public_payload_steps (
@@ -64,11 +65,7 @@ struct Progress {
     missing: usize,
 }
 
-fn existing(
-    conn: &Connection,
-    key: &ScopeKey,
-    namespace: [u8; 32],
-) -> Result<Option<Progress>> {
+fn existing(conn: &Connection, key: &ScopeKey, namespace: [u8; 32]) -> Result<Option<Progress>> {
     Ok(conn
         .query_row(
             "SELECT id,position,unknown,missing FROM replication_public_payload_steps
@@ -97,7 +94,7 @@ fn existing(
 
 pub(super) fn read(conn: &Connection, key: &ScopeKey, count: usize) -> Result<Coverage> {
     if key.selection.mode != listing::Mode::WithPayloads
-        || source_registry::schema_version(conn)? < SCHEMA_VERSION
+        || source_registry::schema_version(conn)? < PUBLIC_PAYLOAD_SCHEMA_VERSION
     {
         return Ok(Coverage::default());
     }
@@ -164,7 +161,8 @@ fn step(
     let start = progress.position;
     let mut query = coverage_query(tx)?;
     let mut add_missing = tx.prepare_cached(
-        "INSERT OR IGNORE INTO replication_public_payload_missing(step_id,blob) VALUES(?1,?2)",
+        "INSERT INTO replication_public_payload_missing(step_id,blob) VALUES(?1,?2)
+         ON CONFLICT(step_id,blob) DO NOTHING",
     )?;
     for batch in ids[start..ids.len().min(start + limit)].chunks(COVERAGE_BATCH_SIZE) {
         if Instant::now() >= deadline {
@@ -218,7 +216,7 @@ impl RecordStore {
             return Err(StorageError::CleanupPending.into());
         }
         let version = source_registry::schema_version(&store.conn)?;
-        if version < PUBLIC_OBSERVATION_SCHEMA_VERSION
+        if version < SCHEMA_VERSION
             || source_registry::load(&store.conn, name)?.is_none()
         {
             return Ok(None);
@@ -240,10 +238,10 @@ impl RecordStore {
         if ids.len() <= MAX_COVERAGE_RECORDS {
             return Ok(Some((None, ids.len())));
         }
-        if version < SCHEMA_VERSION {
+        if version < PUBLIC_PAYLOAD_SCHEMA_VERSION {
             tx.execute_batch(LARGE_PUBLIC_PAYLOAD_SCHEMA)
                 .map_err(StorageError::from)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            tx.pragma_update(None, "user_version", PUBLIC_PAYLOAD_SCHEMA_VERSION)
                 .map_err(StorageError::from)?;
         }
         let position = step(&tx, &key, &ids, limit, deadline)?;
