@@ -28,6 +28,7 @@ pub use parents::ParentStep;
 pub(super) use payload_coverage::PAYLOAD_COVERAGE_SCHEMA;
 pub use payload_coverage::PayloadCoverageProgress;
 pub(super) use public_observation::PUBLIC_OBSERVATION_SCHEMA;
+pub use public_observation::PublicRecordProgress;
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub(super) use retry::RETRY_SCHEMA;
@@ -131,6 +132,14 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             "replication_public_payload_missing",
             PUBLIC_PAYLOAD_SCHEMA_VERSION,
         ),
+        (
+            "replication_public_record_steps",
+            PUBLIC_RECORD_SCHEMA_VERSION,
+        ),
+        (
+            "replication_public_record_queue",
+            PUBLIC_RECORD_SCHEMA_VERSION,
+        ),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -145,6 +154,17 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
         let triggers: usize = conn.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type='trigger'
              AND name IN ('replication_public_payload_visibility','replication_public_payload_replace')",
+            [],
+            |row| row.get(0),
+        )?;
+        if triggers != 2 {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    if version >= PUBLIC_RECORD_SCHEMA_VERSION {
+        let triggers: usize = conn.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='trigger'
+             AND name IN ('replication_public_record_visibility','replication_public_record_replace')",
             [],
             |row| row.get(0),
         )?;

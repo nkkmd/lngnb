@@ -22,6 +22,7 @@ pub(super) enum Action {
     RecordCoverageStep(SourceName, listing::Selection, usize),
     PayloadCoverageStep(SourceName, listing::Selection, usize),
     PublicPayloadStep(SourceName, listing::Selection, usize),
+    PublicRecordStep(SourceName, listing::Selection, usize),
     ValidationCoverageStep(SourceName, listing::Selection, usize),
     Status(SourceName, listing::Selection, u64),
     LiveStatus(SourceName, listing::Selection, u64),
@@ -67,7 +68,9 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let payload_coverage = command == "source-payload-coverage-step";
     let public_payload = command == "source-public-payload-step";
     let validation_coverage = command == "source-validation-coverage-step";
-    let coverage_step = coverage || payload_coverage || public_payload || validation_coverage;
+    let public_record = command == "source-public-record-step";
+    let coverage_step =
+        coverage || payload_coverage || public_payload || public_record || validation_coverage;
     let live_status = command == "source-status-live";
     let status = live_status || command == "source-status";
     let allow_freshness = command == "source-freshness-allow";
@@ -246,6 +249,12 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             selection()?,
             queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
         )
+    } else if public_record {
+        Action::PublicRecordStep(
+            name,
+            selection()?,
+            queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
+        )
     } else if public_payload {
         let selected = selection()?;
         if selected.mode != listing::Mode::WithPayloads {
@@ -407,6 +416,25 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "payloads_complete": payloads.map(|value| value.complete),
                 "missing_payloads": payloads.and_then(|value| value.missing),
                 "payload_length_mismatches": payloads.map(|value| value.length_mismatches),
+            });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
+        Action::PublicRecordStep(name, selection, limit) => {
+            let progress = RecordStore::run_source_public_record_step(path, &name, selection, limit)
+                .map_err(fetch_error)?
+                .ok_or(Error::SourceMissing)?;
+            let report = serde_json::json!({
+                "outcome": "public_record_step",
+                "name": name.as_str(),
+                "knowledge_id": selection.knowledge.to_string(),
+                "genesis_record_id": selection.genesis.to_string(),
+                "scope": selection.scope.as_str(),
+                "mode": selection.mode.as_str(),
+                "listed_count": progress.listed_count,
+                "listed_processed": progress.listed_processed,
+                "coverage": progress.outcome,
             });
             return writeln!(output, "{report}")
                 .and_then(|()| output.flush())
