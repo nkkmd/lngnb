@@ -65,7 +65,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         | "source-fetch-parent"
         | "source-parent-step"
         | "source-fetch-blob"
-        | "source-status"),
+        | "source-status"
+        | "source-status-live"),
     ) = action.to_str()
     {
         return source::parse(action, rest);

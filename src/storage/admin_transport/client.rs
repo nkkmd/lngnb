@@ -127,6 +127,52 @@ pub fn status(path: &Path, timeout: Duration) -> Result<super::RuntimeStatus> {
     super::RuntimeStatus::check(&bytes).ok_or(Error::StatusUnavailable)
 }
 
+/// 選択範囲の一覧観測を、認証済みの稼働中診断socketだけから取得する。
+pub fn source_status(
+    path: &Path,
+    name: &crate::storage::SourceName,
+    selection: crate::replication::listing::Selection,
+    seconds: u64,
+    timeout: Duration,
+) -> Result<Option<serde_json::Value>> {
+    use super::source_status::{MAGIC, MAX_REPLY, NAME, SIZE, encode};
+    let expected = encode(name, selection, seconds).ok_or(Error::Policy)?;
+    let (mut stream, deadline) = connect_to(path, NAME, timeout)?;
+    let mut header = [0; 8];
+    header[..4].copy_from_slice(&MAGIC);
+    header[4..].copy_from_slice(&(SIZE as u32).to_be_bytes());
+    send_all(&mut stream, &header, deadline).map_err(|_| Error::StatusUnavailable)?;
+    send_all(&mut stream, &expected, deadline).map_err(|_| Error::StatusUnavailable)?;
+    transfer(&mut stream, &mut header, deadline).map_err(|_| Error::StatusUnavailable)?;
+    let len = u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
+    if header[..4] != MAGIC || !(SIZE..=SIZE + MAX_REPLY).contains(&len) {
+        return Err(Error::StatusUnavailable);
+    }
+    let mut echo = [0; SIZE];
+    transfer(&mut stream, &mut echo, deadline).map_err(|_| Error::StatusUnavailable)?;
+    if echo != expected {
+        return Err(Error::StatusUnavailable);
+    }
+    if len == SIZE {
+        return Ok(None);
+    }
+    let mut bytes = vec![0; len - SIZE];
+    transfer(&mut stream, &mut bytes, deadline).map_err(|_| Error::StatusUnavailable)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| Error::StatusUnavailable)?;
+    if value["outcome"] != "source_status_live"
+        || value["name"] != name.as_str()
+        || value["knowledge_id"] != selection.knowledge.to_string()
+        || value["genesis_record_id"] != selection.genesis.to_string()
+        || value["scope"] != selection.scope.as_str()
+        || value["mode"] != selection.mode.as_str()
+        || value["freshness"]["threshold_seconds"] != seconds
+    {
+        return Err(Error::StatusUnavailable);
+    }
+    Ok(Some(value))
+}
+
 /// 評価専用endpointから要求0bytesで診断を取得。旧endpointへ降格しない。
 pub fn evaluate(path: &Path, timeout: Duration) -> Result<super::EvaluationStatus> {
     let (mut stream, deadline) = connect_to(path, super::evaluation::NAME, timeout)?;

@@ -18,6 +18,16 @@ CREATE TABLE replication_listing_observations (
  PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
 ) STRICT;";
 
+pub struct ListingObservation {
+    pub last_success_at: Option<String>,
+    pub last_attempt_at: Option<String>,
+    pub last_attempt_result: Option<String>,
+    pub last_attempt_reason: Option<String>,
+    pub assessment: &'static str,
+    pub age_seconds: Option<u64>,
+    pub listed_count: Option<usize>,
+}
+
 pub struct DiscoveryStatus {
     pub last_success_at: Option<String>,
     pub last_attempt_at: Option<String>,
@@ -138,63 +148,8 @@ impl RecordStore {
                 return Ok(None);
             }
             let key = ScopeKey::load(conn, name, selection)?;
-            let now = clock(conn)?;
-            let attempt = if version < LISTING_OBSERVATION_SCHEMA_VERSION {
-                None
-            } else {
-                conn.query_row(
-                    "SELECT last_attempt_at,clock_floor,result,reason FROM replication_listing_observations
-                     WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
-                     AND scope=?5 AND mode=?6",
-                    key.params(),
-                    |row| Ok(Attempt {
-                        time: row.get(0)?,
-                        floor: row.get(1)?,
-                        result: row.get(2)?,
-                        reason: row.get(3)?,
-                    }),
-                ).optional()?
-            };
-            let complete = if version < COMPLETE_LISTING_SCHEMA_VERSION {
-                None
-            } else {
-                let [source, profile, knowledge, genesis, scope, mode] = key.params();
-                conn.query_row(
-                    "SELECT observed_at,length(record_ids),unixepoch(?7)-unixepoch(observed_at)
-                     FROM replication_listings
-                     WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
-                     AND scope=?5 AND mode=?6",
-                    params![source, profile, knowledge, genesis, scope, mode, now],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, usize>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    },
-                )
-                .optional()?
-            };
-            let (last_success_at, listed_count, age_seconds, assessment) = match complete {
-                None => (None, None, None, "unobserved"),
-                Some((time, len, age)) => {
-                    if len % 32 != 0 || len > 32 * MAX_RETAINED_IDS {
-                        return Err(StorageError::Corrupt);
-                    }
-                    let uncertain = now < time || attempt.as_ref().is_some_and(|a| now < a.floor);
-                    let (age, assessment) = if uncertain || age < 0 {
-                        (None, "time_uncertain")
-                    } else if age as u64 >= threshold_seconds {
-                        (Some(age as u64), "recheck_recommended")
-                    } else {
-                        (Some(age as u64), "within_threshold")
-                    };
-                    (Some(time), Some(len / 32), age, assessment)
-                }
-            };
-            let (last_attempt_at, last_attempt_result, last_attempt_reason) = attempt
-                .map(|item| (Some(item.time), Some(item.result), item.reason))
-                .unwrap_or((None, None, None));
+            let listing = read_listing(conn, &key, version, threshold_seconds)?;
+            let listed_count = listing.listed_count;
             let deadline = Instant::now() + Timeouts::default().total;
             let payload_coverage = match listed_count {
                 Some(count)
@@ -250,13 +205,13 @@ impl RecordStore {
                 }
             }
             Ok(Some(DiscoveryStatus {
-                last_success_at,
-                last_attempt_at,
-                last_attempt_result,
-                last_attempt_reason,
-                assessment,
-                age_seconds,
-                listed_count,
+                last_success_at: listing.last_success_at,
+                last_attempt_at: listing.last_attempt_at,
+                last_attempt_result: listing.last_attempt_result,
+                last_attempt_reason: listing.last_attempt_reason,
+                assessment: listing.assessment,
+                age_seconds: listing.age_seconds,
+                listed_count: listing.listed_count,
                 coverage,
                 coverage_status,
                 record_coverage,
@@ -264,5 +219,97 @@ impl RecordStore {
                 validation_coverage,
             }))
         })
+    }
+}
+
+fn read_listing(
+    conn: &Connection,
+    key: &ScopeKey,
+    version: i64,
+    threshold_seconds: u64,
+) -> Result<ListingObservation> {
+    let now = clock(conn)?;
+    let attempt =
+        if version < LISTING_OBSERVATION_SCHEMA_VERSION {
+            None
+        } else {
+            conn.query_row(
+            "SELECT last_attempt_at,clock_floor,result,reason FROM replication_listing_observations
+             WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+             AND scope=?5 AND mode=?6",
+            key.params(),
+            |row| Ok(Attempt {
+                time: row.get(0)?,
+                floor: row.get(1)?,
+                result: row.get(2)?,
+                reason: row.get(3)?,
+            }),
+        ).optional()?
+        };
+    let complete = if version < COMPLETE_LISTING_SCHEMA_VERSION {
+        None
+    } else {
+        let [source, profile, knowledge, genesis, scope, mode] = key.params();
+        conn.query_row(
+            "SELECT observed_at,length(record_ids),unixepoch(?7)-unixepoch(observed_at)
+             FROM replication_listings
+             WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+             AND scope=?5 AND mode=?6",
+            params![source, profile, knowledge, genesis, scope, mode, now],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, usize>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    };
+    let (last_success_at, listed_count, age_seconds, assessment) = match complete {
+        None => (None, None, None, "unobserved"),
+        Some((time, len, age)) => {
+            if len % 32 != 0 || len > 32 * MAX_RETAINED_IDS {
+                return Err(StorageError::Corrupt);
+            }
+            let uncertain = now < time || attempt.as_ref().is_some_and(|a| now < a.floor);
+            let (age, assessment) = if uncertain || age < 0 {
+                (None, "time_uncertain")
+            } else if age as u64 >= threshold_seconds {
+                (Some(age as u64), "recheck_recommended")
+            } else {
+                (Some(age as u64), "within_threshold")
+            };
+            (Some(time), Some(len / 32), age, assessment)
+        }
+    };
+    let (last_attempt_at, last_attempt_result, last_attempt_reason) = attempt
+        .map(|item| (Some(item.time), Some(item.result), item.reason))
+        .unwrap_or((None, None, None));
+    Ok(ListingObservation {
+        last_success_at,
+        last_attempt_at,
+        last_attempt_result,
+        last_attempt_reason,
+        assessment,
+        age_seconds,
+        listed_count,
+    })
+}
+
+impl RecordStore {
+    pub(in crate::storage) fn observe_source_listing(
+        &self,
+        name: &SourceName,
+        selection: Selection,
+        threshold_seconds: u64,
+    ) -> Result<Option<ListingObservation>> {
+        let conn = &self.conn;
+        let version = source_registry::schema_version(conn)?;
+        if version < REGISTRY_SCHEMA_VERSION || source_registry::load(conn, name)?.is_none() {
+            return Ok(None);
+        }
+        let key = ScopeKey::load(conn, name, selection)?;
+        read_listing(conn, &key, version, threshold_seconds).map(Some)
     }
 }

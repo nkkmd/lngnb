@@ -32,6 +32,7 @@ mod configuration;
 mod evaluation;
 mod inventory;
 mod origin;
+mod source_status;
 mod status;
 pub use configuration::ConfigError;
 pub use evaluation::Snapshot as EvaluationStatus;
@@ -76,6 +77,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Listener {
     socket: UnixListener,
     status: Option<status::Endpoint>,
+    source_status: Option<status::Endpoint>,
     evaluation: Option<status::Endpoint>,
     configuration: Option<status::Endpoint>,
     evaluation_records: u64,
@@ -146,6 +148,7 @@ impl Listener {
         let listener = Self {
             socket,
             status: None,
+            source_status: None,
             evaluation: None,
             configuration: None,
             evaluation_records: 10_000,
@@ -324,9 +327,13 @@ impl Listener {
         if let Some(endpoint) = &self.configuration {
             endpoint.check(self.access.store(), self.owner)?;
         }
+        if let Some(endpoint) = &self.source_status {
+            endpoint.check(self.access.store(), self.owner)?;
+        }
         let Self {
             socket,
             status,
+            source_status,
             evaluation,
             configuration,
             access,
@@ -335,6 +342,9 @@ impl Listener {
         } = self;
         drop(socket);
         let store = access.store();
+        if let Some(endpoint) = source_status {
+            endpoint.close(store, owner)?;
+        }
         if let Some(endpoint) = configuration {
             endpoint.close(store, owner)?;
         }
