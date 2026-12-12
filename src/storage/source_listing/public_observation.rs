@@ -142,8 +142,13 @@ fn disclosed_coverage(
             return Ok(coverage);
         }
         let batch = pending.split_off(pending.len().saturating_sub(COVERAGE_BATCH_SIZE));
-        let mut rows =
-            public_records.query(params![batch.as_flattened(), knowledge, genesis, scope, true])?;
+        let mut rows = public_records.query(params![
+            batch.as_flattened(),
+            knowledge,
+            genesis,
+            scope,
+            true
+        ])?;
         while let Some(row) = rows.next()? {
             if row.get::<_, Option<[u8; 32]>>(0)?.is_none() {
                 // 不在と非開示を区別せず、どちらの親も調べない。
@@ -730,10 +735,12 @@ mod tests {
         save_listing(&ids);
         let absent_in_large = read();
         assert_eq!(
-            hidden_in_large["completeness"], absent_in_large["completeness"]
+            hidden_in_large["completeness"],
+            absent_in_large["completeness"]
         );
         assert_eq!(
-            hidden_in_large["local_state"], absent_in_large["local_state"]
+            hidden_in_large["local_state"],
+            absent_in_large["local_state"]
         );
     }
 }
