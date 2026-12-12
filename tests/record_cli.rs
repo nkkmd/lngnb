@@ -1617,8 +1617,11 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
     let observed_scope = &exposed["completeness"]["scopes"][0];
     assert_eq!(observed_scope["source_ref"], sources[0]["source_ref"]);
     assert_eq!(observed_scope["listing_complete"], true);
-    assert!(observed_scope["records_complete"].is_null());
-    assert!(observed_scope["missing_records"].is_null());
+    assert_eq!(observed_scope["records_complete"], true);
+    assert_eq!(observed_scope["validation_complete"], true);
+    assert_eq!(observed_scope["payloads_complete"], true);
+    assert_eq!(observed_scope["missing_records"], "0");
+    assert_eq!(observed_scope["missing_payloads"], "0");
     let verification: serde_json::Value = serde_json::from_slice(&request(
         address,
         &format!("/v1/records/{child_id}/verification?genesis_id={genesis_id}"),
