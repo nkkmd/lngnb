@@ -856,8 +856,8 @@ mod tests {
         }
         let ids = complete_listing_ids(&tx, &key).unwrap().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        let partial = large_record::step(&tx, &key, &ids, MAX_COVERAGE_RECORDS, 1_024, deadline)
-            .unwrap();
+        let partial =
+            large_record::step(&tx, &key, &ids, MAX_COVERAGE_RECORDS, 1_024, deadline).unwrap();
         assert_eq!(partial.listed_processed, MAX_COVERAGE_RECORDS);
         assert_eq!(partial.outcome, "pending");
         assert!(!large_record::is_complete(&tx, &key, ids.len()).unwrap());
@@ -870,6 +870,25 @@ mod tests {
                 .records_complete,
             Some(true)
         );
+        let enough = [revision.id().bytes];
+        let check_parent = |parent_id: Id| {
+            tx.execute("DELETE FROM replication_public_record_steps", [])
+                .unwrap();
+            tx.execute(
+                "INSERT INTO parent_edges(child,parent) VALUES(?1,?2)",
+                params![revision.id().bytes, parent_id.bytes],
+            )
+            .unwrap();
+            let result = large_record::step(&tx, &key, &enough, 10, 1_024, deadline).unwrap();
+            tx.execute(
+                "DELETE FROM parent_edges WHERE child=?1 AND parent=?2",
+                params![revision.id().bytes, parent_id.bytes],
+            )
+            .unwrap();
+            result.outcome
+        };
+        assert_eq!(check_parent(private.id()), "unknown");
+        assert_eq!(check_parent(absent_id), "unknown");
         tx.rollback().unwrap();
     }
 }

@@ -178,7 +178,10 @@ pub(super) fn step(
             }
             let record: [u8; 32] = if let Some(&id) = ids.get(progress.position) {
                 id
-            } else if let Some(id) = pending.query_row([progress.id], |row| row.get(0)).optional()? {
+            } else if let Some(id) = pending
+                .query_row([progress.id], |row| row.get(0))
+                .optional()?
+            {
                 id
             } else {
                 break;

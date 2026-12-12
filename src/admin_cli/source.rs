@@ -422,9 +422,10 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 .map_err(|_| Error::SourceOutput);
         }
         Action::PublicRecordStep(name, selection, limit) => {
-            let progress = RecordStore::run_source_public_record_step(path, &name, selection, limit)
-                .map_err(fetch_error)?
-                .ok_or(Error::SourceMissing)?;
+            let progress =
+                RecordStore::run_source_public_record_step(path, &name, selection, limit)
+                    .map_err(fetch_error)?
+                    .ok_or(Error::SourceMissing)?;
             let report = serde_json::json!({
                 "outcome": "public_record_step",
                 "name": name.as_str(),
