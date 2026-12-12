@@ -1587,6 +1587,11 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
         source(&downstream, "source-freshness-allow", &opted)["changed"],
         true
     );
+    let public_payload = source(&downstream, "source-public-payload-step", &opted);
+    assert_eq!(public_payload["outcome"], "uses_inline_coverage");
+    assert!(public_payload["processed_count"].is_null());
+    assert!(public_payload["scan_finished"].is_null());
+
     let resolve = |address| {
         serde_json::from_slice::<serde_json::Value>(&request(
             address,

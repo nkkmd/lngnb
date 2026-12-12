@@ -216,9 +216,7 @@ impl RecordStore {
             return Err(StorageError::CleanupPending.into());
         }
         let version = source_registry::schema_version(&store.conn)?;
-        if version < SCHEMA_VERSION
-            || source_registry::load(&store.conn, name)?.is_none()
-        {
+        if version < SCHEMA_VERSION || source_registry::load(&store.conn, name)?.is_none() {
             return Ok(None);
         }
         let key = ScopeKey::load(&store.conn, name, selection)?;
