@@ -3,7 +3,8 @@
 use super::*;
 
 const MAX_DISCLOSED_PER_SCOPE: usize = 32;
-const MAX_COVERAGE_RECORDS: usize = 128;
+const MAX_COVERAGE_RECORDS: usize = listing::MAX_IDS;
+const COVERAGE_BATCH_SIZE: usize = 128;
 pub(in crate::storage) const PUBLIC_OBSERVATION_SCHEMA: &str = "
 CREATE TABLE replication_public_sources (
  source_generation INTEGER PRIMARY KEY REFERENCES replication_sources(generation),
@@ -75,51 +76,59 @@ fn disclosed_coverage(
     if !listed.is_empty() && seen.insert(key.selection.genesis.bytes) {
         pending.push(key.selection.genesis.bytes);
     }
-    let mut public_record = conn.prepare_cached(
-        "SELECT d.visible_payload,e.payload_blob
-         FROM disclosure_records d JOIN evaluations e ON e.record_id=d.record_id
-         WHERE d.record_id=?1 AND d.knowledge_id=?2 AND d.genesis=?3 AND d.visible_scope=?4
-           AND e.validation='valid'",
+    // 同一の開示区分で確定したRecordだけを使い、その親だけを探索する。
+    let mut public_records = conn.prepare_cached(
+        "WITH RECURSIVE offsets(i) AS (
+             SELECT 1 WHERE length(?1)>=32
+             UNION ALL SELECT i+32 FROM offsets WHERE i+32<=length(?1)
+         ), requested(id) AS (SELECT substr(?1,i,32) FROM offsets)
+         SELECT e.record_id,d.visible_payload,e.payload_blob,p.parent
+         FROM requested r
+         LEFT JOIN disclosure_records d ON d.record_id=r.id
+             AND d.knowledge_id=?2 AND d.genesis=?3 AND d.visible_scope=?4
+         LEFT JOIN evaluations e ON e.record_id=d.record_id AND e.validation='valid'
+         LEFT JOIN parent_edges p ON ?5 AND p.child=e.record_id",
     )?;
-    let mut parents = conn.prepare_cached("SELECT parent FROM parent_edges WHERE child=?1")?;
-    let mut read_public = |id: [u8; 32]| {
-        public_record
-            .query_row(
-                params![
-                    id,
-                    key.selection.knowledge.bytes,
-                    key.selection.genesis.bytes,
-                    key.disclosure_scope(),
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<[u8; 32]>>(1)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(StorageError::from)
-    };
+    let knowledge = key.selection.knowledge.bytes;
+    let genesis = key.selection.genesis.bytes;
+    let scope = key.disclosure_scope();
 
     // 本文は掲載Revisionだけを対象とし、必要親の本文は対象を広げない。
     let mut coverage = Coverage::default();
     if key.selection.mode == listing::Mode::WithPayloads {
         let mut missing = HashSet::new();
-        let mut unknown = false;
-        for &id in &listed {
-            if id == key.selection.genesis.bytes {
-                continue;
-            }
-            match read_public(id)? {
-                Some((None, None)) => (),
-                Some((Some(state), Some(_))) if state == "verified" => (),
-                Some((Some(state), Some(blob))) if state == "missing" => {
-                    missing.insert(blob);
+        let mut checked = 0;
+        for batch in listed.chunks(COVERAGE_BATCH_SIZE) {
+            let mut rows = public_records.query(params![
+                batch.as_flattened(),
+                knowledge,
+                genesis,
+                scope,
+                false
+            ])?;
+            while let Some(row) = rows.next()? {
+                let Some(id) = row.get::<_, Option<[u8; 32]>>(0)? else {
+                    continue;
+                };
+                if id == genesis {
+                    continue;
                 }
-                _ => unknown = true,
+                match (
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<[u8; 32]>>(2)?,
+                ) {
+                    (None, None) => (),
+                    (Some(state), Some(_)) if state == "verified" => (),
+                    (Some(state), Some(blob)) if state == "missing" => {
+                        missing.insert(blob);
+                    }
+                    _ => continue,
+                }
+                checked += 1;
             }
         }
+        let expected = listed.len() - usize::from(listed.binary_search(&genesis).is_ok());
+        let unknown = checked != expected;
         coverage.payloads_complete = match (missing.is_empty(), unknown) {
             (false, _) => Some(false),
             (true, false) => Some(true),
@@ -128,14 +137,21 @@ fn disclosed_coverage(
         coverage.missing_payloads = (!unknown).then_some(missing.len());
     }
 
-    while let Some(id) = pending.pop() {
-        if seen.len() > MAX_COVERAGE_RECORDS || read_public(id)?.is_none() {
-            // 不在と非開示を区別せず、当該Recordの親や本文は調べない。
+    while !pending.is_empty() {
+        if seen.len() > MAX_COVERAGE_RECORDS {
             return Ok(coverage);
         }
-        let mut rows = parents.query([id])?;
+        let batch = pending.split_off(pending.len().saturating_sub(COVERAGE_BATCH_SIZE));
+        let mut rows =
+            public_records.query(params![batch.as_flattened(), knowledge, genesis, scope, true])?;
         while let Some(row) = rows.next()? {
-            let parent = row.get(0)?;
+            if row.get::<_, Option<[u8; 32]>>(0)?.is_none() {
+                // 不在と非開示を区別せず、どちらの親も調べない。
+                return Ok(coverage);
+            }
+            let Some(parent) = row.get::<_, Option<[u8; 32]>>(3)? else {
+                continue;
+            };
             if seen.insert(parent) {
                 if seen.len() > MAX_COVERAGE_RECORDS {
                     return Ok(coverage);
@@ -654,14 +670,70 @@ mod tests {
         assert_eq!(undisclosed["local_state"], absent["local_state"]);
 
         let over_limit: Vec<_> = (0..=MAX_COVERAGE_RECORDS)
-            .map(|i| Id {
-                kind: Kind::Record,
-                bytes: [i as u8; 32],
+            .map(|i| {
+                let mut bytes = [0; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                Id {
+                    kind: Kind::Record,
+                    bytes,
+                }
             })
             .collect();
         save_listing(&over_limit);
         let limited = read();
         assert_eq!(limited["completeness"], absent["completeness"]);
         assert_eq!(limited["local_state"], absent["local_state"]);
+
+        // 掲載数が旧上限を超え、掲載外の親とGenesisを共有する公開範囲。
+        let many: Vec<_> = (0..=COVERAGE_BATCH_SIZE)
+            .map(|i| rev(&[parent.id()], body.len() as u64, &format!("public {i}")))
+            .collect();
+        let mut writer = RecordStore::open(&path, Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        for record in &many {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(Default::default()).unwrap();
+        for record in &many {
+            writer
+                .save_manual_publication_change(
+                    record.id(),
+                    ManualPublicationChange::ApprovePublic,
+                    "allow batched records",
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let mut ids: Vec<_> = many.iter().map(|record| record.id()).collect();
+        save_listing(&ids);
+        let large = read();
+        let scope = &large["completeness"]["scopes"][0];
+        assert_eq!(scope["listing_complete"], true);
+        assert_eq!(scope["records_complete"], true);
+        assert_eq!(scope["validation_complete"], true);
+        assert_eq!(scope["payloads_complete"], true);
+        assert_eq!(scope["missing_payloads"], "0");
+
+        ids.push(private.id());
+        save_listing(&ids);
+        let hidden_in_large = read();
+        let scope = &hidden_in_large["completeness"]["scopes"][0];
+        assert!(scope["records_complete"].is_null());
+        assert!(scope["validation_complete"].is_null());
+        assert!(scope["payloads_complete"].is_null());
+        assert!(scope["missing_payloads"].is_null());
+        let absent_id = rev(&[], body.len() as u64, "absent from downstream").id();
+        *ids.last_mut().unwrap() = absent_id;
+        save_listing(&ids);
+        let absent_in_large = read();
+        assert_eq!(
+            hidden_in_large["completeness"], absent_in_large["completeness"]
+        );
+        assert_eq!(
+            hidden_in_large["local_state"], absent_in_large["local_state"]
+        );
     }
 }
