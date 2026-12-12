@@ -4,7 +4,8 @@ use lngnb::replication::{info, listing, record as remote_record, transport};
 use lngnb::storage::{
     DEFAULT_FRESHNESS_SECONDS, ListedRecordError, ListedRecordOutcome, ListingOutcome,
     ListingRunError, MAX_RECORD_COVERAGE_STEP_IDS, MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome,
-    ParentStep, RecordCoverageProgress, RecordStore, SourceName, SourceRegistration,
+    ParentStep, PayloadCoverageProgress, RecordCoverageProgress, RecordStore, SourceName,
+    SourceRegistration,
 };
 use std::{
     ffi::OsString,
@@ -19,6 +20,7 @@ pub(super) enum Action {
     Show(SourceName),
     Queue(SourceName, listing::Selection, usize),
     RecordCoverageStep(SourceName, listing::Selection, usize),
+    PayloadCoverageStep(SourceName, listing::Selection, usize),
     Status(SourceName, listing::Selection, u64),
     Contact {
         name: SourceName,
@@ -58,6 +60,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let blob = command == "source-fetch-blob";
     let queue = command == "source-record-queue";
     let coverage = command == "source-record-coverage-step";
+    let payload_coverage = command == "source-payload-coverage-step";
     let status = command == "source-status";
     let contact = records
         || fetch
@@ -66,8 +69,16 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         || parent_step
         || blob
         || matches!(command, "source-probe" | "source-info");
-    let selected =
-        records || fetch || next || parent || parent_step || blob || queue || status || coverage;
+    let selected = records
+        || fetch
+        || next
+        || parent
+        || parent_step
+        || blob
+        || queue
+        || status
+        || coverage
+        || payload_coverage;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
         return Err(usage());
@@ -153,8 +164,8 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--limit") if (queue || coverage) && queue_limit.is_none() => {
-                let maximum = if coverage {
+            Some("--limit") if (queue || coverage || payload_coverage) && queue_limit.is_none() => {
+                let maximum = if coverage || payload_coverage {
                     MAX_RECORD_COVERAGE_STEP_IDS
                 } else {
                     MAX_RECORD_QUEUE_LIMIT
@@ -199,7 +210,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             knowledge: knowledge.ok_or_else(usage)?,
             genesis: genesis.ok_or_else(usage)?,
             scope: scope.unwrap_or(listing::Scope::Public),
-            mode: mode.unwrap_or(if blob {
+            mode: mode.unwrap_or(if blob || payload_coverage {
                 listing::Mode::WithPayloads
             } else {
                 listing::Mode::Metadata
@@ -215,6 +226,12 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         Action::Queue(name, selection()?, queue_limit.unwrap_or(100))
     } else if coverage {
         Action::RecordCoverageStep(
+            name,
+            selection()?,
+            queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
+        )
+    } else if payload_coverage {
+        Action::PayloadCoverageStep(
             name,
             selection()?,
             queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
@@ -336,6 +353,28 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 .and_then(|()| output.flush())
                 .map_err(|_| Error::SourceOutput);
         }
+        Action::PayloadCoverageStep(name, selection, limit) => {
+            let progress =
+                RecordStore::run_source_payload_coverage_step(path, &name, selection, limit)
+                    .map_err(fetch_error)?
+                    .ok_or(Error::SourceMissing)?;
+            let payloads = progress.result.as_ref();
+            let report = serde_json::json!({
+                "outcome": "payload_coverage_step",
+                "name": name.as_str(),
+                "knowledge_id": selection.knowledge.to_string(),
+                "genesis_record_id": selection.genesis.to_string(),
+                "scope": selection.scope.as_str(),
+                "mode": selection.mode.as_str(),
+                "payload_coverage": payload_coverage_json(&progress),
+                "payloads_complete": payloads.map(|value| value.complete),
+                "missing_payloads": payloads.and_then(|value| value.missing),
+                "payload_length_mismatches": payloads.map(|value| value.length_mismatches),
+            });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
         Action::Status(name, selection, threshold) => {
             let status =
                 RecordStore::read_source_discovery_status(path, &name, selection, threshold)
@@ -346,7 +385,14 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 .record_coverage
                 .as_ref()
                 .filter(|progress| progress.finished);
-            let payloads = coverage.and_then(|value| value.payloads.as_ref());
+            let payloads = coverage
+                .and_then(|value| value.payloads.as_ref())
+                .or_else(|| {
+                    status
+                        .payload_coverage
+                        .as_ref()
+                        .and_then(|progress| progress.result.as_ref())
+                });
             let validation = coverage.and_then(|value| value.validation.as_ref()).map(|counts| {
                 serde_json::json!({"valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending})
             });
@@ -366,6 +412,7 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "listed_count": status.listed_count,
                 "coverage_status": status.coverage_status,
                 "record_coverage": status.record_coverage.as_ref().map(record_coverage_json),
+                "payload_coverage": status.payload_coverage.as_ref().map(payload_coverage_json),
                 "records_complete": coverage.map(|value| value.records_complete())
                     .or_else(|| saved_records.and_then(RecordCoverageProgress::records_complete)),
                 "missing_records": coverage.map(|value| value.missing_records)
@@ -642,6 +689,14 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
     writeln!(output, "{report}")
         .and_then(|()| output.flush())
         .map_err(|_| Error::SourceOutput)
+}
+
+fn payload_coverage_json(progress: &PayloadCoverageProgress) -> serde_json::Value {
+    serde_json::json!({
+        "listed_cursor": progress.listed_cursor,
+        "finished": progress.finished,
+        "assessment": progress.assessment,
+    })
 }
 
 fn record_coverage_json(progress: &RecordCoverageProgress) -> serde_json::Value {

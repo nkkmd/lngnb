@@ -229,7 +229,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
     Connection::open(data.join("database.sqlite"))
         .unwrap()
         .execute_batch(
-            "DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
+            "DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
              DROP TABLE replication_listing_progress;
              DROP TABLE replication_listings;
              PRAGMA user_version=40;",
@@ -407,7 +407,7 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
 
     // 形式41の確定一覧は、観測台帳への移行後に照合失敗しても維持される。
     conn.execute_batch(
-        "DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
+        "DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages;
          DROP TABLE replication_listing_progress;
          PRAGMA user_version=41;",
     )
@@ -886,7 +886,7 @@ fn source_fetch_record_binds_completed_scope_and_checks_the_signed_bytes() {
     assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
     assert_eq!(snapshot(&data), before);
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; PRAGMA user_version=42;")
+    conn.execute_batch("DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; PRAGMA user_version=42;")
         .unwrap();
     let out = next("untrusted");
     assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP 503"));
@@ -1489,7 +1489,7 @@ fn source_parent_step_resumes_past_depth_budget_and_waits_for_missing_parent() {
     success(source_cli(&data, "source-save-listing", &options));
     database
         .execute_batch(
-            "DROP TABLE replication_record_coverage_queue; DROP TABLE replication_record_coverage; DROP TABLE replication_listing_observations; DROP TABLE replication_parent_frontier;
+            "DROP TABLE replication_payload_coverage_facts; DROP TABLE replication_payload_coverage; DROP TABLE replication_record_coverage_queue; DROP TABLE replication_record_coverage; DROP TABLE replication_listing_observations; DROP TABLE replication_parent_frontier;
          PRAGMA user_version=43;",
         )
         .unwrap();
@@ -1716,6 +1716,33 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
     assert_eq!(missing["payloads_complete"], false);
     assert_eq!(missing["missing_payloads"], 1);
     assert_eq!(missing["validation_complete"], true);
+    let coverage_step = |limit: &str| {
+        let mut args = options.to_vec();
+        args.extend(["--limit", limit]);
+        serde_json::from_str::<serde_json::Value>(&success(source_cli(
+            &data,
+            "source-payload-coverage-step",
+            &args,
+        )))
+        .unwrap()
+    };
+    let db = Connection::open(data.join("database.sqlite")).unwrap();
+    db.execute_batch(
+        "DROP TABLE replication_payload_coverage_facts;
+        DROP TABLE replication_payload_coverage; PRAGMA user_version=46;",
+    )
+    .unwrap();
+    let partial = coverage_step("1");
+    assert!(partial["payloads_complete"].is_null());
+    assert_eq!(partial["payload_coverage"]["listed_cursor"], 1);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        47
+    );
+    let absent = coverage_step("2");
+    assert_eq!(absent["payload_coverage"]["assessment"], "current");
+    assert_eq!(absent["missing_payloads"], 1);
     reject(fetch(revision_id, "metadata", "public"), 1);
     reject(fetch(revision_id, "with_payloads", "untrusted"), 1);
     reject(fetch(genesis_id, "with_payloads", "public"), 1);
@@ -1759,6 +1786,22 @@ fn source_fetch_blob_checks_with_payloads_scope_length_and_hash() {
     assert_eq!(mismatch["payloads_complete"], false);
     assert_eq!(mismatch["missing_payloads"], 0);
     assert_eq!(mismatch["payload_length_mismatches"], 1);
+    assert!(mismatch["payload_coverage"].is_null());
+    assert!(coverage_step("1")["payloads_complete"].is_null());
+    let confirmed = coverage_step("2");
+    assert_eq!(confirmed["missing_payloads"], 0);
+    assert_eq!(confirmed["payload_length_mismatches"], 1);
+    assert_eq!(status()["payload_coverage"]["assessment"], "current");
+    let local_blob = data
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(&blob_id.bytes));
+    fs::write(local_blob, &expected).unwrap();
+    assert_eq!(status()["payload_coverage"]["assessment"], "stale");
+    assert_eq!(coverage_step("1")["payload_coverage"]["listed_cursor"], 1);
+    assert_eq!(
+        coverage_step("2")["payload_coverage"]["assessment"],
+        "current"
+    );
     assert_eq!(mismatch["validation_complete"], true);
     assert_eq!(
         mismatch["validation"],
@@ -2093,7 +2136,7 @@ fn source_registration_upgrades_schema_39_only_on_commit() {
     assert!(writer.insert(&record("genesis")).unwrap());
     writer.finish().unwrap();
     let conn = Connection::open(data.join("database.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages; DROP TABLE replication_listing_progress;
+    conn.execute_batch("DROP TABLE IF EXISTS replication_payload_coverage_facts; DROP TABLE IF EXISTS replication_payload_coverage; DROP TABLE IF EXISTS replication_record_coverage_queue; DROP TABLE IF EXISTS replication_record_coverage; DROP TABLE IF EXISTS replication_listing_observations; DROP TABLE IF EXISTS replication_parent_frontier; DROP TABLE replication_record_attempts; DROP TABLE replication_listing_pages; DROP TABLE replication_listing_progress;
         DROP TABLE replication_listings; DROP TABLE replication_sources; PRAGMA user_version=39;
         CREATE TRIGGER reject_source_history BEFORE INSERT ON history
         WHEN NEW.reason LIKE 'source_registered_local_only:%' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();

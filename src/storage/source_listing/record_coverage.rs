@@ -53,6 +53,15 @@ impl RecordCoverageProgress {
     }
 }
 
+pub(super) fn prepare_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < RECORD_COVERAGE_SCHEMA_VERSION {
+        observation::prepare_schema(tx, version)?;
+        tx.execute_batch(RECORD_COVERAGE_SCHEMA)?;
+        tx.pragma_update(None, "user_version", RECORD_COVERAGE_SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
 pub(super) fn clear(tx: &Transaction<'_>, key: &ScopeKey) -> Result<()> {
     tx.execute(
         "DELETE FROM replication_record_coverage WHERE source_generation=?1 AND profile=?2
@@ -255,7 +264,7 @@ impl RecordStore {
         }
         let key = ScopeKey::load(&store.conn, name, selection)?;
         let ids = complete_listing_ids(&store.conn, &key)?.ok_or(ListedRecordError::NoListing)?;
-        if version >= SCHEMA_VERSION {
+        if version >= RECORD_COVERAGE_SCHEMA_VERSION {
             if let Some((_, progress)) =
                 load(&store.conn, &key)?.filter(|(_, progress)| progress.finished)
             {
@@ -274,13 +283,7 @@ impl RecordStore {
         }
         let room = usize::try_from(reserve / 512).unwrap_or(usize::MAX);
         let tx = store.conn.transaction().map_err(StorageError::from)?;
-        if version < SCHEMA_VERSION {
-            observation::prepare_schema(&tx, version)?;
-            tx.execute_batch(RECORD_COVERAGE_SCHEMA)
-                .map_err(StorageError::from)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(StorageError::from)?;
-        }
+        prepare_schema(&tx, version)?;
         let progress = step(&tx, &key, &ids, limit, deadline, limits.scan_bytes, room)?;
         tx.commit().map_err(StorageError::from)?;
         Ok(Some(progress))

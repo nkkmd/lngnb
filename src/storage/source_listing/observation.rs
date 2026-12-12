@@ -1,6 +1,7 @@
 //! 一覧照合の成功観測と直近試行を、同じ登録済み範囲ごとに管理する。
 
 use super::*;
+use std::time::Instant;
 
 pub(in crate::storage) const OBSERVATION_SCHEMA: &str = "
 CREATE TABLE replication_listing_observations (
@@ -28,6 +29,7 @@ pub struct DiscoveryStatus {
     pub coverage: Option<completeness::Coverage>,
     pub coverage_status: &'static str,
     pub record_coverage: Option<RecordCoverageProgress>,
+    pub payload_coverage: Option<PayloadCoverageProgress>,
 }
 
 pub(super) fn start(conn: &mut Connection, key: &ScopeKey, version: i64) -> Result<()> {
@@ -192,10 +194,27 @@ impl RecordStore {
             let (last_attempt_at, last_attempt_result, last_attempt_reason) = attempt
                 .map(|item| (Some(item.time), Some(item.result), item.reason))
                 .unwrap_or((None, None, None));
+            let deadline = Instant::now() + Timeouts::default().total;
+            let payload_coverage = match listed_count {
+                Some(count)
+                    if version >= SCHEMA_VERSION
+                        && selection.mode == listing::Mode::WithPayloads =>
+                {
+                    payload_coverage::read(conn, directory, &key, count, deadline)?
+                }
+                _ => None,
+            };
             let (coverage, coverage_status) = match complete_listing_ids(conn, &key)? {
                 None => (None, "unobserved"),
                 Some(ids) => {
-                    match completeness::scan(conn, directory, selection, &ids, Limits::default()) {
+                    match completeness::scan(
+                        conn,
+                        directory,
+                        selection,
+                        &ids,
+                        Limits::default(),
+                        deadline,
+                    ) {
                         Ok(result) => {
                             let status = if result.blob_scan_limited {
                                 "blob_budget"
@@ -209,11 +228,12 @@ impl RecordStore {
                     }
                 }
             };
-            let record_coverage = if version >= SCHEMA_VERSION && listed_count.is_some() {
-                record_coverage::load(conn, &key)?.map(|(_, progress)| progress)
-            } else {
-                None
-            };
+            let record_coverage =
+                if version >= RECORD_COVERAGE_SCHEMA_VERSION && listed_count.is_some() {
+                    record_coverage::load(conn, &key)?.map(|(_, progress)| progress)
+                } else {
+                    None
+                };
             if let Some(progress) = &record_coverage {
                 if listed_count.is_none_or(|count| {
                     progress.listed_cursor > count
@@ -233,6 +253,7 @@ impl RecordStore {
                 coverage,
                 coverage_status,
                 record_coverage,
+                payload_coverage,
             }))
         })
     }
