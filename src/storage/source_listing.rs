@@ -16,11 +16,14 @@ use std::collections::HashSet;
 mod completeness;
 mod observation;
 mod parents;
+mod record_coverage;
 mod retry;
 pub(super) use observation::OBSERVATION_SCHEMA;
 pub use observation::{DEFAULT_FRESHNESS_SECONDS, DiscoveryStatus};
 pub(super) use parents::PARENT_SCHEMA;
 pub use parents::ParentStep;
+pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
+pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub(super) use retry::RETRY_SCHEMA;
 
 const MAX_LISTINGS: u32 = 1024;
@@ -78,7 +81,12 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             "replication_parent_frontier",
             PARENT_FRONTIER_SCHEMA_VERSION,
         ),
-        ("replication_listing_observations", SCHEMA_VERSION),
+        (
+            "replication_listing_observations",
+            LISTING_OBSERVATION_SCHEMA_VERSION,
+        ),
+        ("replication_record_coverage", SCHEMA_VERSION),
+        ("replication_record_coverage_queue", SCHEMA_VERSION),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -1012,6 +1020,9 @@ impl RecordStore {
             tx.execute("DELETE FROM replication_listing_progress WHERE id=?1", [id])?;
         }
         parents::clear(&tx, key)?;
+        if version >= SCHEMA_VERSION {
+            record_coverage::clear(&tx, key)?;
+        }
         retry::prune(&tx, key, ids)?;
         observation::finish(&tx, key, "success", None)?;
         tx.commit()?;

@@ -46,6 +46,77 @@ pub struct ValidationCoverage {
 
 type Payload = ([u8; 32], u64);
 
+pub(super) enum ExaminedRecord {
+    Missing,
+    ScopeMismatch,
+    Present {
+        parents: Vec<[u8; 32]>,
+        payload: Option<Payload>,
+    },
+}
+
+pub(super) struct RecordScan<'a> {
+    conn: &'a Connection,
+    selection: Selection,
+    remaining: u64,
+    genesis: Option<LocalRecord>,
+}
+
+impl<'a> RecordScan<'a> {
+    pub(super) fn new(
+        conn: &'a Connection,
+        selection: Selection,
+        mut remaining: u64,
+        empty: bool,
+    ) -> Result<Self> {
+        let genesis = if empty {
+            None
+        } else {
+            read_record(conn, selection.genesis, &mut remaining)?
+        };
+        Ok(Self {
+            conn,
+            selection,
+            remaining,
+            genesis,
+        })
+    }
+
+    pub(super) fn examine(&mut self, bytes: [u8; 32]) -> Result<ExaminedRecord> {
+        let id = Id {
+            kind: Kind::Record,
+            bytes,
+        };
+        let local;
+        let (record, kind) = if id == self.selection.genesis {
+            (self.genesis.as_ref(), RecordKind::Genesis)
+        } else {
+            local = read_record(self.conn, id, &mut self.remaining)?;
+            (local.as_ref(), RecordKind::Revision)
+        };
+        let Some(record) = record else {
+            return Ok(ExaminedRecord::Missing);
+        };
+        if check_parent(record, self.selection, kind, None).is_err() {
+            return Ok(ExaminedRecord::ScopeMismatch);
+        }
+        let mut parents = Vec::new();
+        if kind == RecordKind::Revision {
+            // 発行鍵不一致が確定したRevisionからは親探索を拡大しない。
+            if self
+                .genesis
+                .as_ref()
+                .is_none_or(|origin| record.check_genesis(origin).is_ok())
+            {
+                parents = record.parents().map_err(|_| StorageError::Corrupt)?;
+            }
+            parents.push(self.selection.genesis.bytes);
+        }
+        let payload = record.payload().map_err(|_| StorageError::Corrupt)?;
+        Ok(ExaminedRecord::Present { parents, payload })
+    }
+}
+
 pub(super) fn scan(
     conn: &Connection,
     directory: &OwnedFd,
@@ -72,47 +143,28 @@ pub(super) fn scan(
     let mut unknown_payloads = false;
     let mut payloads = Vec::new();
     let mut evidence = Vec::new();
-    let mut bytes = limits.scan_bytes;
-    let genesis = if listed.is_empty() {
-        None
-    } else {
-        read_record(conn, selection.genesis, &mut bytes)?
-    };
+    let mut records = RecordScan::new(conn, selection, limits.scan_bytes, listed.is_empty())?;
     let payload_mode = selection.mode == listing::Mode::WithPayloads;
     while let Some(record_id) = pending.pop_front() {
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
         }
-        let id = Id {
-            kind: Kind::Record,
-            bytes: record_id,
+        let listed_payload = payload_mode
+            && record_id != selection.genesis.bytes
+            && listed.binary_search(&record_id).is_ok();
+        let (parents, payload) = match records.examine(record_id)? {
+            ExaminedRecord::Missing => {
+                missing_records += 1;
+                unknown_payloads |= listed_payload;
+                continue;
+            }
+            ExaminedRecord::ScopeMismatch => {
+                scope_mismatches += 1;
+                unknown_payloads |= listed_payload;
+                continue;
+            }
+            ExaminedRecord::Present { parents, payload } => (parents, payload),
         };
-        let is_genesis = id == selection.genesis;
-        let kind = if is_genesis {
-            RecordKind::Genesis
-        } else {
-            RecordKind::Revision
-        };
-        let listed_payload =
-            payload_mode && !is_genesis && listed.binary_search(&record_id).is_ok();
-        let local;
-        let record = if is_genesis {
-            genesis.as_ref()
-        } else {
-            local = read_record(conn, id, &mut bytes)?;
-            local.as_ref()
-        };
-        let Some(record) = record else {
-            missing_records += 1;
-            unknown_payloads |= listed_payload;
-            continue;
-        };
-        if check_parent(record, selection, kind, None).is_err() {
-            scope_mismatches += 1;
-            unknown_payloads |= listed_payload;
-            continue;
-        }
-        let payload = record.payload().map_err(|_| StorageError::Corrupt)?;
         if listed_payload {
             payloads.extend(payload);
         }
@@ -133,17 +185,8 @@ pub(super) fn scan(
                 _ => return Err(StorageError::Corrupt),
             }
         }
-        if !is_genesis {
-            queue(&mut seen, &mut pending, selection.genesis.bytes)?;
-            // 発行鍵不一致が確定したRevisionからは親探索を拡大しない。
-            if genesis
-                .as_ref()
-                .is_none_or(|origin| record.check_genesis(origin).is_ok())
-            {
-                for parent in record.parents().map_err(|_| StorageError::Corrupt)? {
-                    queue(&mut seen, &mut pending, parent)?;
-                }
-            }
+        for parent in parents {
+            queue(&mut seen, &mut pending, parent)?;
         }
     }
     if Instant::now() >= deadline {
