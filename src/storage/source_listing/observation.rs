@@ -321,6 +321,7 @@ pub(in crate::storage) struct RuntimeCoverage {
     pub payloads_complete: Option<bool>,
     pub missing_payloads: Option<usize>,
     pub validation_complete: Option<bool>,
+    pub validation: Option<completeness::ValidationCoverage>,
 }
 
 impl RecordStore {
@@ -349,6 +350,7 @@ impl RecordStore {
                     result.records_complete = Some(current.records_complete());
                     result.missing_records = Some(current.missing_records);
                     result.validation_complete = current.validation_complete();
+                    result.validation = current.validation;
                     if let Some(payload) = current.payloads {
                         result.payloads_complete = Some(payload.complete);
                         result.missing_payloads = payload.missing;
@@ -390,10 +392,12 @@ impl RecordStore {
             && version >= SCHEMA_VERSION
             && Instant::now() < deadline
         {
-            result.validation_complete = validation_coverage::read_for_state(
+            if let Some(progress) = validation_coverage::read_for_state(
                 conn, &self.dir, &key, listed, deadline, "running",
-            )?
-            .and_then(|progress| progress.complete);
+            )? {
+                result.validation_complete = progress.complete;
+                result.validation = progress.counts;
+            }
         }
         Ok(result)
     }

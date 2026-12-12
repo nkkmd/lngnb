@@ -1541,6 +1541,7 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
             "records_complete",
             "payloads_complete",
             "validation_complete",
+            "validation",
             "missing_records",
             "missing_payloads",
         ] {

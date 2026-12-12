@@ -216,7 +216,7 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 
 `validation_coverage` は、集計の位置と `partial` / `current` / `stale` / `budget` を表示します。根拠ファイルの変更や予算到達で現在の検査を確かめられない場合は未判定です。集計後に必要Recordの欠落や保留が残る場合は検査未完了となり、有効・不正・保留の内訳を表示します。確定評価の世代、保存入力や一覧が切り替わると集計を再開します。初回保存で旧形式をschema 48へ更新します。
 
-稼働中の一覧観測は `admin source-status-live` で照会できます。引数は `source-status` と同じです。明示した同期元・Knowledge・Genesis・scope・modeについて、確定一覧の有無と件数、最後の照合成功、直近試行、鮮度を返します。同じ範囲のRecord・Blob・依存評価も、予算内で確認できた値を返します。専用の `admin-source-status.sock` でデータ領域の所有者またはrootを認証し、稼働中の同じwriterで記録済みの観測を読みます。照会の処理予算は最大200ミリ秒です。古い受理側や停止中の領域で専用socketに接続できない場合は終了1です。通常の停止中照会には `source-status` を使用します。
+稼働中の一覧観測は `admin source-status-live` で照会できます。引数は `source-status` と同じです。明示した同期元・Knowledge・Genesis・scope・modeについて、確定一覧の有無と件数、最後の照合成功、直近試行、鮮度を返します。同じ範囲のRecord・Blob・依存評価も、予算内で確認できた値を返します。依存評価には有効・不正・保留の内訳を含みます。専用の `admin-source-status.sock` でデータ領域の所有者またはrootを認証し、稼働中の同じwriterで記録済みの観測を読みます。照会の処理予算は最大200ミリ秒です。古い受理側や停止中の領域で専用socketに接続できない場合は終了1です。通常の停止中照会には `source-status` を使用します。
 
 稼働中に直接読む上限は128 ID・RecordとBlob各1 MiBです。集計済みの結果は、一覧・入力世代・評価世代・根拠ファイルが現在も一致する場合に参照します。判定できない項目は `null`、本文を要求しないmodeは `not_requested` です。集計中に保存読取りの異常を検出した場合は `coverage_unavailable` を返します。所要時間は処理境界の予算で、OSのI/O待ちを強制中断するものではありません。
 

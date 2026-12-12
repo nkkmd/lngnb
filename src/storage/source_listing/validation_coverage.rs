@@ -540,5 +540,27 @@ mod tests {
         assert_eq!(resumed.complete, Some(true));
         let counts = resumed.counts.unwrap();
         assert_eq!((counts.valid, counts.invalid, counts.pending), (1, 1, 0));
+
+        let mut writer = RecordStore::open(&path, Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        for limit in [Limits::default().scan_records, 0] {
+            writer.store.limits.scan_records = limit;
+            let runtime = writer
+                .store
+                .observe_runtime_coverage(
+                    &name,
+                    selection,
+                    ids.len(),
+                    Instant::now() + Timeouts::default().total,
+                )
+                .unwrap();
+            assert_eq!(runtime.records_complete, (limit > 0).then_some(true));
+            assert_eq!(runtime.validation_complete, Some(true));
+            let counts = runtime.validation.unwrap();
+            assert_eq!((counts.valid, counts.invalid, counts.pending), (1, 1, 0));
+        }
+        writer.finish().unwrap();
     }
 }

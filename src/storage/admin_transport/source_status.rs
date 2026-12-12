@@ -153,6 +153,9 @@ impl Listener {
             } else {
                 serde_json::json!(coverage.as_ref().and_then(|c| c.payloads_complete))
             };
+            let validation = coverage.as_ref().and_then(|value| value.validation).map(|counts| {
+                serde_json::json!({"valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending})
+            });
             serde_json::json!({
                 "outcome":"source_status_live",
                 "name":name.as_str(),
@@ -166,6 +169,7 @@ impl Listener {
                 "records_complete":coverage.as_ref().and_then(|c| c.records_complete),
                 "payloads_complete":payloads,
                 "validation_complete":coverage.as_ref().and_then(|c| c.validation_complete),
+                "validation":validation,
                 "missing_records":coverage.as_ref().and_then(|c| c.missing_records),
                 "missing_payloads":coverage.as_ref().and_then(|c| c.missing_payloads),
                 "freshness":{
