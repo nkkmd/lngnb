@@ -220,7 +220,7 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 
 一般の `resolve` へ一覧の照合完了と鮮度を表示するには、停止中に `admin source-freshness-allow --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public --mode with_payloads` を実行します。公開区分は `public` または `untrusted`、modeは `metadata` または `with_payloads` を明示します。現在その公開経路で閲覧可能な同じKnowledge・Genesisに限り、同期元に割り当てた不透明IDと最後の一覧照合成功・直近試行・24時間基準の鮮度を表示します。同じ同期元の別modeは別許可です。公開応答には登録名・URL・失敗理由を出しません。同じ引数で `source-freshness-revoke` を実行すると許可を取り消します。この許可は同期開始・pin採用・Record公開の許可から独立します。
 
-許可した範囲では、照合済み一覧のRecord・Genesis・必要親を、同じ公開区分の確定済み評価から確認します。公開用の確認は一範囲128件までです。公開できない依存や未取得の依存があれば、区別せず完了欄とRecord欠落数を `null` にします。本文は `with_payloads` の一覧に載った公開Revisionを対象とし、確認済みの欠落は同じBlobを重複計上しません。本文の状態を全件確認できないときは欠落数を `null` にします。
+許可した範囲では、照合済み一覧のRecord・Genesis・必要親を、同じ公開区分の確定済み評価から確認します。一範囲の処理予算は掲載ID 10,000件で、Record保持と検査完了の確認ではGenesisと必要親も含めて重複なしで10,000件まで扱います。掲載IDが予算を超えた場合は保持・検査・本文を未判定とし、親探索だけが予算を超えた場合はRecord保持と検査を未判定とします。公開できない依存や未取得の依存があれば、区別せず完了欄とRecord欠落数を `null` にします。本文は `with_payloads` の一覧に載った公開Revisionを対象とし、確認済みの欠落は同じBlobを重複計上しません。本文の状態を全件確認できないときは欠落数を `null` にします。
 
 稼働中に直接読む上限は128 ID・RecordとBlob各1 MiBです。集計済みの結果は、一覧・入力世代・評価世代・根拠ファイルが現在も一致する場合に参照します。判定できない項目は `null`、本文を要求しないmodeは `not_requested` です。集計中に保存読取りの異常を検出した場合は `coverage_unavailable` を返します。所要時間は処理境界の予算で、OSのI/O待ちを強制中断するものではありません。
 
