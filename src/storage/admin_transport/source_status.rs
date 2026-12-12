@@ -121,7 +121,7 @@ impl Listener {
             .elapsed
             .min(deadline.saturating_duration_since(Instant::now()));
         let observation = crate::storage::sql_inspection::run(&store.conn, budget, || {
-            store.observe_source_listing(&name, selection, seconds)
+            writer.observe_source_listing(&name, selection, seconds)
         })
         .map_err(|_| Error::SessionFailed)?;
         let body = if let Some(listing) = observation {

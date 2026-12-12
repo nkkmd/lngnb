@@ -1,7 +1,7 @@
 //! 一覧照合の成功観測と直近試行を、同じ登録済み範囲ごとに管理する。
 
 use super::*;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(in crate::storage) const OBSERVATION_SCHEMA: &str = "
 CREATE TABLE replication_listing_observations (
@@ -134,6 +134,28 @@ struct Attempt {
 
 pub const DEFAULT_FRESHNESS_SECONDS: u64 = 24 * 60 * 60;
 
+/// 稼働開始時のUTCを起点に、同じ稼働中の経過を単調時計で測る。
+pub(in crate::storage) struct FreshnessClock {
+    epoch: Option<Duration>,
+    start: Instant,
+}
+
+impl FreshnessClock {
+    pub(in crate::storage) fn start() -> Self {
+        Self {
+            epoch: SystemTime::now().duration_since(UNIX_EPOCH).ok(),
+            start: Instant::now(),
+        }
+    }
+
+    fn checked_epoch(&self, wall: i64, elapsed: Duration) -> Option<i64> {
+        let estimate = self.epoch?.checked_add(elapsed)?;
+        let seconds = i64::try_from(estimate.as_secs()).ok()?;
+        // SQLiteとRustのサンプルは同時ではなく、観測時刻は秒に丸める。
+        (wall.abs_diff(seconds) <= 1).then_some(seconds)
+    }
+}
+
 impl RecordStore {
     /// 確定一覧の観測と直近の照合試行を、停止中の読取りだけで確認する。
     pub fn read_source_discovery_status(
@@ -148,7 +170,7 @@ impl RecordStore {
                 return Ok(None);
             }
             let key = ScopeKey::load(conn, name, selection)?;
-            let listing = read_listing(conn, &key, version, threshold_seconds)?;
+            let listing = read_listing(conn, &key, version, threshold_seconds, None)?;
             let listed_count = listing.listed_count;
             let deadline = Instant::now() + Timeouts::default().total;
             let payload_coverage = match listed_count {
@@ -227,8 +249,10 @@ fn read_listing(
     key: &ScopeKey,
     version: i64,
     threshold_seconds: u64,
+    running_clock: Option<&FreshnessClock>,
 ) -> Result<ListingObservation> {
     let now = clock(conn)?;
+    let running_clock = running_clock.map(|clock| (clock, clock.start.elapsed()));
     let attempt =
         if version < LISTING_OBSERVATION_SCHEMA_VERSION {
             None
@@ -251,7 +275,7 @@ fn read_listing(
     } else {
         let [source, profile, knowledge, genesis, scope, mode] = key.params();
         conn.query_row(
-            "SELECT observed_at,length(record_ids),unixepoch(?7)-unixepoch(observed_at)
+            "SELECT observed_at,length(record_ids),unixepoch(?7),unixepoch(observed_at)
              FROM replication_listings
              WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
              AND scope=?5 AND mode=?6",
@@ -261,6 +285,7 @@ fn read_listing(
                     row.get::<_, String>(0)?,
                     row.get::<_, usize>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
                 ))
             },
         )
@@ -268,17 +293,23 @@ fn read_listing(
     };
     let (last_success_at, listed_count, age_seconds, assessment) = match complete {
         None => (None, None, None, "unobserved"),
-        Some((time, len, age)) => {
+        Some((time, len, wall, observed)) => {
             if len % 32 != 0 || len > 32 * MAX_RETAINED_IDS {
                 return Err(StorageError::Corrupt);
             }
             let uncertain = now < time || attempt.as_ref().is_some_and(|a| now < a.floor);
-            let (age, assessment) = if uncertain || age < 0 {
-                (None, "time_uncertain")
-            } else if age as u64 >= threshold_seconds {
-                (Some(age as u64), "recheck_recommended")
-            } else {
-                (Some(age as u64), "within_threshold")
+            let current = match running_clock {
+                Some((clock, elapsed)) => clock.checked_epoch(wall, elapsed),
+                None => Some(wall),
+            };
+            let age = current
+                .filter(|_| !uncertain)
+                .and_then(|epoch| epoch.checked_sub(observed))
+                .and_then(|elapsed| u64::try_from(elapsed).ok());
+            let assessment = match age {
+                None => "time_uncertain",
+                Some(age) if age >= threshold_seconds => "recheck_recommended",
+                Some(_) => "within_threshold",
             };
             (Some(time), Some(len / 32), age, assessment)
         }
@@ -297,20 +328,27 @@ fn read_listing(
     })
 }
 
-impl RecordStore {
+impl RecordWriter {
     pub(in crate::storage) fn observe_source_listing(
         &self,
         name: &SourceName,
         selection: Selection,
         threshold_seconds: u64,
     ) -> Result<Option<ListingObservation>> {
-        let conn = &self.conn;
+        let conn = &self.store.conn;
         let version = source_registry::schema_version(conn)?;
         if version < REGISTRY_SCHEMA_VERSION || source_registry::load(conn, name)?.is_none() {
             return Ok(None);
         }
         let key = ScopeKey::load(conn, name, selection)?;
-        read_listing(conn, &key, version, threshold_seconds).map(Some)
+        read_listing(
+            conn,
+            &key,
+            version,
+            threshold_seconds,
+            Some(&self.freshness_clock),
+        )
+        .map(Some)
     }
 }
 
@@ -400,5 +438,27 @@ impl RecordStore {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_freshness_uses_elapsed_time_and_checks_utc() {
+        let start = Instant::now();
+        let clock = FreshnessClock {
+            epoch: Some(Duration::from_millis(100_750)),
+            start,
+        };
+        let elapsed = Duration::from_millis(9_500);
+        assert_eq!(clock.checked_epoch(110, elapsed), Some(110));
+        assert_eq!(clock.checked_epoch(109, elapsed), Some(110));
+        assert_eq!(clock.checked_epoch(111, elapsed), Some(110));
+        assert_eq!(clock.checked_epoch(105, elapsed), None);
+        assert_eq!(clock.checked_epoch(160, elapsed), None);
+        let unknown = FreshnessClock { epoch: None, start };
+        assert_eq!(unknown.checked_epoch(110, elapsed), None);
     }
 }
