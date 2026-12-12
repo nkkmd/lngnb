@@ -1449,7 +1449,11 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
         write!(client, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
         let mut response = Vec::new();
         client.read_to_end(&mut response).unwrap();
-        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(
+            response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "{path}: {}",
+            String::from_utf8_lossy(response.split(|&byte| byte == b'\r').next().unwrap())
+        );
         let body = response
             .windows(4)
             .position(|bytes| bytes == b"\r\n\r\n")
@@ -1617,9 +1621,7 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
     assert!(observed_scope["missing_records"].is_null());
     let verification: serde_json::Value = serde_json::from_slice(&request(
         address,
-        &format!(
-            "/v1/records/{child_id}/verification?knowledge_id={knowledge}&genesis_id={genesis_id}"
-        ),
+        &format!("/v1/records/{child_id}/verification?genesis_id={genesis_id}"),
     ))
     .unwrap();
     assert_eq!(verification["local_state"], exposed["local_state"]);
