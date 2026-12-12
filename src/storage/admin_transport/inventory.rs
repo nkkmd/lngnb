@@ -66,11 +66,11 @@ pub struct AdminSocketPathInventory {
     pub directory_device: u64,
     pub directory_inode: u64,
     pub owner_uid: u32,
-    /// Record/RuntimeStatus/EvaluationStatus/Configurationの固定順。
-    pub entries: [AdminSocketPathEntry; 4],
+    /// Record/RuntimeStatus/EvaluationStatus/Configuration/SourceStatusの固定順。
+    pub entries: [AdminSocketPathEntry; 5],
 }
 impl RecordStore {
-    /// 同じ排他とdirectory fdに束縛して、固定4名をNOFOLLOWで2回観測する。
+    /// 同じ排他とdirectory fdに束縛して、固定5名をNOFOLLOWで2回観測する。
     /// 一致した観測だけを返す。OS namespaceの原子的snapshotや不使用の証明ではない。
     /// payload/SQL/接続/要求送信/作成/削除/採用・writer/finish/手動待ち解除なし。
     /// elapsedは処理境界の予算で、lstat等のOS I/Oを強制中断しない。
@@ -97,8 +97,14 @@ impl RecordStore {
             check()?;
             check_area(&self.dir)?;
             let directory = std::fs::metadata(anchored(&self.dir, "."))?;
-            let mut entries = Vec::with_capacity(4);
-            for name in [NAME, status::NAME, evaluation::NAME, configuration::NAME] {
+            let mut entries = Vec::with_capacity(5);
+            for name in [
+                NAME,
+                status::NAME,
+                evaluation::NAME,
+                configuration::NAME,
+                source_status::NAME,
+            ] {
                 check()?;
                 let observed = match std::fs::symlink_metadata(anchored(&self.dir, name)) {
                     Ok(m) => Some(SocketPathMetadata::from_metadata(&m)),
@@ -220,7 +226,8 @@ mod tests {
                 "admin.sock",
                 "admin-status.sock",
                 "admin-evaluate.sock",
-                "admin-config.sock"
+                "admin-config.sock",
+                "admin-source-status.sock"
             ]
         );
         assert!(empty.entries.iter().all(|e| e.observed.is_none()));
@@ -269,7 +276,10 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
         let result = store.admin_socket_inventory(ELAPSED).unwrap();
         assert_eq!(
-            result.entries.each_ref().map(|e| e.observed.unwrap().kind),
+            result.entries[..4]
+                .iter()
+                .map(|e| e.observed.unwrap().kind)
+                .collect::<Vec<_>>(),
             [
                 SocketPathKind::RegularFile,
                 SocketPathKind::Symlink,
@@ -277,6 +287,7 @@ mod tests {
                 SocketPathKind::Socket
             ]
         );
+        assert!(result.entries[4].observed.is_none());
         assert_eq!(result.entries[0].observed.unwrap().links, 2);
         assert_eq!(result.entries[3].observed.unwrap().mode, 0o666);
         assert_eq!(fs::read(&original).unwrap(), b"PRIVATE CONTENT");

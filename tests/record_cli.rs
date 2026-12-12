@@ -1529,11 +1529,33 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
         assert_eq!(complete["payloads_complete"], true);
         assert_eq!(complete["validation_complete"], true);
         let (mut restarted, address) = serve(temp);
+        let live = source(temp, "source-status-live", &status_args);
+        assert_eq!(live["listing_complete"], complete["listing_complete"]);
+        assert_eq!(live["listed_count"], complete["listed_count"]);
+        assert_eq!(
+            live["freshness"]["last_success_at"],
+            complete["freshness"]["last_success_at"]
+        );
+        assert_eq!(live["freshness"]["last_attempt_result"], "success");
+        let dir = fs::File::open(temp.data()).unwrap();
+        let path = PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&dir)
+        ))
+        .join("admin-source-status.sock");
+        let mut malformed = std::os::unix::net::UnixStream::connect(path).unwrap();
+        malformed.write_all(b"LNS\x01\0\0\0\0").unwrap();
+        drop(malformed);
+        assert_eq!(
+            source(temp, "source-status-live", &status_args)["listed_count"],
+            complete["listed_count"]
+        );
         let after = links(address, parent_id, "cited-by");
         assert_eq!(after["count"], cited_by["count"]);
         assert_eq!(after["items"], cited_by["items"]);
         restarted.signal("-TERM");
         assert!(restarted.wait().success());
+        assert!(!temp.data().join("admin-source-status.sock").exists());
     }
 }
 
@@ -6280,7 +6302,7 @@ fn socket_inventory_cli_observes_without_contact_or_repair_and_preserves_wait() 
         let empty = socket_inventory_command(&temp.data()).output().unwrap();
         assert!(empty.status.success(), "{:?}", empty.stderr);
         let text = String::from_utf8(empty.stdout).unwrap();
-        assert_eq!(text.matches(".observed: absent\n").count(), 4);
+        assert_eq!(text.matches(".observed: absent\n").count(), 5);
         let dir = fs::File::open(temp.data()).unwrap();
         let anchored = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let listener = UnixListener::bind(anchored.join("admin.sock")).unwrap();

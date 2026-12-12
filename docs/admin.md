@@ -216,6 +216,8 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 
 `validation_coverage` は、集計の位置と `partial` / `current` / `stale` / `budget` を表示します。根拠ファイルの変更や予算到達で現在の検査を確かめられない場合は未判定です。集計後に必要Recordの欠落や保留が残る場合は検査未完了となり、有効・不正・保留の内訳を表示します。確定評価の世代、保存入力や一覧が切り替わると集計を再開します。初回保存で旧形式をschema 48へ更新します。
 
+稼働中の一覧観測は `admin source-status-live` で照会できます。引数は `source-status` と同じです。明示した同期元・Knowledge・Genesis・scope・modeについて、確定一覧の有無と件数、最後の照合成功、直近試行、鮮度を返します。停止中の各保持・評価の集計結果とは別の診断です。専用の `admin-source-status.sock` でデータ領域の所有者またはrootを認証し、稼働中の同じwriterで記録済みの観測を読みます。照会の処理予算は最大200ミリ秒です。古い受理側や停止中の領域で専用socketに接続できない場合は終了1です。通常の停止中照会には `source-status` を使用します。
+
 ## Restricted投稿トークンの管理
 
 停止中の既存領域で、全起動検査と排他取得を経て投稿資格を変更します。
@@ -436,7 +438,7 @@ SQL予算超過は破損・署名不正とはせず、受付/成功表示を止�
 
 保持実体の欠損/破損/途中/孤立、予算超過、検査/認証/応答失敗では部分集計を返さず、受理側は正常終了を禁止して保全停止（終了3）します。検出結果を管理履歴へ確定したことは意味せず、稼働中印と残存socketを保持して停止中診断・所定の復旧確認へ進みます。clientは取得/照合/出力失敗を終了1、引数不正を2とし、保存要求・自動再送・DB直接読込み・socket削除・手動待ち解除は行いません。遅延やclient取消しでも保全停止する可能性があります。成功後も保存内容は変化し得るため、全資料の恒久的な健全性や公開資格の証明にはしません。
 
-`admin serve`は評価socketも同じ排他の存続中だけ保持し、Record・実行時診断・評価診断を直列化します。正常終了では四つの自分のsocketを同一性確認して整理・fsyncした後、別操作のwriter.finishへ進みます。既存評価socket名・差替えは自動採用/削除せず、失敗時には全残存物を保全してください。
+`admin serve`は評価socketも同じ排他の存続中だけ保持し、Record・実行時診断・評価診断を直列化します。正常終了では五つの自分のsocketを同一性確認して整理・fsyncした後、別操作のwriter.finishへ進みます。既存評価socket名・差替えは自動採用/削除せず、失敗時には全残存物を保全してください。
 
 ## socket属性の観測
 
@@ -446,9 +448,9 @@ SQL予算超過は破損・署名不正とはせず、受付/成功表示を止�
 ./target/release/lngnb admin socket-inventory --data-dir /path/to/existing-data
 ```
 
-同じ排他・directory fdの下で`admin.sock`、`admin-status.sock`、`admin-evaluate.sock`、`admin-config.sock`を二度NOFOLLOWで観測し、一致した種類・dev/inode・所有者・権限・link数・長さ/変更時刻だけを表示します。不在はその観測だけの情報で、metadataから利用中/不使用・残存元・削除資格は判定できません。通常file・symlink等も追跡/修正せず、内容は読みません。接続・要求送信・採用・削除・writer/finish・手動待ち解除は行いません。
+同じ排他・directory fdの下で`admin.sock`、`admin-status.sock`、`admin-evaluate.sock`、`admin-config.sock`、`admin-source-status.sock`を二度NOFOLLOWで観測し、一致した種類・dev/inode・所有者・権限・link数・長さ/変更時刻だけを表示します。不在はその観測だけの情報で、metadataから利用中/不使用・残存元・削除資格は判定できません。通常file・symlink等も追跡/修正せず、内容は読みません。接続・要求送信・採用・削除・writer/finish・手動待ち解除は行いません。
 
-明示領域が必須で、不正/重複/余分な引数は接触前に終了2。排他競合・領域検査失敗・観測不一致・予算不足は部分結果を出さず終了1、IPCへ切り替えません。観測は固定12回のmetadata取得と処理境界の30秒予算で、既存openのRecord/Blob/SQL検査予算とは別です。OS I/O強制中断や原子的namespace snapshot、返却後の不変は保証しません。表示まで排他を保持し、write/flush失敗も終了1で観測失敗と区別します。
+明示領域が必須で、不正/重複/余分な引数は接触前に終了2。排他競合・領域検査失敗・観測不一致・予算不足は部分結果を出さず終了1、IPCへ切り替えません。観測は固定14回のmetadata取得と処理境界の30秒予算で、既存openのRecord/Blob/SQL検査予算とは別です。OS I/O強制中断や原子的namespace snapshot、返却後の不変は保証しません。表示まで排他を保持し、write/flush失敗も終了1で観測失敗と区別します。
 
 既存openは保持本文の異常等で停止印/履歴を記録し、SQLite WAL/SHMのI/Oもあり得ます。全fileの物理的不変や、表示したstartup_stateによる全起動検査完了・正常停止・公開・復旧完了は保証しません。元socketの明示整理と、鍵残存物整理・鍵領域の停止解除・安全な置換のCLIは未実装です。
 

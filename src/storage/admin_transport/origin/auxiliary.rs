@@ -19,7 +19,7 @@ impl Auxiliary {
 pub(super) fn known_name(name: &str) -> bool {
     matches!(
         name,
-        NAME | status::NAME | evaluation::NAME | configuration::NAME
+        NAME | status::NAME | evaluation::NAME | configuration::NAME | source_status::NAME
     )
 }
 
@@ -95,6 +95,7 @@ impl Listener {
             status::NAME => &self.status,
             evaluation::NAME => &self.evaluation,
             configuration::NAME => &self.configuration,
+            source_status::NAME => &self.source_status,
             _ => return Err(SocketOriginError::Mismatch),
         }
         .as_ref()

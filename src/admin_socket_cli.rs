@@ -27,8 +27,11 @@ fn report(
         StartupState::InspectionPending => "inspection_pending",
     };
     let mut text = format!(
-        "固定管理socket名の属性観測（不使用・元socket・削除可否の判定ではありません）。\nstartup_state: {state}\ndirectory_device: {}\ndirectory_inode: {}\nowner_uid: {}\nentries: 4\n",
-        inventory.directory_device, inventory.directory_inode, inventory.owner_uid
+        "固定管理socket名の属性観測（不使用・元socket・削除可否の判定ではありません）。\nstartup_state: {state}\ndirectory_device: {}\ndirectory_inode: {}\nowner_uid: {}\nentries: {}\n",
+        inventory.directory_device,
+        inventory.directory_inode,
+        inventory.owner_uid,
+        inventory.entries.len()
     );
     for (n, entry) in inventory.entries.iter().enumerate() {
         writeln!(text, "entry[{n}].name: {}", entry.name).expect("String write");
@@ -89,6 +92,7 @@ mod tests {
                 "admin-status.sock",
                 "admin-evaluate.sock",
                 "admin-config.sock",
+                "admin-source-status.sock",
             ]
             .map(
                 |name| lngnb::storage::admin_transport::AdminSocketPathEntry {

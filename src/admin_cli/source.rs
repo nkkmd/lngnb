@@ -23,6 +23,7 @@ pub(super) enum Action {
     PayloadCoverageStep(SourceName, listing::Selection, usize),
     ValidationCoverageStep(SourceName, listing::Selection, usize),
     Status(SourceName, listing::Selection, u64),
+    LiveStatus(SourceName, listing::Selection, u64),
     Contact {
         name: SourceName,
         ca: Option<PathBuf>,
@@ -63,7 +64,8 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let coverage = command == "source-record-coverage-step";
     let payload_coverage = command == "source-payload-coverage-step";
     let validation_coverage = command == "source-validation-coverage-step";
-    let status = command == "source-status";
+    let live_status = command == "source-status-live";
+    let status = live_status || command == "source-status";
     let contact = records
         || fetch
         || next
@@ -248,6 +250,12 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             selection()?,
             queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
         )
+    } else if live_status {
+        Action::LiveStatus(
+            name,
+            selection()?,
+            freshness.unwrap_or(DEFAULT_FRESHNESS_SECONDS),
+        )
     } else if status {
         Action::Status(
             name,
@@ -405,6 +413,20 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                     "valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending,
                 })),
             });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
+        Action::LiveStatus(name, selection, threshold) => {
+            let report = lngnb::storage::admin_transport::client::source_status(
+                path,
+                &name,
+                selection,
+                threshold,
+                std::time::Duration::from_secs(30),
+            )
+            .map_err(|_| Error::Status)?
+            .ok_or(Error::SourceMissing)?;
             return writeln!(output, "{report}")
                 .and_then(|()| output.flush())
                 .map_err(|_| Error::SourceOutput);
