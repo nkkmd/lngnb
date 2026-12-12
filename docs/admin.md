@@ -218,6 +218,8 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 
 稼働中の一覧観測は `admin source-status-live` で照会できます。引数は `source-status` と同じです。明示した同期元・Knowledge・Genesis・scope・modeについて、確定一覧の有無と件数、最後の照合成功、直近試行、鮮度を返します。同じ範囲のRecord・Blob・依存評価も、予算内で確認できた値を返します。依存評価には有効・不正・保留の内訳を含みます。稼働中の経過は起動時のUTCと単調時計から求め、UTCとの整合を確認できない場合は `time_uncertain` を返します。専用の `admin-source-status.sock` でデータ領域の所有者またはrootを認証し、稼働中の同じwriterで記録済みの観測を読みます。照会の処理予算は最大200ミリ秒です。古い受理側や停止中の領域で専用socketに接続できない場合は終了1です。通常の停止中照会には `source-status` を使用します。
 
+一般の `resolve` へ一覧の照合完了と鮮度を表示するには、停止中に `admin source-freshness-allow --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public --mode with_payloads` を実行します。公開区分は `public` または `untrusted`、modeは `metadata` または `with_payloads` を明示します。現在その公開経路で閲覧可能な同じKnowledge・Genesisに限り、同期元に割り当てた不透明IDと最後の一覧照合成功・直近試行・24時間基準の鮮度を表示します。同じ同期元の別modeは別許可です。公開応答には登録名・URL・失敗理由を出しません。同じ引数で `source-freshness-revoke` を実行すると許可を取り消します。この許可は同期開始・pin採用・Record公開の許可から独立します。
+
 稼働中に直接読む上限は128 ID・RecordとBlob各1 MiBです。集計済みの結果は、一覧・入力世代・評価世代・根拠ファイルが現在も一致する場合に参照します。判定できない項目は `null`、本文を要求しないmodeは `not_requested` です。集計中に保存読取りの異常を検出した場合は `coverage_unavailable` を返します。所要時間は処理境界の予算で、OSのI/O待ちを強制中断するものではありません。
 
 

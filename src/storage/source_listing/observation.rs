@@ -46,6 +46,7 @@ pub struct DiscoveryStatus {
 pub(super) fn start(conn: &mut Connection, key: &ScopeKey, version: i64) -> Result<()> {
     let tx = conn.transaction()?;
     prepare_schema(&tx, version)?;
+    let before = public_observation::facts(&tx, key)?;
     let now = clock(&tx)?;
     let [source, profile, knowledge, genesis, scope, mode] = key.params();
     let changed = tx.execute(
@@ -73,6 +74,7 @@ pub(super) fn start(conn: &mut Connection, key: &ScopeKey, version: i64) -> Resu
     if changed != 1 {
         return Err(StorageError::BudgetExceeded);
     }
+    public_observation::refresh_generation(&tx, key, before)?;
     tx.commit()?;
     Ok(())
 }
@@ -87,14 +89,15 @@ pub(super) fn prepare_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
 }
 
 pub(super) fn finish(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     key: &ScopeKey,
     result: &str,
     reason: Option<&str>,
+    previous: Option<public_observation::Facts>,
 ) -> Result<()> {
-    let now = clock(conn)?;
+    let now = clock(tx)?;
     let [source, profile, knowledge, genesis, scope, mode] = key.params();
-    let changed = conn.execute(
+    let changed = tx.execute(
         "UPDATE replication_listing_observations SET clock_floor=max(clock_floor,?7),
              result=?8,reason=?9
          WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
@@ -106,10 +109,10 @@ pub(super) fn finish(
     if changed != 1 {
         return Err(StorageError::Corrupt);
     }
-    Ok(())
+    public_observation::refresh_generation(tx, key, previous)
 }
 
-pub(super) fn fail(conn: &Connection, key: &ScopeKey, error: &ListingRunError) -> Result<()> {
+pub(super) fn fail(conn: &mut Connection, key: &ScopeKey, error: &ListingRunError) -> Result<()> {
     let status;
     let reason = match error {
         ListingRunError::Remote(info::Error::Transport(_)) => "transport",
@@ -122,7 +125,11 @@ pub(super) fn fail(conn: &Connection, key: &ScopeKey, error: &ListingRunError) -
         ListingRunError::Remote(info::Error::Malformed) => "malformed_response",
         ListingRunError::Storage(_) => "storage",
     };
-    finish(conn, key, "failure", Some(reason))
+    let tx = conn.transaction()?;
+    let before = public_observation::facts(&tx, key)?;
+    finish(&tx, key, "failure", Some(reason), before)?;
+    tx.commit()?;
+    Ok(())
 }
 
 struct Attempt {
@@ -183,7 +190,7 @@ impl RecordStore {
                 _ => None,
             };
             let validation_coverage = match listed_count {
-                Some(count) if version >= SCHEMA_VERSION => {
+                Some(count) if version >= VALIDATION_COVERAGE_SCHEMA_VERSION => {
                     validation_coverage::read(conn, directory, &key, count, deadline)?
                 }
                 _ => None,
@@ -244,7 +251,7 @@ impl RecordStore {
     }
 }
 
-fn read_listing(
+pub(super) fn read_listing(
     conn: &Connection,
     key: &ScopeKey,
     version: i64,
@@ -427,7 +434,7 @@ impl RecordStore {
             }
         }
         if result.validation_complete.is_none()
-            && version >= SCHEMA_VERSION
+            && version >= VALIDATION_COVERAGE_SCHEMA_VERSION
             && Instant::now() < deadline
         {
             if let Some(progress) = validation_coverage::read_for_state(

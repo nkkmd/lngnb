@@ -24,6 +24,7 @@ pub(super) enum Action {
     ValidationCoverageStep(SourceName, listing::Selection, usize),
     Status(SourceName, listing::Selection, u64),
     LiveStatus(SourceName, listing::Selection, u64),
+    FreshnessDisclosure(SourceName, listing::Selection, bool),
     Contact {
         name: SourceName,
         ca: Option<PathBuf>,
@@ -66,6 +67,8 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let validation_coverage = command == "source-validation-coverage-step";
     let live_status = command == "source-status-live";
     let status = live_status || command == "source-status";
+    let allow_freshness = command == "source-freshness-allow";
+    let freshness_disclosure = allow_freshness || command == "source-freshness-revoke";
     let contact = records
         || fetch
         || next
@@ -81,6 +84,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         || blob
         || queue
         || status
+        || freshness_disclosure
         || coverage
         || payload_coverage
         || validation_coverage;
@@ -250,6 +254,11 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             selection()?,
             queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
         )
+    } else if freshness_disclosure {
+        if scope.is_none() || mode.is_none() {
+            return Err(usage());
+        }
+        Action::FreshnessDisclosure(name, selection()?, allow_freshness)
     } else if live_status {
         Action::LiveStatus(
             name,
@@ -412,6 +421,25 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "validation":progress.counts.map(|counts| serde_json::json!({
                     "valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending,
                 })),
+            });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
+        Action::FreshnessDisclosure(name, selection, allowed) => {
+            let changed =
+                RecordStore::set_source_freshness_disclosure(path, &name, selection, allowed)
+                    .map_err(Error::Source)?
+                    .ok_or(Error::SourceMissing)?;
+            let report = serde_json::json!({
+                "outcome":"source_freshness_disclosure",
+                "changed":changed,
+                "allowed":allowed,
+                "name":name.as_str(),
+                "knowledge_id":selection.knowledge.to_string(),
+                "genesis_record_id":selection.genesis.to_string(),
+                "scope":selection.scope.as_str(),
+                "mode":selection.mode.as_str(),
             });
             return writeln!(output, "{report}")
                 .and_then(|()| output.flush())
