@@ -1,8 +1,9 @@
-//! 明示許可した同期範囲だけの鮮度を、対応する開示用世代で案内する。
+//! 明示許可した同期範囲の完全性と鮮度を、対応する開示用世代で案内する。
 
 use super::*;
 
 const MAX_DISCLOSED_PER_SCOPE: usize = 32;
+const MAX_COVERAGE_RECORDS: usize = 128;
 pub(in crate::storage) const PUBLIC_OBSERVATION_SCHEMA: &str = "
 CREATE TABLE replication_public_sources (
  source_generation INTEGER PRIMARY KEY REFERENCES replication_sources(generation),
@@ -41,22 +42,134 @@ impl ScopeKey {
 }
 
 /// 時刻によって変化する鮮度評価と、公開しない失敗理由を世代の比較から外す。
-pub(super) type Facts = (Option<String>, Option<String>, Option<String>);
+#[derive(PartialEq, Eq)]
+pub(super) struct Facts {
+    last_success: Option<String>,
+    last_attempt: Option<String>,
+    result: Option<String>,
+    coverage: Coverage,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Coverage {
+    records_complete: Option<bool>,
+    payloads_complete: Option<bool>,
+    missing_payloads: Option<usize>,
+}
+
+fn disclosed_coverage(
+    conn: &Connection,
+    key: &ScopeKey,
+    listed_count: Option<usize>,
+) -> Result<Coverage> {
+    let Some(count) = listed_count.filter(|&count| count <= MAX_COVERAGE_RECORDS) else {
+        return Ok(Coverage::default());
+    };
+    let listed = complete_listing_ids(conn, key)?.ok_or(StorageError::Corrupt)?;
+    if listed.len() != count {
+        return Err(StorageError::Corrupt);
+    }
+    let mut pending = listed.clone();
+    let mut seen: HashSet<_> = listed.iter().copied().collect();
+    // 空一覧には依存がない。Revisionの起点は一覧に載らない場合も照合する。
+    if !listed.is_empty() && seen.insert(key.selection.genesis.bytes) {
+        pending.push(key.selection.genesis.bytes);
+    }
+    let mut public_record = conn.prepare_cached(
+        "SELECT d.visible_payload,e.payload_blob
+         FROM disclosure_records d JOIN evaluations e ON e.record_id=d.record_id
+         WHERE d.record_id=?1 AND d.knowledge_id=?2 AND d.genesis=?3 AND d.visible_scope=?4
+           AND e.validation='valid'",
+    )?;
+    let mut parents = conn.prepare_cached("SELECT parent FROM parent_edges WHERE child=?1")?;
+    let mut read_public = |id: [u8; 32]| {
+        public_record
+            .query_row(
+                params![
+                    id,
+                    key.selection.knowledge.bytes,
+                    key.selection.genesis.bytes,
+                    key.disclosure_scope(),
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<[u8; 32]>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+    };
+
+    // 本文は掲載Revisionだけを対象とし、必要親の本文は対象を広げない。
+    let mut coverage = Coverage::default();
+    if key.selection.mode == listing::Mode::WithPayloads {
+        let mut missing = HashSet::new();
+        let mut unknown = false;
+        for &id in &listed {
+            if id == key.selection.genesis.bytes {
+                continue;
+            }
+            match read_public(id)? {
+                Some((None, None)) => (),
+                Some((Some(state), Some(_))) if state == "verified" => (),
+                Some((Some(state), Some(blob))) if state == "missing" => {
+                    missing.insert(blob);
+                }
+                _ => unknown = true,
+            }
+        }
+        coverage.payloads_complete = match (missing.is_empty(), unknown) {
+            (false, _) => Some(false),
+            (true, false) => Some(true),
+            (true, true) => None,
+        };
+        coverage.missing_payloads = (!unknown).then_some(missing.len());
+    }
+
+    while let Some(id) = pending.pop() {
+        if seen.len() > MAX_COVERAGE_RECORDS || read_public(id)?.is_none() {
+            // 不在と非開示を区別せず、当該Recordの親や本文は調べない。
+            return Ok(coverage);
+        }
+        let mut rows = parents.query([id])?;
+        while let Some(row) = rows.next()? {
+            let parent = row.get(0)?;
+            if seen.insert(parent) {
+                if seen.len() > MAX_COVERAGE_RECORDS {
+                    return Ok(coverage);
+                }
+                pending.push(parent);
+            }
+        }
+    }
+    coverage.records_complete = Some(true);
+    Ok(coverage)
+}
 
 pub(super) fn facts(conn: &Connection, key: &ScopeKey) -> Result<Option<Facts>> {
     if source_registry::schema_version(conn)? < SCHEMA_VERSION {
         return Ok(None);
     }
-    Ok(conn.query_row(
-        "SELECT l.observed_at,o.last_attempt_at,o.result
+    let Some((last_success, last_attempt, result, listed_count)) = conn.query_row(
+        "SELECT l.observed_at,o.last_attempt_at,o.result,length(l.record_ids)/32
          FROM replication_public_scopes a
          LEFT JOIN replication_listings l USING(source_generation,profile,knowledge,genesis,scope,mode)
          LEFT JOIN replication_listing_observations o USING(source_generation,profile,knowledge,genesis,scope,mode)
          WHERE a.source_generation=?1 AND a.profile=?2 AND a.knowledge=?3
            AND a.genesis=?4 AND a.scope=?5 AND a.mode=?6",
         key.params(),
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional()?)
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get::<_, Option<usize>>(3)?)),
+    ).optional()? else {
+        return Ok(None);
+    };
+    Ok(Some(Facts {
+        last_success,
+        last_attempt,
+        result,
+        coverage: disclosed_coverage(conn, key, listed_count)?,
+    }))
 }
 
 pub(super) fn refresh_generation(
@@ -263,16 +376,21 @@ impl RecordWriter {
             freshness["last_attempt_result"] = observed.last_attempt_result.into();
             freshness["assessment"] = observed.assessment.into();
             completeness["listing_complete"] = observed.listed_count.is_some().into();
-            // 管理用集計は開示可能なRecordに限定した集計ではない。
-            completeness["records_complete"] = serde_json::Value::Null;
-            completeness["payloads_complete"] = if mode == listing::Mode::Metadata {
-                "not_requested".into()
+            let coverage = disclosed_coverage(tx, &key, observed.listed_count)?;
+            completeness["records_complete"] = coverage.records_complete.into();
+            // 開示済みで評価validのRecordと必要親だけを完了の根拠にする。
+            completeness["validation_complete"] = coverage.records_complete.into();
+            completeness["missing_records"] = coverage.records_complete.map(|_| "0").into();
+            if mode == listing::Mode::Metadata {
+                completeness["payloads_complete"] = "not_requested".into();
+                completeness["missing_payloads"] = serde_json::Value::Null;
             } else {
-                serde_json::Value::Null
-            };
-            completeness["validation_complete"] = serde_json::Value::Null;
-            completeness["missing_records"] = serde_json::Value::Null;
-            completeness["missing_payloads"] = serde_json::Value::Null;
+                completeness["payloads_complete"] = coverage.payloads_complete.into();
+                completeness["missing_payloads"] = coverage
+                    .missing_payloads
+                    .map(|count| count.to_string())
+                    .into();
+            }
             results.sources.push(freshness);
             results.scopes.push(completeness);
         }
@@ -284,7 +402,7 @@ impl RecordWriter {
 mod tests {
     use super::*;
     use crate::storage::{
-        evaluation::tests::rev,
+        evaluation::tests::{bytes, rev},
         tests::{Temp, fixture},
     };
 
@@ -302,7 +420,9 @@ mod tests {
             )
             .unwrap();
         let genesis = fixture();
-        let revision = rev(&[], 1, "public source freshness");
+        let body = bytes();
+        let parent = rev(&[], body.len() as u64, "necessary parent");
+        let revision = rev(&[parent.id()], body.len() as u64, "public source freshness");
         let selection = Selection {
             knowledge: revision.revision_references().unwrap().knowledge_id,
             genesis: genesis.id(),
@@ -314,7 +434,7 @@ mod tests {
             ..selection
         };
         let mut writer = store.begin().unwrap();
-        for record in [&genesis, &revision] {
+        for record in [&genesis, &parent, &revision] {
             writer.insert(record).unwrap();
         }
         writer.revalidate(Default::default()).unwrap();
@@ -432,5 +552,116 @@ mod tests {
         let sources = revoked["freshness"]["sources"].as_array().unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0]["mode"], "with_payloads");
+
+        let save_listing = |ids: &[Id]| {
+            let mut ids: Vec<_> = ids.iter().map(|id| id.bytes).collect();
+            ids.sort_unstable();
+            let mut store = RecordStore::open_locked(&path, Limits::default()).unwrap();
+            let key = ScopeKey::load(&store.conn, &name, payloads).unwrap();
+            let tx = store.conn.transaction().unwrap();
+            let before = facts(&tx, &key).unwrap();
+            let [source, profile, knowledge, genesis, scope, mode] = key.params();
+            tx.execute(
+                "INSERT INTO replication_listings
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'2099-12-11T00:00:00.000Z',
+                    '2026-12-11T00:00:00.000Z',?8)
+                 ON CONFLICT(source_generation,profile,knowledge,genesis,scope,mode)
+                 DO UPDATE SET record_ids=excluded.record_ids",
+                params![
+                    source,
+                    profile,
+                    knowledge,
+                    genesis,
+                    scope,
+                    mode,
+                    format!("st1_{}", "a".repeat(52)),
+                    ids.as_flattened(),
+                ],
+            )
+            .unwrap();
+            observation::finish(&tx, &key, "success", None, before).unwrap();
+            tx.commit().unwrap();
+        };
+        save_listing(&[revision.id()]);
+        let private_genesis = read();
+        let scope = &private_genesis["completeness"]["scopes"][0];
+        assert_eq!(scope["listing_complete"], true);
+        assert!(scope["records_complete"].is_null());
+        assert!(scope["validation_complete"].is_null());
+        assert_eq!(scope["payloads_complete"], false);
+        assert_eq!(scope["missing_payloads"], "1");
+
+        let mut writer = RecordStore::open(&path, Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        writer
+            .save_manual_publication_change(
+                genesis.id(),
+                ManualPublicationChange::ApprovePublic,
+                "allow genesis",
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        let private_parent = read();
+        let scope = &private_parent["completeness"]["scopes"][0];
+        assert!(scope["records_complete"].is_null());
+        assert!(scope["validation_complete"].is_null());
+        assert_eq!(scope["missing_payloads"], "1");
+
+        let mut writer = RecordStore::open(&path, Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        writer
+            .save_manual_publication_change(
+                parent.id(),
+                ManualPublicationChange::ApprovePublic,
+                "allow parent",
+            )
+            .unwrap();
+        writer
+            .put_blob(crate::id::blob_id(&body), &body[..])
+            .unwrap();
+        writer.revalidate(Default::default()).unwrap();
+        writer.finish().unwrap();
+        let complete = read();
+        let scope = &complete["completeness"]["scopes"][0];
+        assert_eq!(scope["records_complete"], true);
+        assert_eq!(scope["validation_complete"], true);
+        assert_eq!(scope["payloads_complete"], true);
+        assert_eq!(scope["missing_records"], "0");
+        assert_eq!(scope["missing_payloads"], "0");
+
+        // 同じ観測時刻でも公開結果が変わる一覧差替えは開示用世代を進める。
+        let private = rev(&[], body.len() as u64, "undisclosed entry");
+        save_listing(&[private.id()]);
+        let absent = read();
+        assert_ne!(absent["local_state"], complete["local_state"]);
+        assert_eq!(absent["freshness"], complete["freshness"]);
+        let scope = &absent["completeness"]["scopes"][0];
+        assert!(scope["records_complete"].is_null());
+        assert!(scope["missing_records"].is_null());
+        let mut writer = RecordStore::open(&path, Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        writer.insert(&private).unwrap();
+        writer.revalidate(Default::default()).unwrap();
+        writer.finish().unwrap();
+        let undisclosed = read();
+        assert_eq!(undisclosed["completeness"], absent["completeness"]);
+        assert_eq!(undisclosed["local_state"], absent["local_state"]);
+
+        let over_limit: Vec<_> = (0..=MAX_COVERAGE_RECORDS)
+            .map(|i| Id {
+                kind: Kind::Record,
+                bytes: [i as u8; 32],
+            })
+            .collect();
+        save_listing(&over_limit);
+        let limited = read();
+        assert_eq!(limited["completeness"], absent["completeness"]);
+        assert_eq!(limited["local_state"], absent["local_state"]);
     }
 }
