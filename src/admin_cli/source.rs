@@ -606,6 +606,21 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 },
                 ScheduledListingOutcome::ParentsComplete => "parent_search_complete",
                 ScheduledListingOutcome::ParentsBlocked => "parent_search_blocked",
+                ScheduledListingOutcome::Payload(stored) => {
+                    report["blob_id"] = stored.id.to_string().into();
+                    report["byte_length"] = stored.byte_length.into();
+                    if stored.newly_retained {
+                        "payload_stored"
+                    } else {
+                        "payload_already_stored"
+                    }
+                }
+                ScheduledListingOutcome::PayloadBlocked(revision) => {
+                    report["record_id"] = revision.to_string().into();
+                    "payload_unavailable"
+                }
+                ScheduledListingOutcome::PayloadsComplete => "payloads_complete",
+                ScheduledListingOutcome::PayloadsBlocked => "payloads_blocked",
                 ScheduledListingOutcome::Listing(ListingOutcome::Complete(ids)) => {
                     report["listing_complete"] = true.into();
                     report["record_id_count"] = ids.len().into();

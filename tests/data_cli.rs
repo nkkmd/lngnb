@@ -627,10 +627,22 @@ fn scheduled_parent_step_advances_past_a_locally_held_record_in_another_scope() 
     run_scheduled_record_fixture(ScheduledFixture::WrongScope);
 }
 
+#[test]
+fn scheduled_payload_retries_then_reuses_the_verified_blob() {
+    run_scheduled_record_fixture(ScheduledFixture::Payload);
+}
+
+#[test]
+fn scheduled_payload_exhausts_the_listing_with_unavailable_blob() {
+    run_scheduled_record_fixture(ScheduledFixture::PayloadUnavailable);
+}
+
 enum ScheduledFixture {
     ListedGenesis,
     MissingGenesis,
     WrongScope,
+    Payload,
+    PayloadUnavailable,
 }
 
 fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
@@ -651,6 +663,15 @@ fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
     });
     let listed_id = listed.id();
     let fixture = fixture();
+    let body = unhex(fixture["blob_hex"].as_str().unwrap());
+    let blob_id = id::blob_id(&body);
+    let payload_unavailable = matches!(scenario, ScheduledFixture::PayloadUnavailable);
+    let with_payloads = payload_unavailable || matches!(scenario, ScheduledFixture::Payload);
+    let mode = if with_payloads {
+        "with_payloads"
+    } else {
+        "metadata"
+    };
     let knowledge = if wrong_scope {
         let mut writer = RecordStore::open(&data, Limits::default())
             .unwrap()
@@ -663,10 +684,11 @@ fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
         Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap()
     };
     let target = format!(
-        "/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode=metadata&page_size=100"
+        "/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode={mode}&page_size=100"
     );
     let record_target = format!("/v1/records/{listed_id}?scope=public&genesis_id={genesis_id}");
     let parent_target = format!("/v1/records/{genesis_id}?scope=public&genesis_id={genesis_id}");
+    let blob_target = format!("/v1/blobs/{blob_id}?scope=public&genesis_id={genesis_id}");
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let peer = listener.local_addr().unwrap();
     success(source_cli(
@@ -687,7 +709,7 @@ fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
         "--scope",
         "public",
         "--mode",
-        "metadata",
+        mode,
     ];
     let enable = [&args[..], &["--interval-seconds", "3600"]].concat();
     success(source_cli(&data, "source-schedule-enable", &enable));
@@ -726,7 +748,7 @@ fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
             serde_json::json!({
                 "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
                 "knowledge_id":knowledge.to_string(),"genesis_record_id":genesis_id.to_string(),
-                "scope":"public","mode":"metadata","snapshot_id":format!("st1_{}", "a".repeat(52)),
+                "scope":"public","mode":mode,"snapshot_id":format!("st1_{}", "a".repeat(52)),
                 "expires_at":"2099-12-11T00:00:00.000Z","next_cursor":null,
                 "record_ids":[listed_id.to_string()],"listing_complete":true
             })
@@ -760,6 +782,19 @@ fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
                 "application/cbor",
                 genesis.bytes(),
             );
+        }
+        if with_payloads {
+            info();
+            let status = if payload_unavailable {
+                "404 Not Found"
+            } else {
+                "503 Service Unavailable"
+            };
+            send(&blob_target, status, "application/octet-stream", &[]);
+            if !payload_unavailable {
+                info();
+                send(&blob_target, "200 OK", "application/octet-stream", &body);
+            }
         }
     });
     let step = || source_cli(&data, "source-schedule-step", &args);
@@ -832,6 +867,28 @@ fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
     }
     due();
     assert_eq!(report(step())["outcome"], "parent_search_complete");
+    if with_payloads {
+        due();
+        reject(step(), 1);
+        conn.execute(
+            "UPDATE replication_schedule_attempts SET next_attempt=last_clock+60",
+            [],
+        )
+        .unwrap();
+        assert_eq!(report(step())["outcome"], "schedule_not_due");
+        due();
+        if payload_unavailable {
+            assert_eq!(report(step())["outcome"], "payloads_blocked");
+        } else {
+            let stored = report(step());
+            assert_eq!(stored["outcome"], "payload_stored");
+            assert_eq!(stored["blob_id"], blob_id.to_string());
+            due();
+            assert_eq!(report(step())["outcome"], "payload_already_stored");
+            due();
+            assert_eq!(report(step())["outcome"], "payloads_complete");
+        }
+    }
     assert_eq!(report(step())["outcome"], "schedule_not_due");
     let remaining_attempts: i64 = conn
         .query_row(

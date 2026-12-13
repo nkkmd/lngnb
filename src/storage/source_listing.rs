@@ -170,6 +170,17 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             return Err(StorageError::Corrupt);
         }
     }
+    if version >= SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION {
+        let trigger: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+             AND name='replication_schedule_payload_removed')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !trigger {
+            return Err(StorageError::Corrupt);
+        }
+    }
     if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
         let trigger: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
@@ -251,6 +262,12 @@ pub enum NextListedRecordOutcome {
     Fetched(Id, ListedRecordOutcome),
     Waiting(usize),
     Empty,
+}
+
+#[derive(Clone, Copy)]
+struct BlobDeclaration {
+    id: Id,
+    length: u64,
 }
 
 pub enum ListedRecordError {
@@ -700,6 +717,19 @@ impl RecordStore {
         if ids.binary_search(&id.bytes).is_err() {
             return Err(ListedRecordError::NotListed);
         }
+        let blob = self.blob_declaration(&key, id)?;
+        if let Some(stored) = self.verified_listed_blob(blob)? {
+            return Ok(stored);
+        }
+        self.fetch_missing_listed_blob(source, ca, selection, blob, |_, _| Ok(()))
+    }
+
+    fn blob_declaration(
+        &self,
+        key: &ScopeKey,
+        id: Id,
+    ) -> std::result::Result<BlobDeclaration, ListedRecordError> {
+        let selection = key.selection;
         let revision = self.record(id)?.ok_or(ListedRecordError::ChildNotStored)?;
         remote_record::check_scope(&revision, selection)?;
         let (blob, declared) = revision
@@ -712,37 +742,64 @@ impl RecordStore {
                 .map_err(remote_record::Error::Record)?;
         }
 
-        let id = Id {
-            kind: Kind::Blob,
-            bytes: blob,
-        };
-        if let Some((_, actual)) =
-            Self::verified_blob(&self.conn, &self.dir, self.limits.scan_blob_bytes, id)?
-        {
-            if actual != declared {
-                return Err(ListedRecordError::BlobLength);
-            }
-            return Ok(BlobStored {
-                id,
+        Ok(BlobDeclaration {
+            id: Id {
+                kind: Kind::Blob,
+                bytes: blob,
+            },
+            length: declared,
+        })
+    }
+
+    fn verified_listed_blob(
+        &self,
+        blob: BlobDeclaration,
+    ) -> std::result::Result<Option<BlobStored>, ListedRecordError> {
+        let found = Self::verified_blob(
+            &self.conn,
+            &self.dir,
+            self.limits.scan_blob_bytes,
+            blob.id,
+        )?;
+        match found {
+            Some((_, actual)) if actual != blob.length => Err(ListedRecordError::BlobLength),
+            Some((_, actual)) => Ok(Some(BlobStored {
+                id: blob.id,
                 byte_length: actual,
                 newly_retained: false,
-            });
+            })),
+            None => Ok(None),
         }
+    }
+
+    fn fetch_missing_listed_blob(
+        mut self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        selection: Selection,
+        blob: BlobDeclaration,
+        on_remote_failure: impl FnOnce(&mut Self, &info::Error) -> Result<()>,
+    ) -> std::result::Result<BlobStored, ListedRecordError> {
         self.blob_write_reserve(0, 0, 0)?;
-        let bytes = remote_blob::fetch(
+        let bytes = match remote_blob::fetch(
             source.endpoint(),
             ca,
             selection,
-            id,
+            blob.id,
             self.limits.max_blob_bytes,
-        )
-        .map_err(ListedRecordError::BlobRemote)?;
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                on_remote_failure(&mut self, &error)?;
+                return Err(ListedRecordError::BlobRemote(error));
+            }
+        };
         let mut writer = self.begin()?;
-        match writer.put_blob(id, &bytes[..]) {
+        match writer.put_blob(blob.id, &bytes[..]) {
             Ok(stored) => {
                 writer.finish()?;
                 // 正しいBlob IDの本文は、宣言長に反していても評価根拠として保持する。
-                if stored.byte_length != declared {
+                if stored.byte_length != blob.length {
                     return Err(ListedRecordError::BlobLength);
                 }
                 Ok(stored)
