@@ -231,10 +231,13 @@ impl Server {
         Self::configured(temp, &[])
     }
     fn spawn(temp: &Temp, options: &[&str]) -> Self {
+        Self::spawn_admin(temp, "serve", options)
+    }
+    fn spawn_admin(temp: &Temp, action: &str, options: &[&str]) -> Self {
         let log = temp.0.join("server-output");
         let errors = temp.0.join("server-errors");
         let child = Command::new(env!("CARGO_BIN_EXE_lngnb"))
-            .args(["admin", "serve", "--data-dir"])
+            .args(["admin", action, "--data-dir"])
             .arg(temp.data())
             .args(options)
             .stdout(fs::File::create(&log).unwrap())
@@ -1239,6 +1242,9 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
     .unwrap();
     let citing = LocalRecord::sign(citing_body, &signer).unwrap();
     let citing_id = citing.id();
+    let scheduled_reference = FixedReference::new(citing_knowledge, citing_genesis.id(), citing_id)
+        .unwrap()
+        .to_string();
     let reference = FixedReference::new(knowledge, genesis_id, child_id)
         .unwrap()
         .to_string();
@@ -1433,16 +1439,77 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
             );
         }
     }
-    transfer_citing(&downstream);
-    origin.signal("-TERM");
-    assert!(origin.wait().success());
-
     let status_args = [&selection[..], &["--mode", "with_payloads"]].concat();
     let retained = source(&downstream, "source-status", &status_args);
     assert_eq!(retained["records_complete"], true);
     assert_eq!(retained["payloads_complete"], true);
     assert_eq!(retained["missing_payloads"], 0);
     assert_eq!(retained["validation_complete"], false);
+
+    let scheduled = [
+        &citing_selection[..],
+        &["--scope", "public", "--mode", "with_payloads"],
+    ]
+    .concat();
+    let enable = [&scheduled[..], &["--interval-seconds", "3600"]].concat();
+    source(&downstream, "source-schedule-enable", &enable);
+    let worker_args = [
+        &scheduled[..],
+        &["--name", "upstream", "--ca-file", cert.to_str().unwrap()],
+    ]
+    .concat();
+    let await_outcome = |worker: &mut Server, expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let log = fs::read_to_string(&worker.log).unwrap();
+            if let Some(report) = log
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|report| report["outcome"] == expected)
+            {
+                return report;
+            }
+            assert!(
+                worker.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "waiting for {expected}: {log} {}",
+                fs::read_to_string(&worker.errors).unwrap()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut first = Server::spawn_admin(&downstream, "source-schedule-run", &worker_args);
+    assert_eq!(
+        await_outcome(&mut first, "listing_saved")["record_id_count"],
+        2
+    );
+    first.signal("-TERM");
+    assert!(first.wait().success());
+
+    let mut resumed = Server::spawn_admin(&downstream, "source-schedule-run", &worker_args);
+    let checked = await_outcome(&mut resumed, "validation_complete");
+    assert_eq!(checked["validation_counts"]["valid"], 2);
+    resumed.signal("-TERM");
+    assert!(resumed.wait().success());
+    let reports = fs::read_to_string(&resumed.log).unwrap();
+    let outcomes: Vec<_> = reports
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|report| report["outcome"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!outcomes.iter().any(|outcome| outcome == "listing_saved"));
+    assert!(outcomes.iter().any(|outcome| outcome == "payload_stored"));
+    let status = source(&downstream, "source-status", &scheduled);
+    for field in [
+        "listing_complete",
+        "records_complete",
+        "payloads_complete",
+        "validation_complete",
+    ] {
+        assert_eq!(status[field], true, "{field}");
+    }
+    source(&downstream, "source-schedule-disable", &scheduled);
+    origin.signal("-TERM");
+    assert!(origin.wait().success());
 
     let request = |address, path: &str| {
         let mut client = verified_https_client(&cert, address);
@@ -1482,22 +1549,37 @@ fn replication_https_rehosts_fixed_versions_and_citations_after_source_stops() {
         manager.signal("-TERM");
         assert!(manager.wait().success());
         let (mut serving, address) = serve(temp);
-        let opened = good(
-            Command::new(env!("CARGO_BIN_EXE_lngnb"))
-                .args([
-                    "document",
-                    "open",
-                    "--url",
-                    &url(address),
-                    "--reference",
-                    &reference,
-                    "--ca-file",
-                    cert.to_str().unwrap(),
-                ])
-                .output()
-                .unwrap(),
+        for (fixed, bytes) in [
+            (&reference, child.bytes()),
+            (&scheduled_reference, citing.bytes()),
+        ] {
+            let opened = good(
+                Command::new(env!("CARGO_BIN_EXE_lngnb"))
+                    .args([
+                        "document",
+                        "open",
+                        "--url",
+                        &url(address),
+                        "--reference",
+                        fixed,
+                        "--ca-file",
+                        cert.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(opened, bytes);
+        }
+        assert_eq!(
+            request(
+                address,
+                &format!(
+                    "/v1/blobs/{}?genesis_id={citing_genesis_arg}",
+                    blob_id(citing_bytes)
+                )
+            ),
+            citing_bytes
         );
-        assert_eq!(opened, child.bytes());
         assert_eq!(
             request(
                 address,
