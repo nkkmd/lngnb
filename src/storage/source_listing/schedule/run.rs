@@ -243,7 +243,9 @@ impl RecordStore {
                         parent: previous.parent,
                     };
                     let outcome = if checkpoint.parent.is_some() {
-                        self.run_scheduled_parents(&source, ca, &key, checkpoint, started, interval)?
+                        self.run_scheduled_parents(
+                            &source, ca, &key, checkpoint, started, interval,
+                        )?
                     } else {
                         self.run_scheduled_records(&source, ca, &key, &snapshot, started, interval)?
                     };
@@ -330,7 +332,10 @@ impl RecordStore {
                 started,
                 PARTIAL_DELAY,
                 "running",
-                Some(Checkpoint { snapshot, parent: None }),
+                Some(Checkpoint {
+                    snapshot,
+                    parent: None,
+                }),
             )?;
             tx.commit().map_err(StorageError::from)?;
             // 保存writerが同じ領域排他を引き継ぐ。接続・待機は既存の一件取得と共通。
@@ -345,14 +350,20 @@ impl RecordStore {
                 PARTIAL_DELAY,
                 Some(Checkpoint {
                     snapshot,
-                    parent: Some(ParentPosition { index: 0, blocked: false }),
+                    parent: Some(ParentPosition {
+                        index: 0,
+                        blocked: false,
+                    }),
                 }),
             )
         } else {
             let (delay, checkpoint) = queue.next_ready_at.map_or((interval, None), |next| {
                 (
                     (next - started).max(1),
-                    Some(Checkpoint { snapshot, parent: None }),
+                    Some(Checkpoint {
+                        snapshot,
+                        parent: None,
+                    }),
                 )
             });
             (
@@ -393,7 +404,10 @@ impl RecordStore {
                 ScheduledListingOutcome::ParentsComplete
             });
         };
-        let root = Id { kind: Kind::Record, bytes };
+        let root = Id {
+            kind: Kind::Record,
+            bytes,
+        };
         let snapshot = checkpoint.snapshot;
         save(
             &tx,
@@ -401,7 +415,10 @@ impl RecordStore {
             started,
             PARTIAL_DELAY,
             "running",
-            Some(Checkpoint { snapshot, parent: Some(position) }),
+            Some(Checkpoint {
+                snapshot,
+                parent: Some(position),
+            }),
         )?;
         tx.commit().map_err(StorageError::from)?;
         let result = self.run_parent_step_with(source, ca, key.selection, root, |store, result| {
@@ -430,7 +447,10 @@ impl RecordStore {
                 finished,
                 delay,
                 "partial",
-                Some(Checkpoint { snapshot, parent: Some(position) }),
+                Some(Checkpoint {
+                    snapshot,
+                    parent: Some(position),
+                }),
             )?;
             tx.commit()?;
             Ok(())

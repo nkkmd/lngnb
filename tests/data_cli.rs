@@ -631,7 +631,11 @@ fn run_scheduled_record_fixture(require_parent: bool) {
     success(cli("init", &data));
     let genesis = record("genesis");
     let genesis_id = genesis.id();
-    let listed = record(if require_parent { "revision" } else { "genesis" });
+    let listed = record(if require_parent {
+        "revision"
+    } else {
+        "genesis"
+    });
     let listed_id = listed.id();
     let fixture = fixture();
     let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
@@ -714,12 +718,7 @@ fn run_scheduled_record_fixture(require_parent: bool) {
             &[],
         );
         info();
-        send(
-            &record_target,
-            "200 OK",
-            "application/cbor",
-            listed.bytes(),
-        );
+        send(&record_target, "200 OK", "application/cbor", listed.bytes());
         if require_parent {
             info();
             send(

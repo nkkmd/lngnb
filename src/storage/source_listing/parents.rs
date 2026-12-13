@@ -203,7 +203,11 @@ fn settled(conn: &Connection, key: &ScopeKey, root: Id) -> Result<ParentStep> {
     }
 }
 
-pub(super) fn next_retry_for_root(conn: &Connection, key: &ScopeKey, root: Id) -> Result<Option<i64>> {
+pub(super) fn next_retry_for_root(
+    conn: &Connection,
+    key: &ScopeKey,
+    root: Id,
+) -> Result<Option<i64>> {
     Ok(conn.query_row(
         "SELECT min(a.next_at) FROM replication_parent_frontier f
          JOIN replication_record_attempts a
