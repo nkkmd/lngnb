@@ -33,7 +33,9 @@ pub use public_observation::PublicRecordProgress;
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub(super) use retry::RETRY_SCHEMA;
-pub use schedule::{ScheduledListingOutcome, SourceSchedule, SourceScheduleStatus};
+pub use schedule::{
+    ScheduledListingError, ScheduledListingOutcome, SourceSchedule, SourceScheduleStatus,
+};
 pub(super) use validation_coverage::VALIDATION_COVERAGE_SCHEMA;
 pub use validation_coverage::ValidationCoverageProgress;
 
@@ -168,6 +170,17 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             return Err(StorageError::Corrupt);
         }
     }
+    if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
+        let trigger: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+             AND name='replication_schedule_listing_changed')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !trigger {
+            return Err(StorageError::Corrupt);
+        }
+    }
     if version >= PUBLIC_RECORD_SCHEMA_VERSION {
         let triggers: usize = conn.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type='trigger'
@@ -272,6 +285,7 @@ pub struct RecordQueue {
     pub waiting_count: usize,
     pub waiting_records: Vec<retry::WaitingRecord>,
     first_ready: Option<Id>,
+    next_ready_at: Option<i64>,
 }
 
 struct ScopeKey {
@@ -459,6 +473,7 @@ fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Optio
         waiting_count: 0,
         waiting_records: Vec::new(),
         first_ready: None,
+        next_ready_at: None,
     };
     for bytes in ids {
         let present: bool = statement.query_row([&bytes], |row| row.get(0))?;
@@ -475,6 +490,10 @@ fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Optio
         }
         if let Some(attempt) = attempts.get(&bytes).filter(|attempt| attempt.waiting(now)) {
             queue.waiting_count += 1;
+            if let Some(next) = attempt.retry_at() {
+                queue.next_ready_at =
+                    Some(queue.next_ready_at.map_or(next, |current| current.min(next)));
+            }
             if queue.waiting_records.len() < limit {
                 queue
                     .waiting_records

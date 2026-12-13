@@ -613,6 +613,140 @@ fn source_save_listing_continues_after_the_job_id_budget() {
 }
 
 #[test]
+fn scheduled_listing_advances_to_record_fetch_and_preserves_retry_waits() {
+    use lngnb::id::Kind;
+    use std::{io::Write, net::TcpListener};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let genesis = record("genesis");
+    let genesis_id = genesis.id();
+    let knowledge = Id {
+        kind: Kind::Knowledge,
+        bytes: genesis.identity().knowledge,
+    };
+    let target = format!(
+        "/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode=metadata&page_size=100"
+    );
+    let record_target = format!("/v1/records/{genesis_id}?scope=public&genesis_id={genesis_id}");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    success(source_cli(
+        &data,
+        "source-register",
+        &[
+            "--url",
+            &format!("http://{peer}"),
+            "--allow-loopback-ip",
+            "127.0.0.1",
+        ],
+    ));
+    let args = [
+        "--knowledge-id",
+        &knowledge.to_string(),
+        "--genesis-id",
+        &genesis_id.to_string(),
+        "--scope",
+        "public",
+        "--mode",
+        "metadata",
+    ];
+    let enable = [&args[..], &["--interval-seconds", "3600"]].concat();
+    success(source_cli(&data, "source-schedule-enable", &enable));
+    let server = std::thread::spawn(move || {
+        let send = |target: &str, status: &str, media: &str, data: &[u8]| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_source_request(&mut stream);
+            assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
+                data.len()
+            )
+            .unwrap();
+            stream.write_all(data).unwrap();
+        };
+        let info = || {
+            send(
+                "/v1/info",
+                "200 OK",
+                "application/json",
+                serde_json::json!({
+                    "api_version":"lngnb-http-1","validation_rules":"lngnb-validation-1",
+                    "record_profiles":[lngnb::record::PROFILE],"features":["pull_listing"],
+                    "limits":{"max_record_bytes":"2097152","max_blob_bytes":"16777216","max_page_size":500,"snapshot_ttl_seconds":600}
+                })
+                .to_string()
+                .as_bytes(),
+            );
+        };
+        info();
+        send(
+            &target,
+            "200 OK",
+            "application/json",
+            serde_json::json!({
+                "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
+                "knowledge_id":knowledge.to_string(),"genesis_record_id":genesis_id.to_string(),
+                "scope":"public","mode":"metadata","snapshot_id":format!("st1_{}", "a".repeat(52)),
+                "expires_at":"2099-12-11T00:00:00.000Z","next_cursor":null,
+                "record_ids":[genesis_id.to_string()],"listing_complete":true
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        info();
+        send(
+            &record_target,
+            "503 Service Unavailable",
+            "application/cbor",
+            &[],
+        );
+        info();
+        send(&record_target, "200 OK", "application/cbor", genesis.bytes());
+    });
+    let step = || source_cli(&data, "source-schedule-step", &args);
+    let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();
+    assert_eq!(report(step())["outcome"], "listing_saved");
+    let conn = Connection::open(data.join("database.sqlite")).unwrap();
+    let due = || {
+        conn.execute(
+            "UPDATE replication_schedule_attempts SET next_attempt=last_clock",
+            [],
+        )
+        .unwrap();
+    };
+    due();
+    reject(step(), 1);
+    conn.execute(
+        "UPDATE replication_record_attempts SET next_at=unixepoch()+60",
+        [],
+    )
+    .unwrap();
+    due();
+    assert_eq!(report(step())["outcome"], "records_waiting");
+    conn.execute("UPDATE replication_record_attempts SET next_at=last_at", [])
+        .unwrap();
+    due();
+    let stored = report(step());
+    assert_eq!(stored["outcome"], "record_stored");
+    assert_eq!(stored["record_id"], genesis_id.to_string());
+    due();
+    assert_eq!(report(step())["outcome"], "listed_records_complete");
+    assert_eq!(report(step())["outcome"], "schedule_not_due");
+    let remaining_attempts: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM replication_record_attempts",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_attempts, 0);
+    server.join().unwrap();
+}
+
+#[test]
 fn source_schedule_step_checks_opt_in_and_resumes_the_same_listing() {
     listing_resumes_after_the_job_budget(true);
 }
@@ -791,7 +925,15 @@ fn listing_resumes_after_the_job_budget(scheduled: bool) {
     if scheduled {
         assert_eq!(complete["record_id_count"], 10_001);
         assert!(complete.get("record_ids").is_none());
-        assert_eq!(report(run())["outcome"], "schedule_not_due");
+        let conn = Connection::open(data.join("database.sqlite")).unwrap();
+        let delay: i64 = conn
+            .query_row(
+                "SELECT next_attempt-last_clock FROM replication_schedule_attempts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delay, 5);
     } else {
         let ids = complete["record_ids"].as_array().unwrap();
         assert_eq!(ids.len(), 10_001);
