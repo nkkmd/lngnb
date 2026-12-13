@@ -1349,3 +1349,127 @@ fn interrupted_cancellation_sql_rolls_back_new_record_and_keeps_running_mark() {
         StartupState::NeedsReview
     );
 }
+
+#[test]
+fn backup_point_blocks_cleanup_of_its_blobs_only() {
+    use crate::storage::tests::logical_snapshot;
+
+    let t = Temp::new();
+    let (mut writer, plan) = setup(&t);
+    let destination = t.root.join("backup");
+    let genesis = fixture();
+    writer.insert(&genesis).unwrap();
+    assert!(
+        t.data()
+            .join("database.sqlite-wal")
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
+    let before = logical_snapshot(&writer.store.conn);
+    let backup_budget = BackupBudget {
+        blobs: 10,
+        bytes: 4 * 1024 * 1024,
+        snapshot_time: std::time::Duration::from_secs(10),
+    };
+    let snapshot = writer.begin_backup(&destination, backup_budget).unwrap();
+    assert_eq!(
+        snapshot.blobs(),
+        &[BackupBlob {
+            id: plan.blob_id,
+            byte_length: bytes().len() as u64,
+        }],
+    );
+    let staged_after = b"received after the snapshot";
+    let after_id = id::blob_id(staged_after);
+    let receipt = writer
+        .stage_blob(after_id, &staged_after[..], 1, TemporaryLimits::default())
+        .unwrap();
+    assert!(
+        writer
+            .save_pin(
+                Id {
+                    kind: Kind::Knowledge,
+                    bytes: genesis.identity().knowledge
+                },
+                Some(genesis.id()),
+                "backup test"
+            )
+            .unwrap()
+    );
+
+    assert_eq!(
+        writer
+            .plan_at(
+                plan.blob_id,
+                CleanupBudget::default(),
+                plan.planned_at,
+                |_, _| Ok(())
+            )
+            .unwrap(),
+        CleanupDecision::Protected,
+    );
+    assert!(matches!(
+        writer.execute_at(
+            plan.plan_id,
+            CleanupBudget::default(),
+            plan.planned_at,
+            |_, _| Ok(())
+        ),
+        Err(StorageError::Busy)
+    ));
+    assert_eq!(count(&writer.store, "blob_cleanup_runs"), 0);
+    let CleanupDecision::Planned(after_plan) = writer
+        .plan_at(
+            after_id,
+            CleanupBudget::default(),
+            receipt.expires_at.max(plan.planned_at),
+            |_, _| Ok(()),
+        )
+        .unwrap()
+    else {
+        panic!("a Blob received after the snapshot should be eligible");
+    };
+    assert_eq!(
+        execute(&mut writer, &after_plan).outcome,
+        Some(CleanupOutcome::Removed)
+    );
+    assert_ne!(logical_snapshot(&writer.store.conn), before);
+    let copy = Connection::open_with_flags(destination.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    assert_eq!(logical_snapshot(&copy), before);
+    assert_eq!(
+        copy.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .unwrap(),
+        "delete"
+    );
+    assert!(!destination.join("database.sqlite-wal").exists());
+    assert!(!destination.join("database.sqlite-shm").exists());
+    assert!(!destination.join("database.sqlite-journal").exists());
+    assert!(!destination.join("COMPLETE").exists());
+
+    assert!(matches!(
+        snapshot.copy_blob(after_id),
+        Err(StorageError::InvalidBlobId)
+    ));
+    snapshot.copy_blob(plan.blob_id).unwrap();
+    let target = destination
+        .join("blobs")
+        .join(blobs::hex(&plan.blob_id.bytes));
+    assert_eq!(std::fs::read(target).unwrap(), bytes());
+    drop(snapshot);
+    assert_eq!(
+        writer
+            .execute_at(
+                plan.plan_id,
+                CleanupBudget::default(),
+                after_plan.planned_at,
+                |_, _| Ok(())
+            )
+            .unwrap()
+            .outcome,
+        Some(CleanupOutcome::Removed)
+    );
+    writer.finish().unwrap();
+}

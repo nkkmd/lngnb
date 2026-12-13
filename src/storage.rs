@@ -13,6 +13,7 @@ use rustix::{
 use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path},
+    sync::{Arc, Weak},
 };
 
 mod get_rate;
@@ -666,6 +667,51 @@ fn directory(path: &Path) -> Result<OwnedFd> {
     }
     Ok(fd)
 }
+fn area_parent(path: &Path) -> Result<(OwnedFd, &std::ffi::OsStr)> {
+    let name = path.file_name().ok_or(StorageError::UnsafePath)?;
+    let parent = directory(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    Ok((parent, name))
+}
+
+fn create_area(parent: &OwnedFd, name: &std::ffi::OsStr) -> Result<OwnedFd> {
+    fs::mkdirat(parent, name, Mode::RWXU)?;
+    fs::fsync(parent)?;
+    let dir = fs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    check_area(&dir)?;
+    Ok(dir)
+}
+
+fn area_capacity(dir: &OwnedFd, limits: Limits) -> Result<Capacity> {
+    let s = fs::fstatvfs(dir)?;
+    let total = s
+        .f_blocks
+        .checked_mul(s.f_frsize)
+        .ok_or(StorageError::Capacity)?;
+    let available = s
+        .f_bavail
+        .checked_mul(s.f_frsize)
+        .ok_or(StorageError::Capacity)?;
+    let reserved_floor = limits
+        .reserve_min_bytes
+        .max(((u128::from(total) * u128::from(limits.reserve_percent)).div_ceil(100)) as u64);
+    let warning_threshold = (128 * 1024 * 1024).max(total / 10);
+    Ok(Capacity {
+        total,
+        available,
+        reserved_floor,
+        warning_threshold,
+        warning: available <= warning_threshold,
+    })
+}
 fn anchored(fd: &OwnedFd, name: &str) -> std::path::PathBuf {
     Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())).join(name)
 }
@@ -913,13 +959,15 @@ fn transition(conn: &mut Connection, new: &str, reason: &str) -> Result<()> {
 pub struct RecordStore {
     // Rustのfield drop順で、接続を閉じてからlockとdirectoryを解放する。
     conn: Connection,
-    _lock: DataLock,
+    lock: Arc<DataLock>,
     dir: OwnedFd,
     limits: Limits,
     blob_recovery: BlobRecovery,
     records_checked: bool,
 }
 mod admin_config;
+mod backup;
+pub use backup::{BackupBlob, BackupBudget, BackupSnapshot};
 pub mod admin_transport;
 pub mod management;
 mod source_listing;
@@ -938,21 +986,8 @@ impl RecordStore {
     /// 管理CLIの初期化手順は工程⑤で接続する。
     pub fn initialize(path: &Path, limits: Limits) -> Result<Self> {
         let limits = limits.check()?;
-        let name = path.file_name().ok_or(StorageError::UnsafePath)?;
-        let parent = directory(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?;
-        fs::mkdirat(&parent, name, Mode::RWXU)?;
-        fs::fsync(&parent)?;
-        let dir = fs::openat(
-            &parent,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        check_area(&dir)?;
+        let (parent, name) = area_parent(path)?;
+        let dir = create_area(&parent, name)?;
         let lock = lock(&dir, true)?;
         fs::fsync(&lock.0)?;
         let db = fs::openat(
@@ -992,7 +1027,7 @@ impl RecordStore {
         check_files(&dir)?;
         Ok(Self {
             conn,
-            _lock: lock,
+            lock: Arc::new(lock),
             dir,
             limits,
             blob_recovery: BlobRecovery::default(),
@@ -1026,7 +1061,7 @@ impl RecordStore {
         configure(&conn)?;
         Ok(Self {
             conn,
-            _lock: lock,
+            lock: Arc::new(lock),
             dir,
             limits,
             blob_recovery: BlobRecovery::default(),
@@ -1155,26 +1190,7 @@ impl RecordStore {
             .transpose()
     }
     pub fn capacity(&self) -> Result<Capacity> {
-        let s = fs::fstatvfs(&self.dir)?;
-        let total = s
-            .f_blocks
-            .checked_mul(s.f_frsize)
-            .ok_or(StorageError::Capacity)?;
-        let available = s
-            .f_bavail
-            .checked_mul(s.f_frsize)
-            .ok_or(StorageError::Capacity)?;
-        let reserved_floor = self.limits.reserve_min_bytes.max(
-            ((u128::from(total) * u128::from(self.limits.reserve_percent)).div_ceil(100)) as u64,
-        );
-        let warning_threshold = (128 * 1024 * 1024).max(total / 10);
-        Ok(Capacity {
-            total,
-            available,
-            reserved_floor,
-            warning_threshold,
-            warning: available <= warning_threshold,
-        })
+        area_capacity(&self.dir, self.limits)
     }
     pub fn begin(mut self) -> Result<RecordWriter> {
         match self.startup_state()? {
@@ -1206,6 +1222,7 @@ pub struct RecordWriter {
     records: u64,
     bytes: u64,
     reserved: u64,
+    backup_blobs: Weak<Vec<BackupBlob>>,
     blobs: u64,
     #[cfg(test)]
     blob_fault: Option<blobs::BlobFault>,
@@ -1241,6 +1258,7 @@ impl RecordWriter {
             records: 0,
             bytes: 0,
             reserved: 0,
+            backup_blobs: Weak::new(),
             blobs: 0,
             #[cfg(test)]
             blob_fault: None,
