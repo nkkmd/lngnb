@@ -70,6 +70,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         | "source-status"
         | "source-status-live"
         | "source-schedule-step"
+        | "source-schedule-run"
         | "source-schedule-enable"
         | "source-schedule-show"
         | "source-schedule-disable"

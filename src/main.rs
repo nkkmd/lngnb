@@ -65,6 +65,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb admin source-fetch-blob --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --record-id REVISION_ID [--scope public|untrusted] [--ca-file PEM]
   lngnb admin source-status-live --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID [--scope public|untrusted] [--mode metadata|with_payloads] [--freshness-seconds N]
   lngnb admin source-schedule-step --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public|untrusted --mode metadata|with_payloads [--page-size N] [--ca-file PEM]
+  lngnb admin source-schedule-run --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public|untrusted --mode metadata|with_payloads [--page-size N] [--ca-file PEM]
   lngnb admin source-schedule-enable --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public|untrusted --mode metadata|with_payloads --interval-seconds N
   lngnb admin source-schedule-show --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public|untrusted --mode metadata|with_payloads
   lngnb admin source-schedule-disable --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public|untrusted --mode metadata|with_payloads
