@@ -11,6 +11,7 @@ use std::{
     ffi::OsString,
     io::Write,
     net::IpAddr,
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
@@ -27,11 +28,18 @@ pub(super) enum Action {
     Status(SourceName, listing::Selection, u64),
     LiveStatus(SourceName, listing::Selection, u64),
     FreshnessDisclosure(SourceName, listing::Selection, bool),
+    Schedule(SourceName, listing::Selection, ScheduleAction),
     Contact {
         name: SourceName,
         ca: Option<PathBuf>,
         operation: Operation,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ScheduleAction {
+    Show,
+    Set(Option<NonZeroU32>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +81,9 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         coverage || payload_coverage || public_payload || public_record || validation_coverage;
     let live_status = command == "source-status-live";
     let status = live_status || command == "source-status";
+    let schedule_enable = command == "source-schedule-enable";
+    let schedule =
+        schedule_enable || matches!(command, "source-schedule-show" | "source-schedule-disable");
     let allow_freshness = command == "source-freshness-allow";
     let freshness_disclosure = allow_freshness || command == "source-freshness-revoke";
     let contact = records
@@ -91,6 +102,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         || queue
         || status
         || freshness_disclosure
+        || schedule
         || coverage_step;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
@@ -102,6 +114,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let mut parent_id = None;
     let mut queue_limit = None;
     let mut freshness = None;
+    let mut interval = None;
     let (mut knowledge, mut genesis, mut scope, mut mode, mut page_size) =
         (None, None, None, None, None);
     let (mut internal, mut loopback) = (Vec::new(), Vec::new());
@@ -192,6 +205,15 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .ok_or_else(usage)?,
                 );
             }
+            Some("--interval-seconds") if schedule_enable && interval.is_none() => {
+                interval = Some(
+                    value
+                        .to_str()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<NonZeroU32>().ok())
+                        .ok_or_else(usage)?,
+                );
+            }
             Some("--freshness-seconds") if status && freshness.is_none() => {
                 freshness = Some(
                     value
@@ -271,6 +293,16 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             selection()?,
             queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
         )
+    } else if schedule {
+        if scope.is_none() || mode.is_none() {
+            return Err(usage());
+        }
+        let operation = match command {
+            "source-schedule-enable" => ScheduleAction::Set(Some(interval.ok_or_else(usage)?)),
+            "source-schedule-disable" => ScheduleAction::Set(None),
+            _ => ScheduleAction::Show,
+        };
+        Action::Schedule(name, selection()?, operation)
     } else if freshness_disclosure {
         if scope.is_none() || mode.is_none() {
             return Err(usage());
@@ -478,6 +510,31 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 "validation":progress.counts.map(|counts| serde_json::json!({
                     "valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending,
                 })),
+            });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
+        Action::Schedule(name, selection, operation) => {
+            let status = match operation {
+                ScheduleAction::Show => RecordStore::read_source_schedule(path, &name, selection),
+                ScheduleAction::Set(interval) => {
+                    RecordStore::set_source_schedule(path, &name, selection, interval)
+                }
+            }
+            .map_err(Error::Source)?
+            .ok_or(Error::SourceMissing)?;
+            let report = serde_json::json!({
+                "outcome": "source_schedule",
+                "name": name.as_str(),
+                "knowledge_id": selection.knowledge.to_string(),
+                "genesis_record_id": selection.genesis.to_string(),
+                "scope": selection.scope.as_str(),
+                "mode": selection.mode.as_str(),
+                "enabled": status.schedule.is_some(),
+                "interval_seconds": status.schedule.as_ref().map(|value| value.interval_seconds.get()),
+                "configured_at": status.schedule.as_ref().map(|value| &value.configured_at),
+                "changed": status.changed,
             });
             return writeln!(output, "{report}")
                 .and_then(|()| output.flush())
