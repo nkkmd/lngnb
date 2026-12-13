@@ -3,6 +3,10 @@
 use super::*;
 use std::num::NonZeroU32;
 
+mod run;
+
+pub use run::ScheduledListingOutcome;
+
 pub(super) const SCHEDULE_SCHEMA: &str = "
 CREATE TABLE replication_schedules (
  source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
@@ -110,6 +114,7 @@ impl RecordStore {
             tx.execute_batch(SCHEDULE_SCHEMA)?;
             tx.pragma_update(None, "user_version", SOURCE_SCHEDULE_SCHEMA_VERSION)?;
         }
+        run::clear(&tx, &key, version)?;
         let updated = if let Some(interval_seconds) = interval {
             let configured_at = clock(&tx)?;
             let [source, profile, knowledge, genesis, scope, mode] = key.params();

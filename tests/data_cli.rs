@@ -609,6 +609,15 @@ fn source_records_follows_only_the_checked_snapshot_and_discards_partial_results
 
 #[test]
 fn source_save_listing_continues_after_the_job_id_budget() {
+    listing_resumes_after_the_job_budget(false);
+}
+
+#[test]
+fn source_schedule_step_checks_opt_in_and_resumes_the_same_listing() {
+    listing_resumes_after_the_job_budget(true);
+}
+
+fn listing_resumes_after_the_job_budget(scheduled: bool) {
     use lngnb::id::Kind;
     use std::{io::Write, net::TcpListener};
 
@@ -649,6 +658,37 @@ fn source_save_listing_continues_after_the_job_id_budget() {
         "--page-size",
         "500",
     ];
+    let selected = [&options[..], &["--scope", "public", "--mode", "metadata"]].concat();
+    let run = || {
+        if scheduled {
+            source_cli(&data, "source-schedule-step", &selected)
+        } else {
+            source_cli(&data, "source-save-listing", &options)
+        }
+    };
+    let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();
+    if scheduled {
+        assert_eq!(report(run())["outcome"], "schedule_disabled");
+        let args = [
+            &selected[..4],
+            &[
+                "--scope",
+                "public",
+                "--mode",
+                "metadata",
+                "--interval-seconds",
+                "3600",
+            ],
+        ]
+        .concat();
+        success(source_cli(&data, "source-schedule-enable", &args));
+        let mut other = selected.clone();
+        *other.last_mut().unwrap() = "with_payloads";
+        assert_eq!(
+            report(source_cli(&data, "source-schedule-step", &other))["outcome"],
+            "schedule_disabled"
+        );
+    }
     let path = format!(
         "/v1/knowledge/{knowledge}/records?genesis_id={genesis}&scope=public&mode=metadata&page_size=500"
     );
@@ -703,7 +743,7 @@ fn source_save_listing_continues_after_the_job_id_budget() {
             );
         }
     });
-    let raw = success(source_cli(&data, "source-save-listing", &options));
+    let raw = success(run());
     let partial: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(partial["outcome"], "listing_partial");
     let status = serde_json::from_str::<serde_json::Value>(&success(source_cli(
@@ -723,13 +763,41 @@ fn source_save_listing_continues_after_the_job_id_budget() {
     assert!(partial.get("record_ids").is_none());
     assert!(!raw.contains("st1_") && !raw.contains("cu1_"));
 
-    let raw = success(source_cli(&data, "source-save-listing", &options));
+    if scheduled {
+        let conn = Connection::open(data.join("database.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE replication_schedule_attempts
+             SET last_clock=unixepoch()+3600,next_attempt=unixepoch()+3605",
+            [],
+        )
+        .unwrap();
+        assert_eq!(report(run())["outcome"], "time_uncertain");
+        conn.execute(
+            "UPDATE replication_schedule_attempts
+             SET last_clock=unixepoch(),next_attempt=unixepoch()+3600,outcome='running'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(report(run())["outcome"], "schedule_not_due");
+        conn.execute(
+            "UPDATE replication_schedule_attempts SET next_attempt=last_clock",
+            [],
+        )
+        .unwrap();
+    }
+    let raw = success(run());
     let complete: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(complete["outcome"], "listing_saved");
-    let ids = complete["record_ids"].as_array().unwrap();
-    assert_eq!(ids.len(), 10_001);
-    assert_eq!(ids[0], record_id(0));
-    assert_eq!(ids[10_000], record_id(10_000));
+    if scheduled {
+        assert_eq!(complete["record_id_count"], 10_001);
+        assert!(complete.get("record_ids").is_none());
+        assert_eq!(report(run())["outcome"], "schedule_not_due");
+    } else {
+        let ids = complete["record_ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 10_001);
+        assert_eq!(ids[0], record_id(0));
+        assert_eq!(ids[10_000], record_id(10_000));
+    }
     server.join().unwrap();
     let status: serde_json::Value =
         serde_json::from_str(&success(source_cli(&data, "source-status", &options[..4]))).unwrap();
@@ -739,6 +807,22 @@ fn source_save_listing_continues_after_the_job_id_budget() {
     assert_eq!(status["missing_records"], serde_json::Value::Null);
     assert_eq!(status["payloads_complete"], "not_requested");
     assert_eq!(status["validation_complete"], serde_json::Value::Null);
+
+    if scheduled {
+        let scope = [&options[..4], &["--scope", "public", "--mode", "metadata"]].concat();
+        success(source_cli(&data, "source-schedule-disable", &scope));
+        assert_eq!(report(run())["outcome"], "schedule_disabled");
+        let conn = Connection::open(data.join("database.sqlite")).unwrap();
+        let attempts: u32 = conn
+            .query_row(
+                "SELECT count(*) FROM replication_schedule_attempts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts, 0);
+        return;
+    }
 
     let step = |limit: &str| {
         let mut args = options[..4].to_vec();
