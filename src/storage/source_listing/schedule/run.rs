@@ -1,4 +1,4 @@
-//! 定期設定に基づく一覧照合、掲載Record取得、必要親探索を進める。
+//! 定期設定に基づく一覧照合、取得、依存評価を進める。
 
 use super::*;
 
@@ -77,6 +77,30 @@ CREATE TRIGGER replication_schedule_payload_removed
      WHERE payload_index IS NOT NULL;
  END;";
 
+const EVALUATION_PHASE_SCHEMA: &str = "
+ALTER TABLE replication_schedule_attempts
+ ADD COLUMN evaluation INTEGER NOT NULL DEFAULT 0 CHECK(evaluation IN (0,1));
+DROP TRIGGER replication_schedule_listing_changed;
+CREATE TRIGGER replication_schedule_listing_changed
+ AFTER UPDATE OF snapshot,record_ids ON replication_listings
+ WHEN OLD.snapshot IS NOT NEW.snapshot OR OLD.record_ids IS NOT NEW.record_ids
+ BEGIN
+     UPDATE replication_schedule_attempts
+     SET record_snapshot=NULL,parent_index=NULL,parent_blocked=0,parent_owned=NULL,
+         payload_index=NULL,payload_blocked=0,payload_attempts=0,evaluation=0
+     WHERE source_generation=OLD.source_generation AND profile=OLD.profile
+       AND knowledge=OLD.knowledge AND genesis=OLD.genesis
+       AND scope=OLD.scope AND mode=OLD.mode;
+ END;
+DROP TRIGGER replication_schedule_payload_removed;
+CREATE TRIGGER replication_schedule_payload_removed
+ AFTER DELETE ON blobs
+ BEGIN
+     UPDATE replication_schedule_attempts
+     SET payload_index=0,payload_blocked=0,payload_attempts=0,evaluation=0
+     WHERE payload_index IS NOT NULL;
+ END;";
+
 const PAYLOAD_RETRY_DELAYS: [i64; 4] = [5, 30, 120, 5];
 const INTERRUPTED_DELAY: i64 = 60;
 const PARTIAL_DELAY: i64 = 5;
@@ -96,6 +120,9 @@ pub enum ScheduledListingOutcome {
     PayloadBlocked(Id),
     PayloadsComplete,
     PayloadsBlocked,
+    EvaluationPending,
+    EvaluationCommitted,
+    Validation(ValidationCoverageProgress),
 }
 
 pub enum ScheduledListingError {
@@ -126,6 +153,7 @@ struct Observation {
     record_snapshot: Option<String>,
     parent: Option<ParentPosition>,
     payload: Option<PayloadPosition>,
+    evaluation: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +174,7 @@ struct Checkpoint<'a> {
     snapshot: &'a str,
     parent: Option<ParentPosition>,
     payload: Option<PayloadPosition>,
+    evaluation: bool,
 }
 
 fn observation(conn: &Connection, key: &ScopeKey, version: i64) -> Result<Option<Observation>> {
@@ -167,10 +196,15 @@ fn observation(conn: &Connection, key: &ScopeKey, version: i64) -> Result<Option
     } else {
         "NULL,0,0"
     };
+    let evaluation = if version >= SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+        "evaluation"
+    } else {
+        "0"
+    };
     Ok(conn
         .query_row(
             &format!(
-                "SELECT last_clock,next_attempt,{snapshot},{parent},{payload}
+                "SELECT last_clock,next_attempt,{snapshot},{parent},{payload},{evaluation}
                  FROM replication_schedule_attempts
                  WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
                    AND scope=?5 AND mode=?6"
@@ -197,6 +231,7 @@ fn observation(conn: &Connection, key: &ScopeKey, version: i64) -> Result<Option
                         blocked: payload_blocked,
                         attempts: payload_attempts,
                     }),
+                    evaluation: row.get(9)?,
                 })
             },
         )
@@ -234,15 +269,17 @@ fn save(
     let next = observed.checked_add(delay).ok_or(StorageError::Corrupt)?;
     let record_snapshot = checkpoint.as_ref().map(|value| value.snapshot);
     let parent = checkpoint.as_ref().and_then(|value| value.parent);
-    let payload = checkpoint.and_then(|value| value.payload);
+    let payload = checkpoint.as_ref().and_then(|value| value.payload);
+    let evaluation = checkpoint.is_some_and(|value| value.evaluation);
     tx.execute(
-        "INSERT INTO replication_schedule_attempts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+        "INSERT INTO replication_schedule_attempts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
          ON CONFLICT(source_generation,profile,knowledge,genesis,scope,mode)
          DO UPDATE SET last_clock=excluded.last_clock,next_attempt=excluded.next_attempt,
                        outcome=excluded.outcome,record_snapshot=excluded.record_snapshot,
                        parent_index=excluded.parent_index,parent_blocked=excluded.parent_blocked,
                        parent_owned=excluded.parent_owned,payload_index=excluded.payload_index,
-                       payload_blocked=excluded.payload_blocked,payload_attempts=excluded.payload_attempts",
+                       payload_blocked=excluded.payload_blocked,payload_attempts=excluded.payload_attempts,
+                       evaluation=excluded.evaluation",
         params![
             source,
             profile,
@@ -259,7 +296,8 @@ fn save(
             parent.and_then(|value| value.owned),
             payload.map(|value| value.index),
             payload.is_some_and(|value| value.blocked),
-            payload.map_or(0, |value| value.attempts)
+            payload.map_or(0, |value| value.attempts),
+            evaluation,
         ],
     )?;
     Ok(())
@@ -312,15 +350,14 @@ impl RecordStore {
                         snapshot: &snapshot,
                         parent: previous.parent,
                         payload: previous.payload,
+                        evaluation: previous.evaluation,
                     };
-                    let outcome = if checkpoint.payload.is_some() {
-                        self.run_scheduled_payloads(
-                            &source, ca, &key, checkpoint, started, interval,
-                        )?
+                    let outcome = if checkpoint.evaluation {
+                        self.run_scheduled_evaluation(&key, checkpoint, started, interval)?
+                    } else if checkpoint.payload.is_some() {
+                        self.run_scheduled_payloads(&source, ca, &key, checkpoint, started)?
                     } else if checkpoint.parent.is_some() {
-                        self.run_scheduled_parents(
-                            &source, ca, &key, checkpoint, started, interval,
-                        )?
+                        self.run_scheduled_parents(&source, ca, &key, checkpoint, started)?
                     } else {
                         self.run_scheduled_records(&source, ca, &key, &snapshot, started, interval)?
                     };
@@ -351,6 +388,7 @@ impl RecordStore {
                 snapshot,
                 parent: None,
                 payload: None,
+                evaluation: false,
             });
             save(&tx, &key, finished, delay, outcome, checkpoint)?;
             tx.commit()?;
@@ -368,7 +406,7 @@ impl RecordStore {
 
     fn prepare_schedule_phase(&mut self, version: i64) -> Result<()> {
         self.listing_write_capacity(version, 0)?;
-        if version >= SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION {
+        if version >= SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
@@ -387,8 +425,11 @@ impl RecordStore {
         if version < SOURCE_PARENT_PHASE_SCHEMA_VERSION {
             tx.execute_batch(PARENT_PHASE_SCHEMA)?;
         }
-        tx.execute_batch(PAYLOAD_PHASE_SCHEMA)?;
-        tx.pragma_update(None, "user_version", SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION)?;
+        if version < SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION {
+            tx.execute_batch(PAYLOAD_PHASE_SCHEMA)?;
+        }
+        tx.execute_batch(EVALUATION_PHASE_SCHEMA)?;
+        tx.pragma_update(None, "user_version", SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
     }
@@ -415,6 +456,7 @@ impl RecordStore {
                     snapshot,
                     parent: None,
                     payload: None,
+                    evaluation: false,
                 }),
             )?;
             tx.commit().map_err(StorageError::from)?;
@@ -436,6 +478,7 @@ impl RecordStore {
                         owned: None,
                     }),
                     payload: None,
+                    evaluation: false,
                 }),
             )
         } else {
@@ -446,6 +489,7 @@ impl RecordStore {
                         snapshot,
                         parent: None,
                         payload: None,
+                        evaluation: false,
                     }),
                 )
             });
@@ -467,7 +511,6 @@ impl RecordStore {
         key: &ScopeKey,
         checkpoint: Checkpoint<'_>,
         started: i64,
-        interval: i64,
     ) -> std::result::Result<ScheduledListingOutcome, ScheduledListingError> {
         let mut position = checkpoint.parent.ok_or(StorageError::Corrupt)?;
         let ids = complete_listing_ids(&self.conn, key)?.ok_or(StorageError::Corrupt)?;
@@ -479,20 +522,15 @@ impl RecordStore {
         }
         let tx = self.conn.transaction().map_err(StorageError::from)?;
         let Some(&bytes) = ids.get(position.index) else {
-            let (delay, next) =
-                if !position.blocked && key.selection.mode == listing::Mode::WithPayloads {
-                    (
-                        PARTIAL_DELAY,
-                        Some(Checkpoint {
-                            snapshot: checkpoint.snapshot,
-                            parent: None,
-                            payload: Some(PayloadPosition::default()),
-                        }),
-                    )
-                } else {
-                    (interval, None)
-                };
-            save(&tx, key, started, delay, "complete", next)?;
+            let fetch_payloads =
+                !position.blocked && key.selection.mode == listing::Mode::WithPayloads;
+            let next = Checkpoint {
+                snapshot: checkpoint.snapshot,
+                parent: None,
+                payload: fetch_payloads.then(PayloadPosition::default),
+                evaluation: !fetch_payloads,
+            };
+            save(&tx, key, started, PARTIAL_DELAY, "complete", Some(next))?;
             tx.commit().map_err(StorageError::from)?;
             return Ok(if position.blocked {
                 ScheduledListingOutcome::ParentsBlocked
@@ -518,6 +556,7 @@ impl RecordStore {
                 snapshot,
                 parent: Some(position),
                 payload: None,
+                evaluation: false,
             }),
         )?;
         tx.commit().map_err(StorageError::from)?;
@@ -557,6 +596,7 @@ impl RecordStore {
                     snapshot,
                     parent: Some(position),
                     payload: None,
+                    evaluation: false,
                 }),
             )?;
             tx.commit()?;
@@ -574,7 +614,6 @@ impl RecordStore {
         key: &ScopeKey,
         checkpoint: Checkpoint<'_>,
         started: i64,
-        interval: i64,
     ) -> std::result::Result<ScheduledListingOutcome, ScheduledListingError> {
         if key.selection.mode != listing::Mode::WithPayloads {
             return Err(StorageError::Corrupt.into());
@@ -589,7 +628,12 @@ impl RecordStore {
         }
         let Some(&bytes) = ids.get(position.index) else {
             let tx = self.conn.transaction().map_err(StorageError::from)?;
-            save(&tx, key, started, interval, "complete", None)?;
+            let next = Checkpoint {
+                payload: Some(position),
+                evaluation: true,
+                ..checkpoint
+            };
+            save(&tx, key, started, PARTIAL_DELAY, "complete", Some(next))?;
             tx.commit().map_err(StorageError::from)?;
             return Ok(if position.blocked {
                 ScheduledListingOutcome::PayloadsBlocked
@@ -627,6 +671,7 @@ impl RecordStore {
                         snapshot,
                         parent: None,
                         payload: Some(position),
+                        evaluation: false,
                     }),
                 )?;
                 tx.commit().map_err(StorageError::from)?;
@@ -646,6 +691,7 @@ impl RecordStore {
                                     snapshot,
                                     parent: None,
                                     payload: Some(position),
+                                    evaluation: false,
                                 }),
                             )?;
                             tx.commit()?;
@@ -670,6 +716,64 @@ impl RecordStore {
         }
     }
 
+    fn run_scheduled_evaluation(
+        mut self,
+        key: &ScopeKey,
+        checkpoint: Checkpoint<'_>,
+        started: i64,
+        interval: i64,
+    ) -> std::result::Result<ScheduledListingOutcome, ScheduledListingError> {
+        let progress = self
+            .validation_coverage_step(
+                key,
+                listing::MAX_IDS,
+                SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+            )
+            .map_err(ScheduledListingError::Record)?;
+        if progress.assessment != "awaiting_evaluation" {
+            let (delay, next) = if progress.assessment == "partial" {
+                (PARTIAL_DELAY, Some(checkpoint))
+            } else {
+                (interval, None)
+            };
+            let finished = now(&self.conn)?.max(started);
+            let tx = self.conn.transaction().map_err(StorageError::from)?;
+            save(&tx, key, finished, delay, "complete", next)?;
+            tx.commit().map_err(StorageError::from)?;
+            return Ok(ScheduledListingOutcome::Validation(progress));
+        }
+
+        let tx = self.conn.transaction().map_err(StorageError::from)?;
+        save(&tx, key, started, PARTIAL_DELAY, "running", Some(checkpoint))?;
+        tx.commit().map_err(StorageError::from)?;
+        let mut job = self.evaluation_job()?;
+        job.keep_local();
+        let limits = EvaluationLimits::default();
+        let result = (|| {
+            if !job.prepare(limits, EvaluationInputBudget::default())?.complete {
+                return Ok(ScheduledListingOutcome::EvaluationPending);
+            }
+            let blobs = job.prepare_blobs(limits, EvaluationBlobBudget::default())?;
+            if blobs.storage_fault {
+                return Err(StorageError::Corrupt);
+            }
+            if !blobs.checks_complete {
+                return Ok(ScheduledListingOutcome::EvaluationPending);
+            }
+            let progress = job.step(limits, EvaluationStepBudget::default())?;
+            Ok(if progress.processed_complete {
+                ScheduledListingOutcome::EvaluationCommitted
+            } else {
+                ScheduledListingOutcome::EvaluationPending
+            })
+        })();
+        match result {
+            Ok(_) | Err(StorageError::BudgetExceeded | StorageError::Capacity) => job.finish_local_step()?,
+            Err(_) => (),
+        }
+        Ok(result?)
+    }
+
     fn finish_payload_position(
         &mut self,
         key: &ScopeKey,
@@ -692,6 +796,7 @@ impl RecordStore {
                 snapshot,
                 parent: None,
                 payload: Some(position),
+                evaluation: false,
             }),
         )?;
         tx.commit()?;

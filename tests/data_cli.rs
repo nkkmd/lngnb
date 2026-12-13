@@ -815,6 +815,12 @@ fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
         assert_eq!(report(step())["outcome"], "parent_search_rejected");
         due();
         assert_eq!(report(step())["outcome"], "parent_search_blocked");
+        due();
+        assert_eq!(report(step())["outcome"], "evaluation_committed");
+        due();
+        let validation = report(step());
+        assert_eq!(validation["outcome"], "validation_incomplete");
+        assert_eq!(validation["validation_complete"], false);
         assert_eq!(report(step())["outcome"], "schedule_not_due");
         server.join().unwrap();
         return;
@@ -889,6 +895,27 @@ fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
             assert_eq!(report(step())["outcome"], "payloads_complete");
         }
     }
+    assert_eq!(report(step())["outcome"], "schedule_not_due");
+    due();
+    assert_eq!(report(step())["outcome"], "evaluation_committed");
+    let (version, dirty, published): (i64, bool, i64) = conn
+        .query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version),dirty,
+                    (SELECT count(*) FROM publication_changes) FROM evaluation_state",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((version, dirty, published), (57, false, 0));
+    due();
+    let validation = report(step());
+    assert_eq!(validation["outcome"], "validation_complete");
+    assert_eq!(validation["validation_complete"], true);
+    assert_eq!(
+        validation["validation_counts"]["valid"],
+        if require_parent { 2 } else { 1 }
+    );
+    assert_eq!(validation["validation_counts"]["pending"], 0);
     assert_eq!(report(step())["outcome"], "schedule_not_due");
     let remaining_attempts: i64 = conn
         .query_row(
