@@ -125,7 +125,8 @@ impl RecordStore {
         self.listing_write_capacity(version, 0)?;
         let tx = self.conn.transaction().map_err(StorageError::from)?;
         if version < SOURCE_ATTEMPT_SCHEMA_VERSION {
-            tx.execute_batch(ATTEMPT_SCHEMA).map_err(StorageError::from)?;
+            tx.execute_batch(ATTEMPT_SCHEMA)
+                .map_err(StorageError::from)?;
             tx.pragma_update(None, "user_version", SOURCE_ATTEMPT_SCHEMA_VERSION)
                 .map_err(StorageError::from)?;
         }

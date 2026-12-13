@@ -4,9 +4,8 @@ use lngnb::replication::{info, listing, record as remote_record, transport};
 use lngnb::storage::{
     DEFAULT_FRESHNESS_SECONDS, ListedRecordError, ListedRecordOutcome, ListingOutcome,
     ListingRunError, MAX_RECORD_COVERAGE_STEP_IDS, MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome,
-    ParentStep, PayloadCoverageProgress, RecordCoverageProgress, RecordStore, ScheduledListingOutcome,
-    SourceName,
-    SourceRegistration, ValidationCoverageProgress,
+    ParentStep, PayloadCoverageProgress, RecordCoverageProgress, RecordStore,
+    ScheduledListingOutcome, SourceName, SourceRegistration, ValidationCoverageProgress,
 };
 use std::{
     ffi::OsString,

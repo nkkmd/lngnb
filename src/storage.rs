@@ -922,8 +922,7 @@ pub use source_listing::{
     ListingOutcome, ListingRunError, MAX_RECORD_COVERAGE_STEP_IDS, MAX_RECORD_QUEUE_LIMIT,
     NextListedRecordOutcome, ParentStep, PayloadCoverageProgress, PublicRecordProgress,
     RecordCoverageProgress, RecordQueue, ScheduledListingOutcome, SourceSchedule,
-    SourceScheduleStatus,
-    ValidationCoverageProgress,
+    SourceScheduleStatus, ValidationCoverageProgress,
 };
 pub use source_registry::{SourceName, SourceRegistration};
 impl RecordStore {
