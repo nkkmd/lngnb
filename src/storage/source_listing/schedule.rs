@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 
 mod run;
 
-pub use run::ScheduledListingOutcome;
+pub use run::{ScheduledListingError, ScheduledListingOutcome};
 
 pub(super) const SCHEDULE_SCHEMA: &str = "
 CREATE TABLE replication_schedules (

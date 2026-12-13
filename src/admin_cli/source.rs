@@ -5,7 +5,8 @@ use lngnb::storage::{
     DEFAULT_FRESHNESS_SECONDS, ListedRecordError, ListedRecordOutcome, ListingOutcome,
     ListingRunError, MAX_RECORD_COVERAGE_STEP_IDS, MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome,
     ParentStep, PayloadCoverageProgress, RecordCoverageProgress, RecordStore,
-    ScheduledListingOutcome, SourceName, SourceRegistration, ValidationCoverageProgress,
+    ScheduledListingError, ScheduledListingOutcome, SourceName, SourceRegistration,
+    ValidationCoverageProgress,
 };
 use std::{
     ffi::OsString,
@@ -540,12 +541,17 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
             ca,
             page_size,
         } => {
-            let mut store = RecordStore::open(path, Default::default()).map_err(Error::Source)?;
+            let store = RecordStore::open(path, Default::default()).map_err(Error::Source)?;
             let result = store.run_scheduled_listing(&name, ca.as_deref(), selection, page_size);
             let result = match result {
                 Ok(value) => value.ok_or(Error::SourceMissing)?,
-                Err(ListingRunError::Storage(error)) => return Err(Error::Source(error)),
-                Err(ListingRunError::Remote(error)) => return Err(Error::SourceListing(error)),
+                Err(ScheduledListingError::Listing(ListingRunError::Storage(error))) => {
+                    return Err(Error::Source(error));
+                }
+                Err(ScheduledListingError::Listing(ListingRunError::Remote(error))) => {
+                    return Err(Error::SourceListing(error));
+                }
+                Err(ScheduledListingError::Record(error)) => return Err(fetch_error(error)),
             };
             let mut report = serde_json::json!({
                 "name": name.as_str(),
@@ -561,6 +567,18 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                     "schedule_not_due"
                 }
                 ScheduledListingOutcome::TimeUncertain => "time_uncertain",
+                ScheduledListingOutcome::RecordFetched(id, outcome) => {
+                    report["record_id"] = id.to_string().into();
+                    match outcome {
+                        ListedRecordOutcome::Stored => "record_stored",
+                        ListedRecordOutcome::AlreadyStored => "record_already_stored",
+                    }
+                }
+                ScheduledListingOutcome::RecordsWaiting(count) => {
+                    report["waiting_count"] = count.into();
+                    "records_waiting"
+                }
+                ScheduledListingOutcome::ListedRecordsComplete => "listed_records_complete",
                 ScheduledListingOutcome::Listing(ListingOutcome::Complete(ids)) => {
                     report["listing_complete"] = true.into();
                     report["record_id_count"] = ids.len().into();

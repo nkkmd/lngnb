@@ -52,6 +52,10 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
+    pub(super) fn retry_at(&self) -> Option<i64> {
+        self.next
+    }
+
     pub(super) fn waiting(&self, now: i64) -> bool {
         now < self.last || self.next.is_none_or(|next| now < next)
     }

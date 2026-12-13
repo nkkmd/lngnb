@@ -21,6 +21,7 @@ pub const MAX_GET_RATE: u16 = 4096;
 pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
 pub const SCHEMA_VERSION: i64 = 49;
+const SOURCE_RECORD_PHASE_SCHEMA_VERSION: i64 = 54;
 const SOURCE_ATTEMPT_SCHEMA_VERSION: i64 = 53;
 const SOURCE_SCHEDULE_SCHEMA_VERSION: i64 = 52;
 const PUBLIC_RECORD_SCHEMA_VERSION: i64 = 51;
@@ -759,6 +760,7 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
             | PUBLIC_RECORD_SCHEMA_VERSION
             | SOURCE_SCHEDULE_SCHEMA_VERSION
             | SOURCE_ATTEMPT_SCHEMA_VERSION
+            | SOURCE_RECORD_PHASE_SCHEMA_VERSION
     ) {
         return Err(StorageError::UnsupportedFormat);
     }
@@ -921,8 +923,8 @@ pub use source_listing::{
     DEFAULT_FRESHNESS_SECONDS, DiscoveryStatus, ListedRecordError, ListedRecordOutcome,
     ListingOutcome, ListingRunError, MAX_RECORD_COVERAGE_STEP_IDS, MAX_RECORD_QUEUE_LIMIT,
     NextListedRecordOutcome, ParentStep, PayloadCoverageProgress, PublicRecordProgress,
-    RecordCoverageProgress, RecordQueue, ScheduledListingOutcome, SourceSchedule,
-    SourceScheduleStatus, ValidationCoverageProgress,
+    RecordCoverageProgress, RecordQueue, ScheduledListingError, ScheduledListingOutcome,
+    SourceSchedule, SourceScheduleStatus, ValidationCoverageProgress,
 };
 pub use source_registry::{SourceName, SourceRegistration};
 impl RecordStore {
