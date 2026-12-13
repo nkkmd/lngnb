@@ -1,4 +1,4 @@
-//! 定期設定に基づく一覧照合の一ステップを実行する。
+//! 定期設定に基づく一覧照合とRecord取得を進める。
 
 use super::*;
 
@@ -152,7 +152,7 @@ fn save(
 }
 
 impl RecordStore {
-    /// 停止中の排他下で、明示設定された範囲の期限を判定して一覧照合を進める。
+    /// 停止中の排他下で、明示設定された範囲の一覧照合または掲載Record取得を進める。
     pub fn run_scheduled_listing(
         mut self,
         name: &SourceName,

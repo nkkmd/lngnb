@@ -622,10 +622,8 @@ fn scheduled_listing_advances_to_record_fetch_and_preserves_retry_waits() {
     success(cli("init", &data));
     let genesis = record("genesis");
     let genesis_id = genesis.id();
-    let knowledge = Id {
-        kind: Kind::Knowledge,
-        bytes: genesis.identity().knowledge,
-    };
+    let fixture = fixture();
+    let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
     let target = format!(
         "/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode=metadata&page_size=100"
     );
