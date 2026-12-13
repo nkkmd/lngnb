@@ -704,7 +704,12 @@ fn scheduled_listing_advances_to_record_fetch_and_preserves_retry_waits() {
             &[],
         );
         info();
-        send(&record_target, "200 OK", "application/cbor", genesis.bytes());
+        send(
+            &record_target,
+            "200 OK",
+            "application/cbor",
+            genesis.bytes(),
+        );
     });
     let step = || source_cli(&data, "source-schedule-step", &args);
     let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();

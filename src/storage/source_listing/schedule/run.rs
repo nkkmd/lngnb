@@ -193,9 +193,8 @@ impl RecordStore {
             }
             if let Some(snapshot) = previous.record_snapshot {
                 if listing_snapshot(&self.conn, &key)?.as_ref() == Some(&snapshot) {
-                    let outcome = self.run_scheduled_records(
-                        &source, ca, &key, &snapshot, started, interval,
-                    )?;
+                    let outcome = self
+                        .run_scheduled_records(&source, ca, &key, &snapshot, started, interval)?;
                     return Ok(Some(outcome));
                 }
             }
@@ -267,7 +266,11 @@ impl RecordStore {
             return Ok(ScheduledListingOutcome::RecordFetched(id, outcome));
         }
         let (result, delay, checkpoint) = if queue.waiting_count == 0 {
-            (ScheduledListingOutcome::ListedRecordsComplete, interval, None)
+            (
+                ScheduledListingOutcome::ListedRecordsComplete,
+                interval,
+                None,
+            )
         } else {
             let (delay, checkpoint) = queue.next_ready_at.map_or((interval, None), |next| {
                 ((next - started).max(1), Some(snapshot))

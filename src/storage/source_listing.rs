@@ -491,8 +491,11 @@ fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Optio
         if let Some(attempt) = attempts.get(&bytes).filter(|attempt| attempt.waiting(now)) {
             queue.waiting_count += 1;
             if let Some(next) = attempt.retry_at() {
-                queue.next_ready_at =
-                    Some(queue.next_ready_at.map_or(next, |current| current.min(next)));
+                queue.next_ready_at = Some(
+                    queue
+                        .next_ready_at
+                        .map_or(next, |current| current.min(next)),
+                );
             }
             if queue.waiting_records.len() < limit {
                 queue
