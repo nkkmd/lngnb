@@ -621,6 +621,25 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                 }
                 ScheduledListingOutcome::PayloadsComplete => "payloads_complete",
                 ScheduledListingOutcome::PayloadsBlocked => "payloads_blocked",
+                ScheduledListingOutcome::EvaluationPending => "evaluation_pending",
+                ScheduledListingOutcome::EvaluationCommitted => "evaluation_committed",
+                ScheduledListingOutcome::Validation(progress) => {
+                    report["validation_coverage"] = validation_coverage_json(&progress);
+                    report["validation_complete"] = serde_json::json!(progress.complete);
+                    if let Some(counts) = progress.counts {
+                        report["validation_counts"] = serde_json::json!({
+                            "valid": counts.valid,
+                            "invalid": counts.invalid,
+                            "pending": counts.pending,
+                        });
+                    }
+                    match progress.complete {
+                        Some(true) => "validation_complete",
+                        Some(false) => "validation_incomplete",
+                        None if progress.assessment == "partial" => "validation_partial",
+                        None => "validation_unassessed",
+                    }
+                }
                 ScheduledListingOutcome::Listing(ListingOutcome::Complete(ids)) => {
                     report["listing_complete"] = true.into();
                     report["record_id_count"] = ids.len().into();

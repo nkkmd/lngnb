@@ -22,6 +22,7 @@ pub const PUBLIC_GET_WINDOW: std::time::Duration = std::time::Duration::from_sec
 pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
 pub const SCHEMA_VERSION: i64 = 49;
 const SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION: i64 = 56;
+const SOURCE_EVALUATION_PHASE_SCHEMA_VERSION: i64 = 57;
 const SOURCE_PARENT_PHASE_SCHEMA_VERSION: i64 = 55;
 const SOURCE_RECORD_PHASE_SCHEMA_VERSION: i64 = 54;
 const SOURCE_ATTEMPT_SCHEMA_VERSION: i64 = 53;
@@ -765,6 +766,7 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
             | SOURCE_RECORD_PHASE_SCHEMA_VERSION
             | SOURCE_PARENT_PHASE_SCHEMA_VERSION
             | SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION
+            | SOURCE_EVALUATION_PHASE_SCHEMA_VERSION
     ) {
         return Err(StorageError::UnsupportedFormat);
     }

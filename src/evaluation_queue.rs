@@ -27,6 +27,7 @@ pub struct EvaluationProgress {
 pub struct EvaluationJob {
     pub(super) writer: RecordWriter,
     pub(super) started_clean: bool,
+    local_only: bool,
     #[cfg(test)]
     pub(super) pause_at: Option<&'static str>,
 }
@@ -43,6 +44,7 @@ impl RecordStore {
         Ok(EvaluationJob {
             writer: RecordWriter::new(self),
             started_clean,
+            local_only: false,
             #[cfg(test)]
             pause_at: None,
         })
@@ -367,6 +369,17 @@ fn load(store: &RecordStore, budget: &Budget) -> Result<Option<Saved>> {
     }))
 }
 impl EvaluationJob {
+    pub(in crate::storage) fn keep_local(&mut self) {
+        self.local_only = true;
+    }
+
+    pub(in crate::storage) fn finish_local_step(self) -> Result<()> {
+        if !self.started_clean {
+            return Err(StorageError::NeedsReview);
+        }
+        self.pause()
+    }
+
     pub fn step(
         &mut self,
         limits: EvaluationLimits,
@@ -484,8 +497,9 @@ impl EvaluationJob {
             }
         }
         if complete {
-            let auto_publication = (self.started_clean && self.writer.publication_block.is_none())
-                .then_some(&self.writer.store);
+            let auto_publication =
+                (self.started_clean && !self.local_only && self.writer.publication_block.is_none())
+                    .then_some(&self.writer.store);
             publish(&tx, &mut c, limits, auto_publication)?;
             self.writer.store.refresh_disclosures(&tx, None, None)?;
             c.budget.check()?;

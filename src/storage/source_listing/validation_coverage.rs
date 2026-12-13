@@ -397,7 +397,6 @@ impl RecordStore {
             return Err(StorageError::BudgetExceeded.into());
         }
         let limits = Limits::default();
-        let deadline = Instant::now() + Timeouts::default().total;
         let mut store = Self::open_locked(path, limits)?;
         if state(&store.conn)? != StartupState::Clean {
             return Err(StorageError::NeedsReview.into());
@@ -411,32 +410,35 @@ impl RecordStore {
             return Ok(None);
         }
         let key = ScopeKey::load(&store.conn, name, selection)?;
-        let ids = complete_listing_ids(&store.conn, &key)?.ok_or(ListedRecordError::NoListing)?;
+        Ok(Some(store.validation_coverage_step(&key, limit, version)?))
+    }
+
+    pub(super) fn validation_coverage_step(
+        &mut self,
+        key: &ScopeKey,
+        limit: usize,
+        version: i64,
+    ) -> std::result::Result<ValidationCoverageProgress, ListedRecordError> {
+        let deadline = Instant::now() + Timeouts::default().total;
+        let limits = self.limits;
+        let ids = complete_listing_ids(&self.conn, key)?.ok_or(ListedRecordError::NoListing)?;
         if ids.is_empty() {
-            return Ok(Some(ValidationCoverageProgress {
+            return Ok(ValidationCoverageProgress {
                 listed_cursor: 0,
                 assessment: "current",
                 complete: Some(true),
                 counts: Some(ValidationCoverage::default()),
-            }));
+            });
         }
-        let current: bool = store
-            .conn
-            .query_row(
-                "SELECT dirty=0 AND generation IS NOT NULL FROM evaluation_state WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(StorageError::from)?;
-        if !current {
-            return Ok(Some(ValidationCoverageProgress {
+        if !evaluation_current(&self.conn)? {
+            return Ok(ValidationCoverageProgress {
                 listed_cursor: 0,
                 assessment: "awaiting_evaluation",
                 complete: Some(false),
                 counts: None,
-            }));
+            });
         }
-        let capacity = store.capacity()?;
+        let capacity = self.capacity()?;
         if capacity.available
             <= capacity
                 .reserved_floor
@@ -444,12 +446,20 @@ impl RecordStore {
         {
             return Err(StorageError::Capacity.into());
         }
-        let tx = store.conn.transaction().map_err(StorageError::from)?;
+        let tx = self.conn.transaction().map_err(StorageError::from)?;
         prepare_schema(&tx, version)?;
-        let result = step(&tx, &store.dir, &key, &ids, limit, deadline, limits)?;
+        let result = step(&tx, &self.dir, key, &ids, limit, deadline, limits)?;
         tx.commit().map_err(StorageError::from)?;
-        Ok(Some(result))
+        Ok(result)
     }
+}
+
+fn evaluation_current(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT dirty=0 AND generation IS NOT NULL FROM evaluation_state WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 pub(super) fn prepare_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
