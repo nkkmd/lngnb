@@ -314,7 +314,9 @@ impl RecordStore {
                         payload: previous.payload,
                     };
                     let outcome = if checkpoint.payload.is_some() {
-                        self.run_scheduled_payloads(&source, ca, &key, checkpoint, started, interval)?
+                        self.run_scheduled_payloads(
+                            &source, ca, &key, checkpoint, started, interval,
+                        )?
                     } else if checkpoint.parent.is_some() {
                         self.run_scheduled_parents(
                             &source, ca, &key, checkpoint, started, interval,

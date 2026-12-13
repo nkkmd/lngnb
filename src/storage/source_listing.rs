@@ -755,12 +755,8 @@ impl RecordStore {
         &self,
         blob: BlobDeclaration,
     ) -> std::result::Result<Option<BlobStored>, ListedRecordError> {
-        let found = Self::verified_blob(
-            &self.conn,
-            &self.dir,
-            self.limits.scan_blob_bytes,
-            blob.id,
-        )?;
+        let found =
+            Self::verified_blob(&self.conn, &self.dir, self.limits.scan_blob_bytes, blob.id)?;
         match found {
             Some((_, actual)) if actual != blob.length => Err(ListedRecordError::BlobLength),
             Some((_, actual)) => Ok(Some(BlobStored {
