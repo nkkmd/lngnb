@@ -718,13 +718,14 @@ fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_source_request(&mut stream);
             assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
-            write!(
-                stream,
+            // The client can close as soon as it reads a non-200 status line.
+            let mut response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n",
                 data.len()
             )
-            .unwrap();
-            stream.write_all(data).unwrap();
+            .into_bytes();
+            response.extend_from_slice(data);
+            stream.write_all(&response).unwrap();
         };
         let info = || {
             send(
