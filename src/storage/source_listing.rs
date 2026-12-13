@@ -33,7 +33,7 @@ pub use public_observation::PublicRecordProgress;
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub(super) use retry::RETRY_SCHEMA;
-pub use schedule::{SourceSchedule, SourceScheduleStatus};
+pub use schedule::{ScheduledListingOutcome, SourceSchedule, SourceScheduleStatus};
 pub(super) use validation_coverage::VALIDATION_COVERAGE_SCHEMA;
 pub use validation_coverage::ValidationCoverageProgress;
 
@@ -143,6 +143,10 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
             PUBLIC_RECORD_SCHEMA_VERSION,
         ),
         ("replication_schedules", SOURCE_SCHEDULE_SCHEMA_VERSION),
+        (
+            "replication_schedule_attempts",
+            SOURCE_ATTEMPT_SCHEMA_VERSION,
+        ),
     ] {
         let present: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",

@@ -4,8 +4,8 @@ use lngnb::replication::{info, listing, record as remote_record, transport};
 use lngnb::storage::{
     DEFAULT_FRESHNESS_SECONDS, ListedRecordError, ListedRecordOutcome, ListingOutcome,
     ListingRunError, MAX_RECORD_COVERAGE_STEP_IDS, MAX_RECORD_QUEUE_LIMIT, NextListedRecordOutcome,
-    ParentStep, PayloadCoverageProgress, RecordCoverageProgress, RecordStore, SourceName,
-    SourceRegistration, ValidationCoverageProgress,
+    ParentStep, PayloadCoverageProgress, RecordCoverageProgress, RecordStore,
+    ScheduledListingOutcome, SourceName, SourceRegistration, ValidationCoverageProgress,
 };
 use std::{
     ffi::OsString,
@@ -29,6 +29,12 @@ pub(super) enum Action {
     LiveStatus(SourceName, listing::Selection, u64),
     FreshnessDisclosure(SourceName, listing::Selection, bool),
     Schedule(SourceName, listing::Selection, ScheduleAction),
+    ScheduledListing {
+        name: SourceName,
+        selection: listing::Selection,
+        ca: Option<PathBuf>,
+        page_size: usize,
+    },
     Contact {
         name: SourceName,
         ca: Option<PathBuf>,
@@ -82,11 +88,13 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let live_status = command == "source-status-live";
     let status = live_status || command == "source-status";
     let schedule_enable = command == "source-schedule-enable";
+    let schedule_step = command == "source-schedule-step";
     let schedule =
         schedule_enable || matches!(command, "source-schedule-show" | "source-schedule-disable");
     let allow_freshness = command == "source-freshness-allow";
     let freshness_disclosure = allow_freshness || command == "source-freshness-revoke";
     let contact = records
+        || schedule_step
         || fetch
         || next
         || parent
@@ -103,6 +111,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
         || status
         || freshness_disclosure
         || schedule
+        || schedule_step
         || coverage_step;
     let pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() || pairs.len() > 35 {
@@ -180,7 +189,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--page-size") if records && page_size.is_none() => {
+            Some("--page-size") if (records || schedule_step) && page_size.is_none() => {
                 page_size = Some(
                     value
                         .to_str()
@@ -293,6 +302,16 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             selection()?,
             queue_limit.unwrap_or(MAX_RECORD_COVERAGE_STEP_IDS),
         )
+    } else if schedule_step {
+        if scope.is_none() || mode.is_none() {
+            return Err(usage());
+        }
+        Action::ScheduledListing {
+            name,
+            selection: selection()?,
+            ca,
+            page_size: page_size.unwrap_or(100),
+        }
     } else if schedule {
         if scope.is_none() || mode.is_none() {
             return Err(usage());
@@ -511,6 +530,50 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                     "valid":counts.valid,"invalid":counts.invalid,"pending":counts.pending,
                 })),
             });
+            return writeln!(output, "{report}")
+                .and_then(|()| output.flush())
+                .map_err(|_| Error::SourceOutput);
+        }
+        Action::ScheduledListing {
+            name,
+            selection,
+            ca,
+            page_size,
+        } => {
+            let mut store = RecordStore::open(path, Default::default()).map_err(Error::Source)?;
+            let result = store.run_scheduled_listing(&name, ca.as_deref(), selection, page_size);
+            let result = match result {
+                Ok(value) => value.ok_or(Error::SourceMissing)?,
+                Err(ListingRunError::Storage(error)) => return Err(Error::Source(error)),
+                Err(ListingRunError::Remote(error)) => return Err(Error::SourceListing(error)),
+            };
+            let mut report = serde_json::json!({
+                "name": name.as_str(),
+                "knowledge_id": selection.knowledge.to_string(),
+                "genesis_record_id": selection.genesis.to_string(),
+                "scope": selection.scope.as_str(),
+                "mode": selection.mode.as_str(),
+            });
+            let outcome = match result {
+                ScheduledListingOutcome::Disabled => "schedule_disabled",
+                ScheduledListingOutcome::NotDue { next_attempt } => {
+                    report["next_attempt_unix"] = next_attempt.into();
+                    "schedule_not_due"
+                }
+                ScheduledListingOutcome::TimeUncertain => "time_uncertain",
+                ScheduledListingOutcome::Listing(ListingOutcome::Complete(ids)) => {
+                    report["listing_complete"] = true.into();
+                    report["record_id_count"] = ids.len().into();
+                    "listing_saved"
+                }
+                ScheduledListingOutcome::Listing(ListingOutcome::Partial { count, expires_at }) => {
+                    report["listing_complete"] = false.into();
+                    report["record_id_count"] = count.into();
+                    report["snapshot_expires_at"] = expires_at.into();
+                    "listing_partial"
+                }
+            };
+            report["outcome"] = outcome.into();
             return writeln!(output, "{report}")
                 .and_then(|()| output.flush())
                 .map_err(|_| Error::SourceOutput);

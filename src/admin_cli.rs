@@ -69,6 +69,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, AppError> {
         | "source-fetch-blob"
         | "source-status"
         | "source-status-live"
+        | "source-schedule-step"
         | "source-schedule-enable"
         | "source-schedule-show"
         | "source-schedule-disable"

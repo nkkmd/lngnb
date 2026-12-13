@@ -237,7 +237,11 @@ Genesisが未着の間にたどった親は、Genesisを保持してから発行
 ./target/release/lngnb admin source-schedule-enable --data-dir PATH --name NAME --knowledge-id ID --genesis-id ID --scope public --mode metadata --interval-seconds 3600
 ```
 
-`source-schedule-show` と `source-schedule-disable` は同じ対象指定を受け取り、`--interval-seconds` は不要です。間隔は正の32ビット整数秒で、同じ設定を繰り返しても設定時刻は変わりません。最初の有効化で保存形式を52へ更新します。設定は停止中の管理CLIで扱います。定期ジョブの実行と再開は後続です。
+`source-schedule-show` と `source-schedule-disable` は同じ対象指定を受け取り、`--interval-seconds` は不要です。間隔は正の32ビット整数秒で、同じ設定を繰り返しても設定時刻は変わりません。最初の有効化で保存形式を52へ更新します。設定は停止中の管理CLIで扱います。
+
+停止中の `source-schedule-step` に同じ対象範囲を指定すると、定期設定と次の許可時刻を照合し、実行期限に達した場合に一覧照合を一回進めます。必要に応じて `--page-size` と `--ca-file` を指定します。最初の実行は有効化後から可能です。未設定・期限前・時計逆行のときは通信せず、それぞれ `schedule_disabled`、`schedule_not_due`、`time_uncertain` を返します。
+
+通信前に開始を保存し、中断で結果が残らないときは開始から60秒後に再試行できます。処理予算で停止した場合は5秒後から保存済みの一覧位置を再利用できます。全ページ照合が完了した場合と通信等に失敗した場合は、処理終了時点から設定間隔を空けます。初回の期限到達時は保存形式を53へ更新します。設定を変更または解除すると定期試行の待機時刻を消去します。定期実行の自動呼出し、Record・必要親・Blobの取得と評価への接続は後続です。
 
 
 ## Restricted投稿トークンの管理
