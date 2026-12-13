@@ -203,6 +203,25 @@ fn settled(conn: &Connection, key: &ScopeKey, root: Id) -> Result<ParentStep> {
     }
 }
 
+pub(super) fn has_frontier(conn: &Connection, key: &ScopeKey, root: Id) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM replication_parent_frontier WHERE source_generation=?1
+         AND profile=?2 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6 AND root_id=?7)",
+        key.record_params(&root.bytes),
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn reclaim_drained(tx: &Transaction<'_>, key: &ScopeKey, root: Id) -> Result<()> {
+    tx.execute(
+        "DELETE FROM replication_parent_frontier WHERE source_generation=?1
+         AND profile=?2 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6
+         AND root_id=?7 AND state=1",
+        key.record_params(&root.bytes),
+    )?;
+    Ok(())
+}
+
 pub(super) fn next_retry_for_root(
     conn: &Connection,
     key: &ScopeKey,
@@ -266,7 +285,7 @@ impl RecordStore {
         selection: Selection,
         root: Id,
     ) -> std::result::Result<ParentStep, ListedRecordError> {
-        self.run_parent_step_with(source, ca, selection, root, |_, _| Ok(()))
+        self.run_parent_step_with(source, ca, selection, root, false, |_, _| Ok(()))
     }
 
     pub(super) fn run_parent_step_with(
@@ -275,6 +294,7 @@ impl RecordStore {
         ca: Option<&Path>,
         selection: Selection,
         root: Id,
+        reject_wrong_root: bool,
         finish: impl FnOnce(&mut Self, &ParentStep) -> Result<()>,
     ) -> std::result::Result<ParentStep, ListedRecordError> {
         let deadline = Instant::now() + Timeouts::default().total;
@@ -286,9 +306,21 @@ impl RecordStore {
         let record = self
             .record(root)?
             .ok_or(ListedRecordError::ChildNotStored)?;
-        remote_record::check_scope(&record, selection)?;
-        if record.kind() != RecordKind::Revision {
-            return Err(ListedRecordError::NotRequiredParent);
+        let root_error = match remote_record::check_scope(&record, selection) {
+            Ok(()) if record.kind() == RecordKind::Revision => None,
+            Ok(()) => Some(ListedRecordError::NotRequiredParent),
+            Err(remote_record::Error::ScopeMismatch) => {
+                Some(remote_record::Error::ScopeMismatch.into())
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(error) = root_error {
+            if reject_wrong_root {
+                let result = ParentStep::Rejected;
+                finish(&mut self, &result)?;
+                return Ok(result);
+            }
+            return Err(error);
         }
 
         let version = source_registry::schema_version(&self.conn)?;

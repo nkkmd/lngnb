@@ -37,12 +37,14 @@ ALTER TABLE replication_schedule_attempts
  ADD COLUMN parent_index INTEGER CHECK(parent_index IS NULL OR parent_index BETWEEN 0 AND 100000);
 ALTER TABLE replication_schedule_attempts
  ADD COLUMN parent_blocked INTEGER NOT NULL DEFAULT 0 CHECK(parent_blocked IN (0,1));
+ALTER TABLE replication_schedule_attempts
+ ADD COLUMN parent_owned INTEGER CHECK(parent_owned IS NULL OR parent_owned IN (0,1));
 DROP TRIGGER replication_schedule_listing_changed;
 CREATE TRIGGER replication_schedule_listing_changed
  AFTER UPDATE OF snapshot,record_ids ON replication_listings
  WHEN OLD.snapshot IS NOT NEW.snapshot OR OLD.record_ids IS NOT NEW.record_ids
  BEGIN
-     UPDATE replication_schedule_attempts SET record_snapshot=NULL,parent_index=NULL,parent_blocked=0
+     UPDATE replication_schedule_attempts SET record_snapshot=NULL,parent_index=NULL,parent_blocked=0,parent_owned=NULL
      WHERE source_generation=OLD.source_generation AND profile=OLD.profile
        AND knowledge=OLD.knowledge AND genesis=OLD.genesis
        AND scope=OLD.scope AND mode=OLD.mode;
@@ -97,6 +99,7 @@ struct Observation {
 struct ParentPosition {
     index: usize,
     blocked: bool,
+    owned: Option<bool>,
 }
 
 struct Checkpoint<'a> {
@@ -114,9 +117,9 @@ fn observation(conn: &Connection, key: &ScopeKey, version: i64) -> Result<Option
         "NULL"
     };
     let parent = if version >= SOURCE_PARENT_PHASE_SCHEMA_VERSION {
-        "parent_index,parent_blocked"
+        "parent_index,parent_blocked,parent_owned"
     } else {
-        "NULL,0"
+        "NULL,0,NULL"
     };
     Ok(conn
         .query_row(
@@ -129,11 +132,16 @@ fn observation(conn: &Connection, key: &ScopeKey, version: i64) -> Result<Option
             |row| {
                 let index: Option<usize> = row.get(3)?;
                 let blocked = row.get(4)?;
+                let owned = row.get(5)?;
                 Ok(Observation {
                     last_clock: row.get(0)?,
                     next_attempt: row.get(1)?,
                     record_snapshot: row.get(2)?,
-                    parent: index.map(|index| ParentPosition { index, blocked }),
+                    parent: index.map(|index| ParentPosition {
+                        index,
+                        blocked,
+                        owned,
+                    }),
                 })
             },
         )
@@ -172,11 +180,12 @@ fn save(
     let record_snapshot = checkpoint.as_ref().map(|value| value.snapshot);
     let parent = checkpoint.and_then(|value| value.parent);
     tx.execute(
-        "INSERT INTO replication_schedule_attempts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+        "INSERT INTO replication_schedule_attempts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
          ON CONFLICT(source_generation,profile,knowledge,genesis,scope,mode)
          DO UPDATE SET last_clock=excluded.last_clock,next_attempt=excluded.next_attempt,
                        outcome=excluded.outcome,record_snapshot=excluded.record_snapshot,
-                       parent_index=excluded.parent_index,parent_blocked=excluded.parent_blocked",
+                       parent_index=excluded.parent_index,parent_blocked=excluded.parent_blocked,
+                       parent_owned=excluded.parent_owned",
         params![
             source,
             profile,
@@ -189,7 +198,8 @@ fn save(
             outcome,
             record_snapshot,
             parent.map(|value| value.index),
-            parent.is_some_and(|value| value.blocked)
+            parent.is_some_and(|value| value.blocked),
+            parent.and_then(|value| value.owned)
         ],
     )?;
     Ok(())
@@ -353,6 +363,7 @@ impl RecordStore {
                     parent: Some(ParentPosition {
                         index: 0,
                         blocked: false,
+                        owned: None,
                     }),
                 }),
             )
@@ -408,6 +419,9 @@ impl RecordStore {
             kind: Kind::Record,
             bytes,
         };
+        if position.owned.is_none() {
+            position.owned = Some(!parents::has_frontier(&tx, key, root)?);
+        }
         let snapshot = checkpoint.snapshot;
         save(
             &tx,
@@ -421,7 +435,7 @@ impl RecordStore {
             }),
         )?;
         tx.commit().map_err(StorageError::from)?;
-        let result = self.run_parent_step_with(source, ca, key.selection, root, |store, result| {
+        let finish = |store: &mut Self, result: &ParentStep| {
             let finished = now(&store.conn)?.max(started);
             let mut delay = PARTIAL_DELAY;
             match result {
@@ -441,6 +455,12 @@ impl RecordStore {
                 ParentStep::Partial { .. } | ParentStep::Stored { .. } => (),
             }
             let tx = store.conn.transaction()?;
+            if matches!(result, ParentStep::Drained) && position.owned == Some(true) {
+                parents::reclaim_drained(&tx, key, root)?;
+            }
+            if ids.get(position.index) != Some(&root.bytes) {
+                position.owned = None;
+            }
             save(
                 &tx,
                 key,
@@ -454,8 +474,8 @@ impl RecordStore {
             )?;
             tx.commit()?;
             Ok(())
-        });
-        result
+        };
+        self.run_parent_step_with(source, ca, key.selection, root, true, finish)
             .map(ScheduledListingOutcome::Parent)
             .map_err(ScheduledListingError::Record)
     }

@@ -614,15 +614,26 @@ fn source_save_listing_continues_after_the_job_id_budget() {
 
 #[test]
 fn scheduled_listing_advances_to_record_fetch_and_preserves_retry_waits() {
-    run_scheduled_record_fixture(false);
+    run_scheduled_record_fixture(ScheduledFixture::ListedGenesis);
 }
 
 #[test]
 fn scheduled_listing_advances_to_required_parent_and_preserves_retry_waits() {
-    run_scheduled_record_fixture(true);
+    run_scheduled_record_fixture(ScheduledFixture::MissingGenesis);
 }
 
-fn run_scheduled_record_fixture(require_parent: bool) {
+#[test]
+fn scheduled_parent_step_advances_past_a_locally_held_record_in_another_scope() {
+    run_scheduled_record_fixture(ScheduledFixture::WrongScope);
+}
+
+enum ScheduledFixture {
+    ListedGenesis,
+    MissingGenesis,
+    WrongScope,
+}
+
+fn run_scheduled_record_fixture(scenario: ScheduledFixture) {
     use lngnb::id::Kind;
     use std::{io::Write, net::TcpListener};
 
@@ -631,6 +642,8 @@ fn run_scheduled_record_fixture(require_parent: bool) {
     success(cli("init", &data));
     let genesis = record("genesis");
     let genesis_id = genesis.id();
+    let wrong_scope = matches!(scenario, ScheduledFixture::WrongScope);
+    let require_parent = !matches!(scenario, ScheduledFixture::ListedGenesis);
     let listed = record(if require_parent {
         "revision"
     } else {
@@ -638,7 +651,17 @@ fn run_scheduled_record_fixture(require_parent: bool) {
     });
     let listed_id = listed.id();
     let fixture = fixture();
-    let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
+    let knowledge = if wrong_scope {
+        let mut writer = RecordStore::open(&data, Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        writer.insert(&listed).unwrap();
+        writer.finish().unwrap();
+        Id::random_knowledge().unwrap()
+    } else {
+        Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap()
+    };
     let target = format!(
         "/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode=metadata&page_size=100"
     );
@@ -710,6 +733,9 @@ fn run_scheduled_record_fixture(require_parent: bool) {
             .to_string()
             .as_bytes(),
         );
+        if wrong_scope {
+            return;
+        }
         info();
         send(
             &record_target,
@@ -747,6 +773,17 @@ fn run_scheduled_record_fixture(require_parent: bool) {
         )
         .unwrap();
     };
+    if wrong_scope {
+        due();
+        assert_eq!(report(step())["outcome"], "listed_records_complete");
+        due();
+        assert_eq!(report(step())["outcome"], "parent_search_rejected");
+        due();
+        assert_eq!(report(step())["outcome"], "parent_search_blocked");
+        assert_eq!(report(step())["outcome"], "schedule_not_due");
+        server.join().unwrap();
+        return;
+    }
     due();
     reject(step(), 1);
     conn.execute(
@@ -784,6 +821,14 @@ fn run_scheduled_record_fixture(require_parent: bool) {
         assert_eq!(stored["record_id"], genesis_id.to_string());
         due();
         assert_eq!(report(step())["outcome"], "parent_search_drained");
+        let frontier_count: usize = conn
+            .query_row(
+                "SELECT count(*) FROM replication_parent_frontier",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(frontier_count, 0);
     }
     due();
     assert_eq!(report(step())["outcome"], "parent_search_complete");
