@@ -744,13 +744,23 @@ impl RecordStore {
         }
 
         let tx = self.conn.transaction().map_err(StorageError::from)?;
-        save(&tx, key, started, PARTIAL_DELAY, "running", Some(checkpoint))?;
+        save(
+            &tx,
+            key,
+            started,
+            PARTIAL_DELAY,
+            "running",
+            Some(checkpoint),
+        )?;
         tx.commit().map_err(StorageError::from)?;
         let mut job = self.evaluation_job()?;
         job.keep_local();
         let limits = EvaluationLimits::default();
         let result = (|| {
-            if !job.prepare(limits, EvaluationInputBudget::default())?.complete {
+            if !job
+                .prepare(limits, EvaluationInputBudget::default())?
+                .complete
+            {
                 return Ok(ScheduledListingOutcome::EvaluationPending);
             }
             let blobs = job.prepare_blobs(limits, EvaluationBlobBudget::default())?;
@@ -768,7 +778,9 @@ impl RecordStore {
             })
         })();
         match result {
-            Ok(_) | Err(StorageError::BudgetExceeded | StorageError::Capacity) => job.finish_local_step()?,
+            Ok(_) | Err(StorageError::BudgetExceeded | StorageError::Capacity) => {
+                job.finish_local_step()?
+            }
             Err(_) => (),
         }
         Ok(result?)

@@ -497,10 +497,9 @@ impl EvaluationJob {
             }
         }
         if complete {
-            let auto_publication = (self.started_clean
-                && !self.local_only
-                && self.writer.publication_block.is_none())
-            .then_some(&self.writer.store);
+            let auto_publication =
+                (self.started_clean && !self.local_only && self.writer.publication_block.is_none())
+                    .then_some(&self.writer.store);
             publish(&tx, &mut c, limits, auto_publication)?;
             self.writer.store.refresh_disclosures(&tx, None, None)?;
             c.budget.check()?;
