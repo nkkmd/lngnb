@@ -14,6 +14,8 @@ use std::{
     net::IpAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +37,7 @@ pub(super) enum Action {
         selection: listing::Selection,
         ca: Option<PathBuf>,
         page_size: usize,
+        continuous: bool,
     },
     Contact {
         name: SourceName,
@@ -89,7 +92,8 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
     let live_status = command == "source-status-live";
     let status = live_status || command == "source-status";
     let schedule_enable = command == "source-schedule-enable";
-    let schedule_step = command == "source-schedule-step";
+    let continuous = command == "source-schedule-run";
+    let schedule_step = continuous || command == "source-schedule-step";
     let schedule =
         schedule_enable || matches!(command, "source-schedule-show" | "source-schedule-disable");
     let allow_freshness = command == "source-freshness-allow";
@@ -312,6 +316,7 @@ pub(super) fn parse(command: &str, args: &[OsString]) -> Result<Command, AppErro
             selection: selection()?,
             ca,
             page_size: page_size.unwrap_or(100),
+            continuous,
         }
     } else if schedule {
         if scope.is_none() || mode.is_none() {
@@ -540,122 +545,17 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
             selection,
             ca,
             page_size,
+            continuous,
         } => {
-            let store = RecordStore::open(path, Default::default()).map_err(Error::Source)?;
-            let result = store.run_scheduled_listing(&name, ca.as_deref(), selection, page_size);
-            let result = match result {
-                Ok(value) => value.ok_or(Error::SourceMissing)?,
-                Err(ScheduledListingError::Listing(ListingRunError::Storage(error))) => {
-                    return Err(Error::Source(error));
-                }
-                Err(ScheduledListingError::Listing(ListingRunError::Remote(error))) => {
-                    return Err(Error::SourceListing(error));
-                }
-                Err(ScheduledListingError::Record(error)) => return Err(fetch_error(error)),
-            };
-            let mut report = serde_json::json!({
-                "name": name.as_str(),
-                "knowledge_id": selection.knowledge.to_string(),
-                "genesis_record_id": selection.genesis.to_string(),
-                "scope": selection.scope.as_str(),
-                "mode": selection.mode.as_str(),
-            });
-            let outcome = match result {
-                ScheduledListingOutcome::Disabled => "schedule_disabled",
-                ScheduledListingOutcome::NotDue { next_attempt } => {
-                    report["next_attempt_unix"] = next_attempt.into();
-                    "schedule_not_due"
-                }
-                ScheduledListingOutcome::TimeUncertain => "time_uncertain",
-                ScheduledListingOutcome::RecordFetched(id, outcome) => {
-                    report["record_id"] = id.to_string().into();
-                    match outcome {
-                        ListedRecordOutcome::Stored => "record_stored",
-                        ListedRecordOutcome::AlreadyStored => "record_already_stored",
-                    }
-                }
-                ScheduledListingOutcome::RecordsWaiting(count) => {
-                    report["waiting_count"] = count.into();
-                    "records_waiting"
-                }
-                ScheduledListingOutcome::ListedRecordsComplete => "listed_records_complete",
-                ScheduledListingOutcome::Parent(step) => match step {
-                    ParentStep::Stored { id, depth } => {
-                        report["record_id"] = id.to_string().into();
-                        report["depth"] = depth.into();
-                        "parent_stored"
-                    }
-                    ParentStep::Waiting {
-                        id,
-                        depth,
-                        reason,
-                        next_attempt_unix,
-                    } => {
-                        report["record_id"] = id.to_string().into();
-                        report["depth"] = depth.into();
-                        report["reason"] = reason.into();
-                        report["next_attempt_unix"] = next_attempt_unix.into();
-                        "parent_search_waiting"
-                    }
-                    ParentStep::Partial { depth } => {
-                        report["depth"] = depth.into();
-                        "parent_search_partial"
-                    }
-                    ParentStep::Drained => "parent_search_drained",
-                    ParentStep::Rejected => "parent_search_rejected",
-                },
-                ScheduledListingOutcome::ParentsComplete => "parent_search_complete",
-                ScheduledListingOutcome::ParentsBlocked => "parent_search_blocked",
-                ScheduledListingOutcome::Payload(stored) => {
-                    report["blob_id"] = stored.id.to_string().into();
-                    report["byte_length"] = stored.byte_length.into();
-                    if stored.newly_retained {
-                        "payload_stored"
-                    } else {
-                        "payload_already_stored"
-                    }
-                }
-                ScheduledListingOutcome::PayloadBlocked(revision) => {
-                    report["record_id"] = revision.to_string().into();
-                    "payload_unavailable"
-                }
-                ScheduledListingOutcome::PayloadsComplete => "payloads_complete",
-                ScheduledListingOutcome::PayloadsBlocked => "payloads_blocked",
-                ScheduledListingOutcome::EvaluationPending => "evaluation_pending",
-                ScheduledListingOutcome::EvaluationCommitted => "evaluation_committed",
-                ScheduledListingOutcome::Validation(progress) => {
-                    report["validation_coverage"] = validation_coverage_json(&progress);
-                    report["validation_complete"] = serde_json::json!(progress.complete);
-                    if let Some(counts) = progress.counts {
-                        report["validation_counts"] = serde_json::json!({
-                            "valid": counts.valid,
-                            "invalid": counts.invalid,
-                            "pending": counts.pending,
-                        });
-                    }
-                    match progress.complete {
-                        Some(true) => "validation_complete",
-                        Some(false) => "validation_incomplete",
-                        None if progress.assessment == "partial" => "validation_partial",
-                        None => "validation_unassessed",
-                    }
-                }
-                ScheduledListingOutcome::Listing(ListingOutcome::Complete(ids)) => {
-                    report["listing_complete"] = true.into();
-                    report["record_id_count"] = ids.len().into();
-                    "listing_saved"
-                }
-                ScheduledListingOutcome::Listing(ListingOutcome::Partial { count, expires_at }) => {
-                    report["listing_complete"] = false.into();
-                    report["record_id_count"] = count.into();
-                    report["snapshot_expires_at"] = expires_at.into();
-                    "listing_partial"
-                }
-            };
-            report["outcome"] = outcome.into();
-            return writeln!(output, "{report}")
-                .and_then(|()| output.flush())
-                .map_err(|_| Error::SourceOutput);
+            return run_schedule(
+                path,
+                &name,
+                selection,
+                ca.as_deref(),
+                page_size,
+                continuous,
+                output,
+            );
         }
         Action::Schedule(name, selection, operation) => {
             let status = match operation {
@@ -1052,6 +952,194 @@ fn record_coverage_json(progress: &RecordCoverageProgress) -> serde_json::Value 
         "checked_records": progress.checked_records,
         "finished": progress.finished,
     })
+}
+
+fn run_schedule(
+    path: &Path,
+    name: &SourceName,
+    selection: listing::Selection,
+    ca: Option<&Path>,
+    page_size: usize,
+    continuous: bool,
+    output: &mut impl Write,
+) -> Result<(), Error> {
+    let signals = continuous
+        .then(crate::admin_server::Signals::install)
+        .transpose()
+        .map_err(Error::Server)?;
+    let stopped = || {
+        signals
+            .as_ref()
+            .is_some_and(|signals| signals.stop.load(Ordering::Relaxed))
+    };
+    let scope = serde_json::json!({
+        "name": name.as_str(),
+        "knowledge_id": selection.knowledge.to_string(),
+        "genesis_record_id": selection.genesis.to_string(),
+        "scope": selection.scope.as_str(),
+        "mode": selection.mode.as_str(),
+    });
+    while !stopped() {
+        let store = RecordStore::open(path, Default::default()).map_err(Error::Source)?;
+        let result = store
+            .run_scheduled_listing(name, ca, selection, page_size)
+            .map_err(|error| match error {
+                ScheduledListingError::Listing(ListingRunError::Storage(error)) => {
+                    Error::Source(error)
+                }
+                ScheduledListingError::Listing(ListingRunError::Remote(error)) => {
+                    Error::SourceListing(error)
+                }
+                ScheduledListingError::Record(error) => fetch_error(error),
+            })
+            .and_then(|value| value.ok_or(Error::SourceMissing));
+        let mut report = scope.clone();
+        let delay = match result {
+            Ok(outcome) => {
+                let delay = match &outcome {
+                    ScheduledListingOutcome::Disabled | ScheduledListingOutcome::TimeUncertain => {
+                        None
+                    }
+                    ScheduledListingOutcome::NotDue { next_attempt } => {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let wait = (*next_attempt as u64).saturating_sub(now);
+                        Some(Duration::from_secs(wait.clamp(1, 30)))
+                    }
+                    _ => Some(Duration::from_secs(5)),
+                };
+                schedule_report(outcome, &mut report);
+                delay
+            }
+            Err(
+                error @ (Error::SourceListing(_)
+                | Error::SourceRecordHttp(_)
+                | Error::SourceRecordInvalid(_)
+                | Error::SourceRecordScope
+                | Error::SourceBlobHttp(_)
+                | Error::SourceBlobLength),
+            ) if continuous => {
+                report["outcome"] = "schedule_remote_error".into();
+                report["error"] = error.to_string().into();
+                Some(Duration::from_secs(5))
+            }
+            Err(error) => return Err(error),
+        };
+        writeln!(output, "{report}")
+            .and_then(|()| output.flush())
+            .map_err(|_| Error::SourceOutput)?;
+        let Some(delay) = delay.filter(|_| continuous) else {
+            break;
+        };
+        // 次の判定までは領域の排他を保持しない。
+        let deadline = Instant::now() + delay;
+        while !stopped() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
+    Ok(())
+}
+
+fn schedule_report(result: ScheduledListingOutcome, report: &mut serde_json::Value) {
+    let outcome = match result {
+        ScheduledListingOutcome::Disabled => "schedule_disabled",
+        ScheduledListingOutcome::NotDue { next_attempt } => {
+            report["next_attempt_unix"] = next_attempt.into();
+            "schedule_not_due"
+        }
+        ScheduledListingOutcome::TimeUncertain => "time_uncertain",
+        ScheduledListingOutcome::RecordFetched(id, outcome) => {
+            report["record_id"] = id.to_string().into();
+            match outcome {
+                ListedRecordOutcome::Stored => "record_stored",
+                ListedRecordOutcome::AlreadyStored => "record_already_stored",
+            }
+        }
+        ScheduledListingOutcome::RecordsWaiting(count) => {
+            report["waiting_count"] = count.into();
+            "records_waiting"
+        }
+        ScheduledListingOutcome::ListedRecordsComplete => "listed_records_complete",
+        ScheduledListingOutcome::Parent(step) => match step {
+            ParentStep::Stored { id, depth } => {
+                report["record_id"] = id.to_string().into();
+                report["depth"] = depth.into();
+                "parent_stored"
+            }
+            ParentStep::Waiting {
+                id,
+                depth,
+                reason,
+                next_attempt_unix,
+            } => {
+                report["record_id"] = id.to_string().into();
+                report["depth"] = depth.into();
+                report["reason"] = reason.into();
+                report["next_attempt_unix"] = next_attempt_unix.into();
+                "parent_search_waiting"
+            }
+            ParentStep::Partial { depth } => {
+                report["depth"] = depth.into();
+                "parent_search_partial"
+            }
+            ParentStep::Drained => "parent_search_drained",
+            ParentStep::Rejected => "parent_search_rejected",
+        },
+        ScheduledListingOutcome::ParentsComplete => "parent_search_complete",
+        ScheduledListingOutcome::ParentsBlocked => "parent_search_blocked",
+        ScheduledListingOutcome::Payload(stored) => {
+            report["blob_id"] = stored.id.to_string().into();
+            report["byte_length"] = stored.byte_length.into();
+            if stored.newly_retained {
+                "payload_stored"
+            } else {
+                "payload_already_stored"
+            }
+        }
+        ScheduledListingOutcome::PayloadBlocked(revision) => {
+            report["record_id"] = revision.to_string().into();
+            "payload_unavailable"
+        }
+        ScheduledListingOutcome::PayloadsComplete => "payloads_complete",
+        ScheduledListingOutcome::PayloadsBlocked => "payloads_blocked",
+        ScheduledListingOutcome::EvaluationPending => "evaluation_pending",
+        ScheduledListingOutcome::EvaluationCommitted => "evaluation_committed",
+        ScheduledListingOutcome::Validation(progress) => {
+            report["validation_coverage"] = validation_coverage_json(&progress);
+            report["validation_complete"] = serde_json::json!(progress.complete);
+            if let Some(counts) = progress.counts {
+                report["validation_counts"] = serde_json::json!({
+                    "valid": counts.valid,
+                    "invalid": counts.invalid,
+                    "pending": counts.pending,
+                });
+            }
+            match progress.complete {
+                Some(true) => "validation_complete",
+                Some(false) => "validation_incomplete",
+                None if progress.assessment == "partial" => "validation_partial",
+                None => "validation_unassessed",
+            }
+        }
+        ScheduledListingOutcome::Listing(ListingOutcome::Complete(ids)) => {
+            report["listing_complete"] = true.into();
+            report["record_id_count"] = ids.len().into();
+            "listing_saved"
+        }
+        ScheduledListingOutcome::Listing(ListingOutcome::Partial { count, expires_at }) => {
+            report["listing_complete"] = false.into();
+            report["record_id_count"] = count.into();
+            report["snapshot_expires_at"] = expires_at.into();
+            "listing_partial"
+        }
+    };
+    report["outcome"] = outcome.into();
 }
 
 fn fetch_error(error: ListedRecordError) -> Error {

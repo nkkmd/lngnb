@@ -53,14 +53,137 @@ fn reject(out: Output, code: i32) {
     assert!(out.stdout.is_empty());
 }
 
-fn source_cli(data: &Path, action: &str, options: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lngnb"))
+fn source_command(data: &Path, action: &str, options: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lngnb"));
+    command
         .args(["admin", action, "--data-dir"])
         .arg(data)
         .args(["--name", "branch-library"])
-        .args(options)
-        .output()
+        .args(options);
+    command
+}
+
+fn source_cli(data: &Path, action: &str, options: &[&str]) -> Output {
+    source_command(data, action, options).output().unwrap()
+}
+
+#[test]
+fn source_schedule_run_retries_and_stops_when_its_scope_is_disabled() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    success(source_cli(
+        &data,
+        "source-register",
+        &[
+            "--url",
+            &format!("http://{peer}"),
+            "--allow-loopback-ip",
+            "127.0.0.1",
+        ],
+    ));
+    let knowledge = Id::random_knowledge().unwrap().to_string();
+    let genesis = record("genesis").id().to_string();
+    let scope = [
+        "--knowledge-id",
+        &knowledge,
+        "--genesis-id",
+        &genesis,
+        "--scope",
+        "public",
+    ];
+    let selected = [&scope[..], &["--mode", "metadata"]].concat();
+    let enable = [&selected[..], &["--interval-seconds", "1"]].concat();
+    success(source_cli(&data, "source-schedule-enable", &enable));
+    let other = [&scope[..], &["--mode", "with_payloads"]].concat();
+    let report = serde_json::from_str::<serde_json::Value>(&success(source_cli(
+        &data,
+        "source-schedule-run",
+        &other,
+    )))
+    .unwrap();
+    assert_eq!(report["outcome"], "schedule_disabled");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+
+    let response_knowledge = knowledge.clone();
+    let response_genesis = genesis.clone();
+    let server = std::thread::spawn(move || {
+        let send = |target: &str, status: &str, body: &str| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_source_request(&mut stream);
+            assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        };
+        send("/v1/info", "503 Service Unavailable", "");
+        send(
+            "/v1/info",
+            "200 OK",
+            &serde_json::json!({
+                "api_version":"lngnb-http-1","validation_rules":"lngnb-validation-1",
+                "record_profiles":[lngnb::record::PROFILE],"features":["pull_listing"],
+                "limits":{"max_record_bytes":"2097152","max_blob_bytes":"16777216","max_page_size":500,"snapshot_ttl_seconds":600}
+            })
+            .to_string(),
+        );
+        send(
+            &format!(
+                "/v1/knowledge/{response_knowledge}/records?genesis_id={response_genesis}&scope=public&mode=metadata&page_size=100"
+            ),
+            "200 OK",
+            &serde_json::json!({
+                "api_version":"lngnb-http-1","profile_id":lngnb::record::PROFILE,
+                "knowledge_id":response_knowledge,"genesis_record_id":response_genesis,
+                "scope":"public","mode":"metadata","snapshot_id":format!("st1_{}", "a".repeat(52)),
+                "expires_at":"2099-12-11T00:00:00.000Z","next_cursor":null,
+                "record_ids":[],"listing_complete":true
+            })
+            .to_string(),
+        );
+    });
+    let mut runner = source_command(&data, "source-schedule-run", &selected)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(runner.stdout.take().unwrap()).lines();
+    let (send, receive) = mpsc::channel();
+    let output = std::thread::spawn(move || {
+        for line in lines {
+            if send.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || {
+        serde_json::from_str::<serde_json::Value>(
+            &receive.recv_timeout(Duration::from_secs(30)).unwrap(),
+        )
         .unwrap()
+    };
+    assert_eq!(next()["outcome"], "schedule_remote_error");
+    assert_eq!(next()["outcome"], "listing_saved");
+    success(source_cli(&data, "source-schedule-disable", &selected));
+    assert_eq!(next()["outcome"], "schedule_disabled");
+    assert!(runner.wait().unwrap().success());
+    output.join().unwrap();
+    server.join().unwrap();
 }
 
 #[test]
