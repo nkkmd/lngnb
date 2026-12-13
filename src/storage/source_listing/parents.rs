@@ -203,6 +203,43 @@ fn settled(conn: &Connection, key: &ScopeKey, root: Id) -> Result<ParentStep> {
     }
 }
 
+pub(super) fn has_frontier(conn: &Connection, key: &ScopeKey, root: Id) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM replication_parent_frontier WHERE source_generation=?1
+         AND profile=?2 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6 AND root_id=?7)",
+        key.record_params(&root.bytes),
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn reclaim_drained(tx: &Transaction<'_>, key: &ScopeKey, root: Id) -> Result<()> {
+    tx.execute(
+        "DELETE FROM replication_parent_frontier WHERE source_generation=?1
+         AND profile=?2 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6
+         AND root_id=?7 AND state=1",
+        key.record_params(&root.bytes),
+    )?;
+    Ok(())
+}
+
+pub(super) fn next_retry_for_root(
+    conn: &Connection,
+    key: &ScopeKey,
+    root: Id,
+) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT min(a.next_at) FROM replication_parent_frontier f
+         JOIN replication_record_attempts a
+           ON a.source_generation=f.source_generation AND a.profile=f.profile
+           AND a.knowledge=f.knowledge AND a.genesis=f.genesis AND a.scope=f.scope
+           AND a.mode=f.mode AND a.record_id=f.record_id
+         WHERE f.source_generation=?1 AND f.profile=?2 AND f.knowledge=?3 AND f.genesis=?4
+           AND f.scope=?5 AND f.mode=?6 AND f.root_id=?7 AND f.state=0",
+        key.record_params(&root.bytes),
+        |row| row.get(0),
+    )?)
+}
+
 enum Expansion {
     Checked = 1,
     Rejected = 2,
@@ -242,11 +279,23 @@ fn update(
 impl RecordStore {
     /// 一度に高々一件だけ転送し、検査できた親の展開位置を保存する。
     pub fn run_source_parent_step(
+        self,
+        source: &SourceRegistration,
+        ca: Option<&Path>,
+        selection: Selection,
+        root: Id,
+    ) -> std::result::Result<ParentStep, ListedRecordError> {
+        self.run_parent_step_with(source, ca, selection, root, false, |_, _| Ok(()))
+    }
+
+    pub(super) fn run_parent_step_with(
         mut self,
         source: &SourceRegistration,
         ca: Option<&Path>,
         selection: Selection,
         root: Id,
+        reject_wrong_root: bool,
+        finish: impl FnOnce(&mut Self, &ParentStep) -> Result<()>,
     ) -> std::result::Result<ParentStep, ListedRecordError> {
         let deadline = Instant::now() + Timeouts::default().total;
         let key = self.source_scope(source, selection)?;
@@ -257,9 +306,21 @@ impl RecordStore {
         let record = self
             .record(root)?
             .ok_or(ListedRecordError::ChildNotStored)?;
-        remote_record::check_scope(&record, selection)?;
-        if record.kind() != RecordKind::Revision {
-            return Err(ListedRecordError::NotRequiredParent);
+        let root_error = match remote_record::check_scope(&record, selection) {
+            Ok(()) if record.kind() == RecordKind::Revision => None,
+            Ok(()) => Some(ListedRecordError::NotRequiredParent),
+            Err(remote_record::Error::ScopeMismatch) => {
+                Some(remote_record::Error::ScopeMismatch.into())
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(error) = root_error {
+            if reject_wrong_root {
+                let result = ParentStep::Rejected;
+                finish(&mut self, &result)?;
+                return Ok(result);
+            }
+            return Err(error);
         }
 
         let version = source_registry::schema_version(&self.conn)?;
@@ -295,19 +356,21 @@ impl RecordStore {
         let genesis = self.record(selection.genesis)?;
         if let Some(genesis) = &genesis {
             if record.check_genesis(genesis).is_err() {
-                return Ok(ParentStep::Rejected);
+                let result = ParentStep::Rejected;
+                finish(&mut self, &result)?;
+                return Ok(result);
             }
         }
         let mut depth_limit = None;
         let mut ids_remaining = listing::MAX_IDS;
-        loop {
+        let result = loop {
             let Some(entry) = next(&self.conn, &key, root, genesis.is_some())? else {
-                return Ok(settled(&self.conn, &key, root)?);
+                break settled(&self.conn, &key, root)?;
             };
             let limit = *depth_limit.get_or_insert(entry.depth.saturating_add(DEPTH_PER_JOB));
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || ids_remaining == 0 || entry.depth >= limit {
-                return Ok(ParentStep::Partial { depth: entry.depth });
+                break ParentStep::Partial { depth: entry.depth };
             }
             ids_remaining -= 1;
             let record = if entry.id == root {
@@ -352,11 +415,11 @@ impl RecordStore {
                 0
             };
             let Some(ids_left) = ids_remaining.checked_sub(dependencies) else {
-                return Ok(ParentStep::Partial { depth: entry.depth });
+                break ParentStep::Partial { depth: entry.depth };
             };
             ids_remaining = ids_left;
             if Instant::now() >= deadline {
-                return Ok(ParentStep::Partial { depth: entry.depth });
+                break ParentStep::Partial { depth: entry.depth };
             }
             self.listing_write_capacity(PARENT_FRONTIER_SCHEMA_VERSION, 256 * dependencies)?;
             let tx = self.conn.transaction().map_err(StorageError::from)?;
@@ -404,6 +467,8 @@ impl RecordStore {
             };
             update(&tx, &key, root, &entry, expansion)?;
             tx.commit().map_err(StorageError::from)?;
-        }
+        };
+        finish(&mut self, &result)?;
+        Ok(result)
     }
 }

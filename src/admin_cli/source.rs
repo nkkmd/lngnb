@@ -579,6 +579,33 @@ pub(super) fn run(path: &Path, action: Action, output: &mut impl Write) -> Resul
                     "records_waiting"
                 }
                 ScheduledListingOutcome::ListedRecordsComplete => "listed_records_complete",
+                ScheduledListingOutcome::Parent(step) => match step {
+                    ParentStep::Stored { id, depth } => {
+                        report["record_id"] = id.to_string().into();
+                        report["depth"] = depth.into();
+                        "parent_stored"
+                    }
+                    ParentStep::Waiting {
+                        id,
+                        depth,
+                        reason,
+                        next_attempt_unix,
+                    } => {
+                        report["record_id"] = id.to_string().into();
+                        report["depth"] = depth.into();
+                        report["reason"] = reason.into();
+                        report["next_attempt_unix"] = next_attempt_unix.into();
+                        "parent_search_waiting"
+                    }
+                    ParentStep::Partial { depth } => {
+                        report["depth"] = depth.into();
+                        "parent_search_partial"
+                    }
+                    ParentStep::Drained => "parent_search_drained",
+                    ParentStep::Rejected => "parent_search_rejected",
+                },
+                ScheduledListingOutcome::ParentsComplete => "parent_search_complete",
+                ScheduledListingOutcome::ParentsBlocked => "parent_search_blocked",
                 ScheduledListingOutcome::Listing(ListingOutcome::Complete(ids)) => {
                     report["listing_complete"] = true.into();
                     report["record_id_count"] = ids.len().into();
