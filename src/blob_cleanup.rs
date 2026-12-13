@@ -157,7 +157,7 @@ enum Point {
 }
 impl RecordWriter {
     /// 全保護根拠・期限・現在の本文hashを検査し、削除予定だけを保存する。
-    /// 公開/backup holdは未提供であり、この戻り値を物理削除の許可へ流用しない。
+    /// この戻り値を物理削除の許可へ流用しない。
     pub fn plan_blob_cleanup(&mut self, id: Id, budget: CleanupBudget) -> Result<CleanupDecision> {
         let now = blobs::unix_now()?;
         self.plan_at(id, budget, now, |_, _| Ok(()))
@@ -192,6 +192,9 @@ impl RecordWriter {
         }
         if id.kind != Kind::Blob {
             return Err(StorageError::InvalidBlobId);
+        }
+        if self.backup_protects(id) {
+            return Ok(CleanupDecision::Protected);
         }
         if !(0..=253402300799).contains(&now) {
             return Err(StorageError::BudgetExceeded);

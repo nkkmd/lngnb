@@ -351,6 +351,9 @@ impl RecordWriter {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             let p = selected(&tx, plan_id, b, start)?;
+            if self.backup_protects(p.blob_id) {
+                return Err(StorageError::Busy);
+            }
             if p.cancelled_generation.is_some() || p.completed_generation.is_some() {
                 return Err(StorageError::ProtectionChanged);
             }
@@ -432,7 +435,10 @@ impl RecordWriter {
         if result.is_err()
             && (pending(&self.store.conn, self.store.limits.sql_inspection).unwrap_or(true)
                 || result.as_ref().is_err_and(|e| {
-                    !matches!(e, StorageError::BudgetExceeded | StorageError::Capacity)
+                    !matches!(
+                        e,
+                        StorageError::BudgetExceeded | StorageError::Capacity | StorageError::Busy
+                    )
                 }))
         {
             self.failed = true;
