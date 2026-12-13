@@ -614,6 +614,15 @@ fn source_save_listing_continues_after_the_job_id_budget() {
 
 #[test]
 fn scheduled_listing_advances_to_record_fetch_and_preserves_retry_waits() {
+    run_scheduled_record_fixture(false);
+}
+
+#[test]
+fn scheduled_listing_advances_to_required_parent_and_preserves_retry_waits() {
+    run_scheduled_record_fixture(true);
+}
+
+fn run_scheduled_record_fixture(require_parent: bool) {
     use lngnb::id::Kind;
     use std::{io::Write, net::TcpListener};
 
@@ -622,12 +631,15 @@ fn scheduled_listing_advances_to_record_fetch_and_preserves_retry_waits() {
     success(cli("init", &data));
     let genesis = record("genesis");
     let genesis_id = genesis.id();
+    let listed = record(if require_parent { "revision" } else { "genesis" });
+    let listed_id = listed.id();
     let fixture = fixture();
     let knowledge = Id::parse(Kind::Knowledge, fixture["knowledge_id"].as_str().unwrap()).unwrap();
     let target = format!(
         "/v1/knowledge/{knowledge}/records?genesis_id={genesis_id}&scope=public&mode=metadata&page_size=100"
     );
-    let record_target = format!("/v1/records/{genesis_id}?scope=public&genesis_id={genesis_id}");
+    let record_target = format!("/v1/records/{listed_id}?scope=public&genesis_id={genesis_id}");
+    let parent_target = format!("/v1/records/{genesis_id}?scope=public&genesis_id={genesis_id}");
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let peer = listener.local_addr().unwrap();
     success(source_cli(
@@ -689,7 +701,7 @@ fn scheduled_listing_advances_to_record_fetch_and_preserves_retry_waits() {
                 "knowledge_id":knowledge.to_string(),"genesis_record_id":genesis_id.to_string(),
                 "scope":"public","mode":"metadata","snapshot_id":format!("st1_{}", "a".repeat(52)),
                 "expires_at":"2099-12-11T00:00:00.000Z","next_cursor":null,
-                "record_ids":[genesis_id.to_string()],"listing_complete":true
+                "record_ids":[listed_id.to_string()],"listing_complete":true
             })
             .to_string()
             .as_bytes(),
@@ -706,8 +718,24 @@ fn scheduled_listing_advances_to_record_fetch_and_preserves_retry_waits() {
             &record_target,
             "200 OK",
             "application/cbor",
-            genesis.bytes(),
+            listed.bytes(),
         );
+        if require_parent {
+            info();
+            send(
+                &parent_target,
+                "503 Service Unavailable",
+                "application/cbor",
+                &[],
+            );
+            info();
+            send(
+                &parent_target,
+                "200 OK",
+                "application/cbor",
+                genesis.bytes(),
+            );
+        }
     });
     let step = || source_cli(&data, "source-schedule-step", &args);
     let report = |out| serde_json::from_str::<serde_json::Value>(&success(out)).unwrap();
@@ -734,9 +762,32 @@ fn scheduled_listing_advances_to_record_fetch_and_preserves_retry_waits() {
     due();
     let stored = report(step());
     assert_eq!(stored["outcome"], "record_stored");
-    assert_eq!(stored["record_id"], genesis_id.to_string());
+    assert_eq!(stored["record_id"], listed_id.to_string());
     due();
     assert_eq!(report(step())["outcome"], "listed_records_complete");
+    if require_parent {
+        due();
+        reject(step(), 1);
+        conn.execute(
+            "UPDATE replication_record_attempts SET next_at=unixepoch()+60",
+            [],
+        )
+        .unwrap();
+        due();
+        let waiting = report(step());
+        assert_eq!(waiting["outcome"], "parent_search_waiting");
+        assert_eq!(waiting["record_id"], genesis_id.to_string());
+        conn.execute("UPDATE replication_record_attempts SET next_at=last_at", [])
+            .unwrap();
+        due();
+        let stored = report(step());
+        assert_eq!(stored["outcome"], "parent_stored");
+        assert_eq!(stored["record_id"], genesis_id.to_string());
+        due();
+        assert_eq!(report(step())["outcome"], "parent_search_drained");
+    }
+    due();
+    assert_eq!(report(step())["outcome"], "parent_search_complete");
     assert_eq!(report(step())["outcome"], "schedule_not_due");
     let remaining_attempts: i64 = conn
         .query_row(
