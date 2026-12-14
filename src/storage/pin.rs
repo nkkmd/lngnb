@@ -13,45 +13,48 @@ fn check_pin(store: &RecordStore, knowledge: Id, genesis: Id) -> Result<bool> {
     }))
 }
 
+pub(super) fn load_pin(conn: &Connection, knowledge: Id) -> Result<Option<Id>> {
+    if knowledge.kind != Kind::Knowledge {
+        return Err(StorageError::InvalidPinTarget);
+    }
+    let row = conn
+        .query_row(
+            "SELECT p.generation,p.new_genesis,
+            h.namespace=s.namespace AND h.generation<=s.generation
+         FROM history h CROSS JOIN storage_state s
+         LEFT JOIN pin_changes p ON p.generation=h.generation
+         WHERE h.target=?1 AND h.new_state='pin_saved_local_only' AND s.singleton=1
+         ORDER BY h.generation DESC LIMIT 1",
+            [&knowledge.bytes],
+            |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, Option<[u8; 32]>>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        None | Some((Some(_), None, true)) => Ok(None),
+        Some((Some(_), Some(bytes), true)) => Ok(Some(Id {
+            kind: Kind::Record,
+            bytes,
+        })),
+        _ => Err(StorageError::Corrupt),
+    }
+}
+
 impl RecordStore {
     /// 保存された最新のpinを取得する。履歴のない対象や解除済みの対象はNone。
     pub fn saved_pin(&self, knowledge: Id) -> Result<Option<Id>> {
-        if knowledge.kind != Kind::Knowledge {
-            return Err(StorageError::InvalidPinTarget);
-        }
-        let row = self
-            .conn
-            .query_row(
-                "SELECT p.generation,p.new_genesis,
-                    h.namespace=s.namespace AND h.generation<=s.generation
-             FROM history h CROSS JOIN storage_state s
-             LEFT JOIN pin_changes p ON p.generation=h.generation
-             WHERE h.target=?1 AND h.new_state='pin_saved_local_only' AND s.singleton=1
-             ORDER BY h.generation DESC LIMIT 1",
-                [&knowledge.bytes],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<i64>>(0)?,
-                        r.get::<_, Option<[u8; 32]>>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        match row {
-            None | Some((Some(_), None, true)) => Ok(None),
-            Some((Some(_), Some(bytes), true)) => {
-                let genesis = Id {
-                    kind: Kind::Record,
-                    bytes,
-                };
-                if !check_pin(self, knowledge, genesis)? {
-                    return Err(StorageError::Corrupt);
-                }
-                Ok(Some(genesis))
+        let pin = load_pin(&self.conn, knowledge)?;
+        if let Some(genesis) = pin {
+            if !check_pin(self, knowledge, genesis)? {
+                return Err(StorageError::Corrupt);
             }
-            _ => Err(StorageError::Corrupt),
         }
+        Ok(pin)
     }
 }
 
