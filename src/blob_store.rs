@@ -275,7 +275,7 @@ pub(super) fn verify_file(
     verify_file_until(dir, id, length, budget, None)
 }
 
-fn verify_file_until(
+pub(super) fn verify_file_until(
     dir: &OwnedFd,
     id: Id,
     length: Option<u64>,

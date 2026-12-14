@@ -15,7 +15,7 @@ pub enum Value {
     Null,
 }
 
-fn head(major: u8, n: u64, out: &mut Vec<u8>) {
+pub(crate) fn head(major: u8, n: u64, out: &mut Vec<u8>) {
     let (ai, size) = match n {
         0..=23 => {
             out.push((major << 5) | n as u8);
