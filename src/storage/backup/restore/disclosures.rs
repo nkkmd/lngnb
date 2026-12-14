@@ -13,14 +13,14 @@ CREATE TABLE restore_disclosure_namespaces (
  FOREIGN KEY(knowledge_id,scope_genesis) REFERENCES disclosure_generations(knowledge_id,scope_genesis)
 ) STRICT;";
 
-pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<usize> {
+pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<(usize, Vec<i64>)> {
     let limits = Limits::default();
     let now = Instant::now();
     let budget = limits
         .sql_inspection
         .within(now, deadline.saturating_duration_since(now));
-    let scopes = sql_inspection::run(tx, budget, || {
-        let mut remaining_bytes = check_saved_restrictions(tx, limits, deadline)?;
+    let (scopes, policies) = sql_inspection::run(tx, budget, || {
+        let (mut remaining_bytes, policies) = check_saved_restrictions(tx, limits, deadline)?;
         let mut statement = tx.prepare(
             "SELECT knowledge_id,scope_genesis,namespace FROM disclosure_generations
              ORDER BY knowledge_id,scope_genesis",
@@ -47,7 +47,7 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<usize> 
             }
             scopes.push((knowledge, scope, namespace));
         }
-        Ok(scopes)
+        Ok((scopes, policies))
     })?;
     tx.execute_batch(TABLE)?;
     create_archive(tx)?;
@@ -67,7 +67,7 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<usize> 
             return Err(StorageError::RandomUnavailable);
         }
     }
-    Ok(scopes.len())
+    Ok((scopes.len(), policies))
 }
 
 fn create_archive(tx: &Transaction<'_>) -> Result<()> {
@@ -183,11 +183,16 @@ pub(super) fn apply(tx: &Transaction<'_>, scopes: usize, deadline: Instant) -> R
     check_time(deadline)
 }
 
-fn check_saved_restrictions(conn: &Connection, limits: Limits, deadline: Instant) -> Result<u64> {
+fn check_saved_restrictions(
+    conn: &Connection,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<(u64, Vec<i64>)> {
     let mut remaining_bytes = limits.scan_bytes;
     let mut remaining = limits.scan_records;
+    let mut policies = Vec::new();
     let mut statement = conn.prepare(
-        "SELECT h.target,h.new_state,h.rules FROM history h
+        "SELECT h.target,h.new_state,h.rules,h.generation FROM history h
          JOIN (SELECT max(generation) AS generation FROM history
                WHERE new_state IN ('pin_saved_local_only','publication_saved_local_only')
                GROUP BY target,new_state) latest ON latest.generation=h.generation",
@@ -224,8 +229,9 @@ fn check_saved_restrictions(conn: &Connection, limits: Limits, deadline: Instant
             }
             checked_record(conn, id, &mut remaining_bytes)?;
         }
+        policies.push(row.get(3)?);
     }
-    Ok(remaining_bytes)
+    Ok((remaining_bytes, policies))
 }
 
 fn check_genesis(

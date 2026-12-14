@@ -1431,6 +1431,7 @@ pub use evaluation_reference::EvaluationReference;
 pub(crate) mod listing;
 pub use listing::{CatalogIdPage, CatalogRowId};
 mod publication;
+mod publication_history;
 mod search_index;
 pub(crate) use publication::CitationQuery;
 pub use publication::{

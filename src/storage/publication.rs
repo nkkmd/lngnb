@@ -136,10 +136,12 @@ pub(super) fn load_permission(
     if id.kind != Kind::Record {
         return Ok(None);
     }
+    let namespace = publication_history::namespace_condition(conn)?;
     let row = conn
         .query_row(
-            "SELECT h.generation,p.decision,
-                p.record_id IS r.id AND h.namespace=s.namespace AND h.generation<=s.generation
+            &format!(
+                "SELECT h.generation,p.decision,
+                p.record_id IS r.id AND ({namespace})
                 AND h.new_state IS 'publication_saved_local_only'
                 AND (p.decision IS NOT 'auto_public' OR EXISTS (
                   SELECT 1 FROM revision_first_receipts f
@@ -154,7 +156,8 @@ pub(super) fn load_permission(
              ORDER BY generation DESC LIMIT 1
          )
          LEFT JOIN publication_changes p ON p.generation=h.generation
-         WHERE r.id=?1 AND s.singleton=1",
+         WHERE r.id=?1 AND s.singleton=1"
+            ),
             [&id.bytes[..]],
             |row| {
                 Ok((
