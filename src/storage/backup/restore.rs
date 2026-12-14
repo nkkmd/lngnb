@@ -96,6 +96,7 @@ fn mark_restore_for_review(
         )?)
     })?;
     let disclosure_scopes = disclosures::prepare(&tx, deadline)?;
+    disclosures::apply(&tx, disclosure_scopes, deadline)?;
     advance(&tx)?;
     if tx.execute(
         "UPDATE storage_state SET namespace=?1, state='running' WHERE singleton=1",
@@ -272,6 +273,10 @@ mod tests {
             conn.prepare("SELECT 1 FROM restore_disclosure_namespaces")
                 .is_err()
         );
+        assert!(
+            conn.prepare("SELECT 1 FROM retired_disclosure_generations")
+                .is_err()
+        );
         assert!(!destination.join("lock").exists());
     }
 
@@ -296,7 +301,7 @@ mod tests {
         assert!(!destination.join("lock").exists());
     }
 
-    fn backup_with_revoked_publication(temp: &Temp) -> (std::path::PathBuf, Id) {
+    fn backup_with_publication(temp: &Temp, revoke: bool) -> (std::path::PathBuf, Id) {
         let mut writer = temp.store().begin().unwrap();
         let record = crate::storage::tests::fixture();
         let id = record.id();
@@ -321,13 +326,15 @@ mod tests {
                 "fixture approval",
             )
             .unwrap();
-        writer
-            .save_manual_publication_change(
-                id,
-                ManualPublicationChange::Revoke,
-                "fixture revocation",
-            )
-            .unwrap();
+        if revoke {
+            writer
+                .save_manual_publication_change(
+                    id,
+                    ManualPublicationChange::Revoke,
+                    "fixture revocation",
+                )
+                .unwrap();
+        }
         writer.finish().unwrap();
         let path = temp.root.join("backup");
         RecordStore::begin_stopped_backup(
@@ -347,9 +354,9 @@ mod tests {
     }
 
     #[test]
-    fn fresh_disclosure_namespaces_are_staged_without_altering_historical_revocation() {
+    fn fresh_disclosure_namespaces_replace_current_series_and_keep_historical_revocation() {
         let temp = Temp::new();
-        let (source, id) = backup_with_revoked_publication(&temp);
+        let (source, id) = backup_with_publication(&temp, true);
         let source_bytes = stdfs::read(source.join(DB)).unwrap();
         let conn = open_readonly_database(&source);
         let read_mapping = |conn: &Connection, sql: &str| -> Vec<([u8; 32], [u8; 32])> {
@@ -366,6 +373,28 @@ mod tests {
         );
         assert_eq!(original.len(), 2);
         let mut issued = original.iter().map(|(old, _)| *old).collect::<Vec<_>>();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: crate::storage::tests::fixture().identity().knowledge,
+        };
+        let old_public_namespace = original[0].0;
+        let visible_generation: i64 = conn.query_row(
+            "SELECT max(generation) FROM disclosure_history WHERE namespace=?1 AND record_id=?2 AND visible=1",
+            params![old_public_namespace,id.bytes], |row| row.get(0),
+        ).unwrap();
+        let old_namespace = data_encoding::BASE32_NOPAD
+            .encode(&old_public_namespace)
+            .to_ascii_lowercase();
+        let history_reference = |generation| {
+            EvaluationReference::parse(&format!(
+                "lngnb-eval:1:ns1_{old_namespace}:{knowledge}:public:{id}:{generation}"
+            ))
+            .unwrap()
+        };
+        let visible_reference = history_reference(visible_generation);
+        let revoked_reference = history_reference(visible_generation + 1);
+        let expected = visible_reference.lookup_in(&conn, id).unwrap().unwrap();
+        assert!(revoked_reference.lookup_in(&conn, id).unwrap().is_none());
         for name in ["first", "second"] {
             let destination = temp.root.join(name);
             let report =
@@ -375,7 +404,9 @@ mod tests {
             let conn = open_readonly_database(&destination);
             let mappings = read_mapping(
                 &conn,
-                "SELECT source_namespace,namespace FROM restore_disclosure_namespaces ORDER BY scope_genesis",
+                "SELECT r.namespace,g.namespace FROM retired_disclosure_generations r
+                 JOIN disclosure_generations g USING(knowledge_id,scope_genesis)
+                 WHERE g.generation=1 ORDER BY scope_genesis",
             );
             assert_eq!(mappings.len(), original.len());
             for ((source_namespace, fresh_namespace), (old, _)) in
@@ -386,20 +417,62 @@ mod tests {
                 issued.push(fresh_namespace);
             }
             let preserved: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM disclosure_history WHERE namespace=?1 AND record_id=?2 AND visible=0)
+                "SELECT EXISTS(SELECT 1 FROM retired_disclosure_history WHERE namespace=?1 AND record_id=?2 AND visible=0)
                   AND (SELECT decision FROM publication_changes WHERE record_id=?2 ORDER BY generation DESC LIMIT 1)='revoke'",
                 params![original[0].0, id.bytes], |r| r.get(0),
             ).unwrap();
             assert!(preserved);
+            assert_eq!(
+                visible_reference.lookup_in(&conn, id).unwrap(),
+                Some(expected.clone())
+            );
+            assert!(revoked_reference.lookup_in(&conn, id).unwrap().is_none());
+            let clean_projections: bool = conn
+                .query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM disclosure_history)
+                   AND NOT EXISTS(SELECT 1 FROM metadata_search_index)
+                   AND NOT EXISTS(SELECT 1 FROM disclosure_heads)
+                   AND NOT EXISTS(SELECT 1 FROM disclosure_records WHERE visible_scope IS NOT NULL)
+                   AND dirty=1 FROM evaluation_state WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(clean_projections);
             assert!(!destination.join("lock").exists());
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
     #[test]
+    fn copied_visibility_is_cleared_even_when_the_saved_approval_is_retained() {
+        let temp = Temp::new();
+        let (source, id) = backup_with_publication(&temp, false);
+        let visible = |conn: &Connection| -> bool {
+            conn.query_row(
+                "SELECT visible_scope IS X'' FROM disclosure_records WHERE record_id=?1",
+                [&id.bytes],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(visible(&open_readonly_database(&source)));
+        let destination = temp.root.join("restore");
+        prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_readonly_database(&destination);
+        assert!(!visible(&conn));
+        let decision: String = conn.query_row(
+            "SELECT decision FROM publication_changes WHERE record_id=?1 ORDER BY generation DESC LIMIT 1",
+            [&id.bytes], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(decision, "approve_public");
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
     fn inconsistent_publication_rules_leave_the_restore_transaction_unchanged() {
         let temp = Temp::new();
-        let (source, _) = backup_with_revoked_publication(&temp);
+        let (source, _) = backup_with_publication(&temp, true);
         let destination = temp.root.join("restore");
         prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         let mut conn = Connection::open(destination.join(DB)).unwrap();

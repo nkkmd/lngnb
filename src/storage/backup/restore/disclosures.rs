@@ -50,6 +50,7 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<usize> 
         Ok(scopes)
     })?;
     tx.execute_batch(TABLE)?;
+    create_archive(tx)?;
     for (knowledge, scope, source_namespace) in &scopes {
         check_time(deadline)?;
         let mut namespace = [0u8; 32];
@@ -58,6 +59,7 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<usize> 
             "INSERT INTO restore_disclosure_namespaces
              SELECT ?1,?2,?3,?4 WHERE NOT EXISTS
                  (SELECT 1 FROM disclosure_generations WHERE namespace=?4)
+             AND NOT EXISTS (SELECT 1 FROM retired_disclosure_generations WHERE namespace=?4)
              ON CONFLICT(namespace) DO NOTHING",
             params![knowledge, scope, source_namespace, namespace],
         )? != 1
@@ -66,6 +68,119 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<usize> 
         }
     }
     Ok(scopes.len())
+}
+
+fn create_archive(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("
+        CREATE TABLE IF NOT EXISTS retired_disclosure_generations (
+            namespace BLOB PRIMARY KEY NOT NULL CHECK(length(namespace)=32),
+            knowledge_id BLOB NOT NULL CHECK(length(knowledge_id)=32),
+            scope_genesis BLOB NOT NULL CHECK(length(scope_genesis) IN (0,32)),
+            generation INTEGER NOT NULL CHECK(generation>=1)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS retired_disclosure_history (
+            namespace BLOB NOT NULL REFERENCES retired_disclosure_generations(namespace),
+            generation INTEGER NOT NULL CHECK(generation>=1),
+            record_id BLOB NOT NULL REFERENCES records(id),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            visible INTEGER NOT NULL CHECK(visible IN (0,1)),
+            payload TEXT CHECK(payload IS NULL OR (visible=1 AND payload IN ('missing','unavailable','verified'))),
+            reason TEXT CHECK(reason IS NULL OR (payload IS 'unavailable' AND
+                reason IN ('transfer_hash_mismatch','transfer_failed','storage_corruption'))),
+            rules TEXT NOT NULL,
+            PRIMARY KEY(namespace, record_id, generation)
+        ) STRICT;
+        CREATE TRIGGER IF NOT EXISTS retired_disclosure_history_no_update
+        BEFORE UPDATE ON retired_disclosure_history BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;
+        CREATE TRIGGER IF NOT EXISTS retired_disclosure_history_no_delete
+        BEFORE DELETE ON retired_disclosure_history BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;
+        CREATE TRIGGER IF NOT EXISTS retired_disclosure_generations_no_update
+        BEFORE UPDATE ON retired_disclosure_generations BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;
+        CREATE TRIGGER IF NOT EXISTS retired_disclosure_generations_no_delete
+        BEFORE DELETE ON retired_disclosure_generations BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;
+    ")?;
+    Ok(())
+}
+
+/// 旧系列の履歴を保存し、新系列を未評価・非開示で開始する。
+pub(super) fn apply(tx: &Transaction<'_>, scopes: usize, deadline: Instant) -> Result<()> {
+    let limits = Limits::default();
+    let now = Instant::now();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    let history_rows = sql_inspection::run(tx, budget, || {
+        for table in [
+            "disclosure_records",
+            "metadata_search_index",
+            "disclosure_heads",
+        ] {
+            let count: u64 = tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })?;
+            if count > limits.scan_records {
+                return Err(StorageError::BudgetExceeded);
+            }
+        }
+        let count: usize = tx.query_row("SELECT count(*) FROM disclosure_history", [], |row| {
+            row.get(0)
+        })?;
+        let matched: usize = tx.query_row(
+            "SELECT count(*) FROM disclosure_generations g JOIN restore_disclosure_namespaces n
+             USING(knowledge_id,scope_genesis) WHERE g.namespace=n.source_namespace",
+            [],
+            |row| row.get(0),
+        )?;
+        if matched != scopes {
+            return Err(StorageError::Corrupt);
+        }
+        Ok(count)
+    })?;
+    check_time(deadline)?;
+    if tx.execute(
+        "INSERT INTO retired_disclosure_generations(namespace,knowledge_id,scope_genesis,generation)
+         SELECT namespace,knowledge_id,scope_genesis,generation FROM disclosure_generations",
+        [],
+    )? != scopes {
+        return Err(StorageError::Corrupt);
+    }
+    if tx.execute(
+        "INSERT INTO retired_disclosure_history(namespace,generation,record_id,genesis,visible,payload,reason,rules)
+         SELECT namespace,generation,record_id,genesis,visible,payload,reason,rules FROM disclosure_history",
+        [],
+    )? != history_rows {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)?;
+
+    // 履歴は同一トランザクション内で保全済み。元の不変制約は再設定する。
+    tx.execute_batch("DROP TRIGGER disclosure_history_no_delete;")?;
+    if tx.execute("DELETE FROM disclosure_history", [])? != history_rows {
+        return Err(StorageError::Corrupt);
+    }
+    tx.execute_batch(
+        "
+        CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
+        BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;
+        DELETE FROM metadata_search_index;
+        DELETE FROM disclosure_heads;
+        UPDATE disclosure_records SET visible_scope=NULL,visible_payload=NULL,visible_reason=NULL
+          WHERE visible_scope IS NOT NULL;
+    ",
+    )?;
+    check_time(deadline)?;
+    if tx.execute(
+        "UPDATE disclosure_generations AS g SET generation=1,namespace=(
+            SELECT namespace FROM restore_disclosure_namespaces n
+            WHERE n.knowledge_id=g.knowledge_id AND n.scope_genesis=g.scope_genesis)",
+        [],
+    )? != scopes
+        || tx.execute("UPDATE evaluation_state SET dirty=1 WHERE singleton=1", [])? != 1
+    {
+        return Err(StorageError::Corrupt);
+    }
+    tx.execute_batch("DROP TABLE restore_disclosure_namespaces;")?;
+    check_time(deadline)
 }
 
 fn check_saved_restrictions(conn: &Connection, limits: Limits, deadline: Instant) -> Result<u64> {
