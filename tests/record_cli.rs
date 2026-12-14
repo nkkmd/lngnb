@@ -6555,7 +6555,19 @@ fn socket_inventory_cli_observes_without_contact_or_repair_and_preserves_wait() 
         let empty = socket_inventory_command(&temp.data()).output().unwrap();
         assert!(empty.status.success(), "{:?}", empty.stderr);
         let text = String::from_utf8(empty.stdout).unwrap();
-        assert_eq!(text.matches(".observed: absent\n").count(), 5);
+        let expected = [
+            "admin.sock",
+            "admin-status.sock",
+            "admin-evaluate.sock",
+            "admin-config.sock",
+            "admin-source-status.sock",
+            "admin-backup.sock",
+        ];
+        assert_eq!(text.matches(".observed: absent\n").count(), expected.len());
+        for (n, name) in expected.into_iter().enumerate() {
+            let entry = format!("entry[{n}].name: {name}\nentry[{n}].observed: absent\n");
+            assert!(text.contains(&entry));
+        }
         let dir = fs::File::open(temp.data()).unwrap();
         let anchored = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let listener = UnixListener::bind(anchored.join("admin.sock")).unwrap();
