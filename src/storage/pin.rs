@@ -17,14 +17,17 @@ pub(super) fn load_pin(conn: &Connection, knowledge: Id) -> Result<Option<Id>> {
     if knowledge.kind != Kind::Knowledge {
         return Err(StorageError::InvalidPinTarget);
     }
+    let namespace = publication_history::namespace_condition(conn)?;
     let row = conn
         .query_row(
-            "SELECT p.generation,p.new_genesis,
-            h.namespace=s.namespace AND h.generation<=s.generation
+            &format!(
+                "SELECT p.generation,p.new_genesis,
+            {namespace}
          FROM history h CROSS JOIN storage_state s
          LEFT JOIN pin_changes p ON p.generation=h.generation
          WHERE h.target=?1 AND h.new_state='pin_saved_local_only' AND s.singleton=1
-         ORDER BY h.generation DESC LIMIT 1",
+         ORDER BY h.generation DESC LIMIT 1"
+            ),
             [&knowledge.bytes],
             |r| {
                 Ok((

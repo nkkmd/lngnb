@@ -95,7 +95,7 @@ fn mark_restore_for_review(
             |row| row.get(0),
         )?)
     })?;
-    let disclosure_scopes = disclosures::prepare(&tx, deadline)?;
+    let (disclosure_scopes, policies) = disclosures::prepare(&tx, deadline)?;
     disclosures::apply(&tx, disclosure_scopes, deadline)?;
     advance(&tx)?;
     if tx.execute(
@@ -111,6 +111,7 @@ fn mark_restore_for_review(
         [],
         |row| row.get(0),
     )?;
+    publication_history::inherit(&tx, &policies, generation, deadline)?;
     check_time(deadline)?;
     tx.commit()?;
     Ok((namespace, generation, disclosure_scopes))
@@ -442,6 +443,59 @@ mod tests {
             assert!(!destination.join("lock").exists());
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn checked_pin_approval_and_revocation_have_authority_in_the_restored_namespace() {
+        for revoked in [false, true] {
+            let temp = Temp::new();
+            let (source, id) = backup_with_publication(&temp, revoked);
+            let knowledge = Id {
+                kind: Kind::Knowledge,
+                bytes: crate::storage::tests::fixture().identity().knowledge,
+            };
+            let source_db = open_readonly_database(&source);
+            let permission = publication::load_permission(&source_db, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(permission.explicitly_stopped, revoked);
+            assert_eq!(pin::load_pin(&source_db, knowledge).unwrap(), Some(id));
+            let source_namespace = stored_identity(&source_db).0;
+            let destination = temp.root.join("restore");
+            let report =
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap();
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_ne!(report.namespace, source_namespace);
+            assert_eq!(pin::load_pin(&conn, knowledge).unwrap(), Some(id));
+            assert_eq!(
+                publication::load_permission(&conn, id).unwrap(),
+                Some(permission)
+            );
+            let rebound: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM restored_publication_history p
+                 JOIN history h ON h.generation=p.policy_generation
+                 WHERE p.restore_generation=?1 AND h.namespace=?2",
+                    params![report.generation, source_namespace],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rebound, 2);
+            assert!(!destination.join("lock").exists());
+
+            // 別namespaceからは、この復元の照合結果を現在の操作とみなさない。
+            conn.execute("UPDATE storage_state SET namespace=randomblob(32)", [])
+                .unwrap();
+            assert!(matches!(
+                pin::load_pin(&conn, knowledge),
+                Err(StorageError::Corrupt)
+            ));
+            assert!(matches!(
+                publication::load_permission(&conn, id),
+                Err(StorageError::Corrupt)
+            ));
+        }
     }
 
     #[test]
