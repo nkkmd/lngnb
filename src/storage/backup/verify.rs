@@ -17,6 +17,27 @@ pub fn verify_backup(
     max_bytes: u64,
     timeout: Duration,
 ) -> Result<BackupVerification> {
+    Ok(check_backup(path, max_blobs, max_bytes, timeout)?.verification)
+}
+
+pub(super) struct CheckedBackup {
+    pub(super) root: OwnedFd,
+    pub(super) database: File,
+    pub(super) blob_dir: OwnedFd,
+    pub(super) inventory: Vec<BackupBlob>,
+    pub(super) database_size: u64,
+    pub(super) database_sha256: [u8; 32],
+    pub(super) total_bytes: u64,
+    pub(super) deadline: Instant,
+    pub(super) verification: BackupVerification,
+}
+
+pub(super) fn check_backup(
+    path: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<CheckedBackup> {
     let start = Instant::now();
     let deadline = start
         .checked_add(timeout)
@@ -45,7 +66,7 @@ pub fn verify_backup(
     }
     manifest.rewind()?;
 
-    let database = blobs::checked_file(&root, DB)?;
+    let mut database = blobs::checked_file(&root, DB)?;
     let database_size = database.metadata()?.len();
     if database_size > max_bytes {
         return Err(StorageError::BudgetExceeded);
@@ -59,7 +80,7 @@ pub fn verify_backup(
         snapshot_time: timeout,
     };
     check_format(&conn, SqlInspectionBudget::default().within(start, timeout))?;
-    let (mut metadata, inventory) = sql_inspection::run(
+    let (mut metadata, inventory, total_bytes) = sql_inspection::run(
         &conn,
         SqlInspectionBudget::default().within(start, timeout),
         || {
@@ -77,8 +98,8 @@ pub fn verify_backup(
                 return Err(StorageError::Corrupt);
             }
             check_evidence_inventory(&conn)?;
-            let (inventory, _) = inventory(&conn, budget, database_size, deadline)?;
-            Ok((BackupMetadata::read(&conn)?, inventory))
+            let (inventory, total_bytes) = inventory(&conn, budget, database_size, deadline)?;
+            Ok((BackupMetadata::read(&conn)?, inventory, total_bytes))
         },
     )?;
 
@@ -138,10 +159,21 @@ pub fn verify_backup(
         }
     }
     check_time(deadline)?;
-    Ok(BackupVerification {
-        blob_count: inventory.len(),
-        schema_version: metadata.schema_version,
-        created_at: metadata.created_at,
+    database.rewind()?;
+    Ok(CheckedBackup {
+        verification: BackupVerification {
+            blob_count: inventory.len(),
+            schema_version: metadata.schema_version,
+            created_at: metadata.created_at,
+        },
+        root,
+        database,
+        blob_dir,
+        inventory,
+        database_size,
+        database_sha256,
+        total_bytes,
+        deadline,
     })
 }
 
@@ -171,7 +203,7 @@ fn open_database(database: &File) -> Result<Connection> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::storage::tests::Temp;
     use cbor::Value;
@@ -180,25 +212,26 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-    fn completed_backup(temp: &Temp) -> (PathBuf, Id) {
+    pub(in crate::storage::backup) fn completed_backup(temp: &Temp) -> (PathBuf, Id) {
         let mut writer = temp.store().begin().unwrap();
         let body = b"retained test data";
         let id = crate::id::blob_id(body);
         writer.put_blob(id, &body[..]).unwrap();
-        let destination = temp.data().with_file_name("backup");
-        writer
-            .begin_backup(
-                &destination,
-                BackupBudget {
-                    blobs: 1,
-                    bytes: MAX_BYTES,
-                    snapshot_time: TIMEOUT,
-                },
-            )
-            .unwrap()
-            .copy_all_and_complete(TIMEOUT)
-            .unwrap();
         writer.finish().unwrap();
+        let destination = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &destination,
+            BackupBudget {
+                blobs: 1,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
         (destination, id)
     }
 

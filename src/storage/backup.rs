@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod restore;
+pub use restore::prepare_backup_restore;
 mod verify;
 pub use verify::{BackupVerification, verify_backup};
 
@@ -90,34 +92,7 @@ impl BackupSnapshot {
     fn copy_blob_until(&self, id: Id, deadline: Option<Instant>) -> Result<()> {
         let blob = find_blob(&self.inventory, id).ok_or(StorageError::InvalidBlobId)?;
         check_capacity(&self.target_blobs, self.limits, blob.byte_length)?;
-        let name = blobs::hex(&id.bytes);
-        let source = blobs::checked_file(&self.source_blobs, &name)?;
-        if source.metadata()?.len() != blob.byte_length {
-            return Err(StorageError::Corrupt);
-        }
-        let mut input = source.take(blob.byte_length + 1);
-        let mut output = create_file(&self.target_blobs, &name)?;
-        let mut hash = BlobHasher::default();
-        let mut remaining = blob.byte_length;
-        let mut buffer = [0; 65536];
-        loop {
-            if let Some(deadline) = deadline {
-                check_time(deadline)?;
-            }
-            let n = input.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            remaining = remaining
-                .checked_sub(n as u64)
-                .ok_or(StorageError::Corrupt)?;
-            hash.update(&buffer[..n]);
-            output.write_all(&buffer[..n])?;
-        }
-        if remaining != 0 || hash.finish() != id {
-            return Err(StorageError::Corrupt);
-        }
-        output.sync_all()?;
+        copy_blob_file(&self.source_blobs, &self.target_blobs, blob, deadline)?;
         fs::fsync(&self.target_blobs)?;
         Ok(())
     }
@@ -285,6 +260,43 @@ fn check_blob_inventory(
     Ok(())
 }
 
+fn copy_blob_file(
+    source_dir: &OwnedFd,
+    target_dir: &OwnedFd,
+    blob: &BackupBlob,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let name = blobs::hex(&blob.id.bytes);
+    let source = blobs::checked_file(source_dir, &name)?;
+    if source.metadata()?.len() != blob.byte_length {
+        return Err(StorageError::Corrupt);
+    }
+    let mut input = source.take(blob.byte_length + 1);
+    let mut output = create_file(target_dir, &name)?;
+    let mut hash = BlobHasher::default();
+    let mut remaining = blob.byte_length;
+    let mut buffer = [0; 65536];
+    loop {
+        if let Some(deadline) = deadline {
+            check_time(deadline)?;
+        }
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(n as u64)
+            .ok_or(StorageError::Corrupt)?;
+        hash.update(&buffer[..n]);
+        output.write_all(&buffer[..n])?;
+    }
+    if remaining != 0 || hash.finish() != blob.id {
+        return Err(StorageError::Corrupt);
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
 fn database_hash(dir: &OwnedFd, expected_bytes: u64, deadline: Instant) -> Result<[u8; 32]> {
     let file = blobs::checked_file(dir, DB)?;
     let hash = file_hash(&file, expected_bytes, deadline)?;
@@ -293,6 +305,15 @@ fn database_hash(dir: &OwnedFd, expected_bytes: u64, deadline: Instant) -> Resul
 }
 
 fn file_hash(file: &File, expected_bytes: u64, deadline: Instant) -> Result<[u8; 32]> {
+    copy_and_hash(file, std::io::sink(), expected_bytes, deadline)
+}
+
+fn copy_and_hash(
+    file: &File,
+    mut output: impl Write,
+    expected_bytes: u64,
+    deadline: Instant,
+) -> Result<[u8; 32]> {
     if file.metadata()?.len() != expected_bytes {
         return Err(StorageError::Corrupt);
     }
@@ -307,6 +328,10 @@ fn file_hash(file: &File, expected_bytes: u64, deadline: Instant) -> Result<[u8;
             break;
         }
         total += n as u64;
+        if total > expected_bytes {
+            return Err(StorageError::Corrupt);
+        }
+        output.write_all(&buffer[..n])?;
         hash.update(&buffer[..n]);
     }
     if total != expected_bytes {
@@ -349,6 +374,14 @@ fn deadline_after(timeout: Duration) -> Result<Instant> {
 fn check_time(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         return Err(StorageError::BudgetExceeded);
+    }
+    Ok(())
+}
+
+fn check_separate_destination(source: &OwnedFd, parent: &OwnedFd) -> Result<()> {
+    let source_path = std::fs::canonicalize(anchored(source, "."))?;
+    if std::fs::canonicalize(anchored(parent, "."))?.starts_with(source_path) {
+        return Err(StorageError::UnsafePath);
     }
     Ok(())
 }
@@ -472,10 +505,7 @@ impl RecordStore {
         check_time(deadline)?;
         let limits = self.limits;
         let (parent, name) = area_parent(destination)?;
-        let source_path = std::fs::canonicalize(anchored(&self.dir, "."))?;
-        if std::fs::canonicalize(anchored(&parent, "."))?.starts_with(source_path) {
-            return Err(StorageError::UnsafePath);
-        }
+        check_separate_destination(&self.dir, &parent)?;
 
         let source = self.conn.transaction()?;
         let sql_budget = limits.sql_inspection.within(start, budget.snapshot_time);

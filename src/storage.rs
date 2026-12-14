@@ -967,7 +967,10 @@ pub struct RecordStore {
 }
 mod admin_config;
 mod backup;
-pub use backup::{BackupBlob, BackupBudget, BackupSnapshot, BackupVerification, verify_backup};
+pub use backup::{
+    BackupBlob, BackupBudget, BackupSnapshot, BackupVerification, prepare_backup_restore,
+    verify_backup,
+};
 pub mod admin_transport;
 pub mod management;
 mod source_listing;
