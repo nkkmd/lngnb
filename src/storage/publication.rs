@@ -129,7 +129,10 @@ pub struct SavedPublicationPermission {
     pub change_generation: Option<i64>,
 }
 
-fn load_permission(conn: &Connection, id: Id) -> Result<Option<SavedPublicationPermission>> {
+pub(super) fn load_permission(
+    conn: &Connection,
+    id: Id,
+) -> Result<Option<SavedPublicationPermission>> {
     if id.kind != Kind::Record {
         return Ok(None);
     }

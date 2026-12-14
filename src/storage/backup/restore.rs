@@ -1,6 +1,8 @@
 //! A9.4: 検査済みバックアップの転送と復元先の手動確認待ちの記録。
 use super::{verify::CheckedBackup, *};
 
+mod disclosures;
+
 /// 復元準備用のDBとBlobを新規領域へコピーし、転送先を再照合する。
 /// lockを作成せず、起動状態やnamespaceの更新は後続の復元処理に委ねる。
 pub fn prepare_backup_restore(
@@ -20,6 +22,7 @@ pub struct PreparedRestoreReview {
     pub backup: BackupVerification,
     pub namespace: [u8; 32],
     pub generation: i64,
+    pub disclosure_scopes: usize,
 }
 
 /// 検査・転送後に復元先の内部namespaceを更新し、手動確認待ちを記録する。
@@ -37,7 +40,7 @@ pub fn prepare_backup_restore_for_review(
     check_time(deadline)?;
     let mut conn = connection(&target, false)?;
     configure(&conn)?;
-    let (namespace, generation) = mark_restore_for_review(&mut conn, deadline)?;
+    let (namespace, generation, disclosure_scopes) = mark_restore_for_review(&mut conn, deadline)?;
     conn.close()
         .map_err(|(_, error)| StorageError::Sql(error))?;
     blobs::checked_file(&target, DB)?.sync_all()?;
@@ -52,10 +55,14 @@ pub fn prepare_backup_restore_for_review(
         backup,
         namespace,
         generation,
+        disclosure_scopes,
     })
 }
 
-fn mark_restore_for_review(conn: &mut Connection, deadline: Instant) -> Result<([u8; 32], i64)> {
+fn mark_restore_for_review(
+    conn: &mut Connection,
+    deadline: Instant,
+) -> Result<([u8; 32], i64, usize)> {
     check_time(deadline)?;
     let mut namespace = [0u8; 32];
     getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
@@ -88,6 +95,7 @@ fn mark_restore_for_review(conn: &mut Connection, deadline: Instant) -> Result<(
             |row| row.get(0),
         )?)
     })?;
+    let disclosure_scopes = disclosures::prepare(&tx, deadline)?;
     advance(&tx)?;
     if tx.execute(
         "UPDATE storage_state SET namespace=?1, state='running' WHERE singleton=1",
@@ -104,7 +112,7 @@ fn mark_restore_for_review(conn: &mut Connection, deadline: Instant) -> Result<(
     )?;
     check_time(deadline)?;
     tx.commit()?;
-    Ok((namespace, generation))
+    Ok((namespace, generation, disclosure_scopes))
 }
 
 fn transfer(backup: CheckedBackup, destination: &Path) -> Result<(OwnedFd, BackupVerification)> {
@@ -260,6 +268,10 @@ mod tests {
             )
             .unwrap();
         assert!(absent);
+        assert!(
+            conn.prepare("SELECT 1 FROM restore_disclosure_namespaces")
+                .is_err()
+        );
         assert!(!destination.join("lock").exists());
     }
 
@@ -281,6 +293,131 @@ mod tests {
             Err(StorageError::UnsupportedFormat),
         ));
         assert_eq!(stored_identity(&conn), original);
+        assert!(!destination.join("lock").exists());
+    }
+
+    fn backup_with_revoked_publication(temp: &Temp) -> (std::path::PathBuf, Id) {
+        let mut writer = temp.store().begin().unwrap();
+        let record = crate::storage::tests::fixture();
+        let id = record.id();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: record.identity().knowledge,
+        };
+        writer.insert(&record).unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer
+            .save_manual_publication_change(
+                id,
+                ManualPublicationChange::ApproveUntrusted,
+                "fixture untrusted approval",
+            )
+            .unwrap();
+        writer.save_pin(knowledge, Some(id), "fixture pin").unwrap();
+        writer
+            .save_manual_publication_change(
+                id,
+                ManualPublicationChange::ApprovePublic,
+                "fixture approval",
+            )
+            .unwrap();
+        writer
+            .save_manual_publication_change(
+                id,
+                ManualPublicationChange::Revoke,
+                "fixture revocation",
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        let path = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &path,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        (path, id)
+    }
+
+    #[test]
+    fn fresh_disclosure_namespaces_are_staged_without_altering_historical_revocation() {
+        let temp = Temp::new();
+        let (source, id) = backup_with_revoked_publication(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let conn = open_readonly_database(&source);
+        let read_mapping = |conn: &Connection, sql: &str| -> Vec<([u8; 32], [u8; 32])> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let original = read_mapping(
+            &conn,
+            "SELECT namespace,namespace FROM disclosure_generations ORDER BY scope_genesis",
+        );
+        assert_eq!(original.len(), 2);
+        let mut issued = original.iter().map(|(old, _)| *old).collect::<Vec<_>>();
+        for name in ["first", "second"] {
+            let destination = temp.root.join(name);
+            let report =
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap();
+            assert_eq!(report.disclosure_scopes, 2);
+            let conn = open_readonly_database(&destination);
+            let mappings = read_mapping(
+                &conn,
+                "SELECT source_namespace,namespace FROM restore_disclosure_namespaces ORDER BY scope_genesis",
+            );
+            assert_eq!(mappings.len(), original.len());
+            for ((source_namespace, fresh_namespace), (old, _)) in
+                mappings.into_iter().zip(&original)
+            {
+                assert_eq!(source_namespace, *old);
+                assert!(!issued.contains(&fresh_namespace));
+                issued.push(fresh_namespace);
+            }
+            let preserved: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM disclosure_history WHERE namespace=?1 AND record_id=?2 AND visible=0)
+                  AND (SELECT decision FROM publication_changes WHERE record_id=?2 ORDER BY generation DESC LIMIT 1)='revoke'",
+                params![original[0].0, id.bytes], |r| r.get(0),
+            ).unwrap();
+            assert!(preserved);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn inconsistent_publication_rules_leave_the_restore_transaction_unchanged() {
+        let temp = Temp::new();
+        let (source, _) = backup_with_revoked_publication(&temp);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute(
+            "UPDATE history SET rules='unexpected' WHERE new_state='publication_saved_local_only'",
+            [],
+        )
+        .unwrap();
+        let original = stored_identity(&conn);
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            Err(StorageError::UnsupportedFormat),
+        ));
+        assert_eq!(stored_identity(&conn), original);
+        assert!(
+            conn.prepare("SELECT 1 FROM restore_disclosure_namespaces")
+                .is_err()
+        );
         assert!(!destination.join("lock").exists());
     }
 
