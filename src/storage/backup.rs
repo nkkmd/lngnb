@@ -10,7 +10,9 @@ use std::{
 };
 
 mod restore;
-pub use restore::prepare_backup_restore;
+pub use restore::{
+    PreparedRestoreReview, prepare_backup_restore, prepare_backup_restore_for_review,
+};
 mod verify;
 pub use verify::{BackupVerification, verify_backup};
 

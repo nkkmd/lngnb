@@ -968,8 +968,8 @@ pub struct RecordStore {
 mod admin_config;
 mod backup;
 pub use backup::{
-    BackupBlob, BackupBudget, BackupSnapshot, BackupVerification, prepare_backup_restore,
-    verify_backup,
+    BackupBlob, BackupBudget, BackupSnapshot, BackupVerification, PreparedRestoreReview,
+    prepare_backup_restore, prepare_backup_restore_for_review, verify_backup,
 };
 pub mod admin_transport;
 pub mod management;

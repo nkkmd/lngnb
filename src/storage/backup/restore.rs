@@ -1,4 +1,4 @@
-//! A9.4: 検査済みのバックアップを起動できない新規領域へ転送する。
+//! A9.4: 検査済みバックアップの転送と復元先の手動確認待ちの記録。
 use super::{verify::CheckedBackup, *};
 
 /// 復元準備用のDBとBlobを新規領域へコピーし、転送先を再照合する。
@@ -11,10 +11,103 @@ pub fn prepare_backup_restore(
     timeout: Duration,
 ) -> Result<BackupVerification> {
     let backup = verify::check_backup(source, max_blobs, max_bytes, timeout)?;
-    transfer(backup, destination)
+    let (_, verification) = transfer(backup, destination)?;
+    Ok(verification)
 }
 
-fn transfer(backup: CheckedBackup, destination: &Path) -> Result<BackupVerification> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct PreparedRestoreReview {
+    pub backup: BackupVerification,
+    pub namespace: [u8; 32],
+    pub generation: i64,
+}
+
+/// 検査・転送後に復元先の内部namespaceを更新し、手動確認待ちを記録する。
+/// 後続の公開側の再構築までlockを作らず、通常起動と明示再開を許さない。
+pub fn prepare_backup_restore_for_review(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<PreparedRestoreReview> {
+    let backup = verify::check_backup(source, max_blobs, max_bytes, timeout)?;
+    let deadline = backup.deadline;
+    let (target, backup) = transfer(backup, destination)?;
+    check_time(deadline)?;
+    let mut conn = connection(&target, false)?;
+    configure(&conn)?;
+    let (namespace, generation) = mark_restore_for_review(&mut conn, deadline)?;
+    conn.close()
+        .map_err(|(_, error)| StorageError::Sql(error))?;
+    blobs::checked_file(&target, DB)?.sync_all()?;
+    fs::fsync(&target)?;
+    let held = fs::fstat(&target)?;
+    let present = fs::fstat(directory(destination)?)?;
+    if (held.st_dev, held.st_ino) != (present.st_dev, present.st_ino) {
+        return Err(StorageError::UnsafePath);
+    }
+    check_time(deadline)?;
+    Ok(PreparedRestoreReview {
+        backup,
+        namespace,
+        generation,
+    })
+}
+
+fn mark_restore_for_review(conn: &mut Connection, deadline: Instant) -> Result<([u8; 32], i64)> {
+    check_time(deadline)?;
+    let mut namespace = [0u8; 32];
+    getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
+    let tx = conn.transaction()?;
+    let now = Instant::now();
+    let sql_budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    let old: String = sql_inspection::run(&tx, sql_budget, || {
+        // 復元元の追加triggerに、起動印や監査履歴の保存を任せない。
+        let unexpected_trigger: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+               WHERE type='trigger' AND lower(tbl_name) IN ('storage_state','history'))",
+            [],
+            |row| row.get(0),
+        )?;
+        if unexpected_trigger {
+            return Err(StorageError::UnsupportedFormat);
+        }
+        let reused: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history WHERE namespace=?1)",
+            [&namespace],
+            |row| row.get(0),
+        )?;
+        if reused {
+            return Err(StorageError::RandomUnavailable);
+        }
+        Ok(tx.query_row(
+            "SELECT state FROM storage_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    advance(&tx)?;
+    if tx.execute(
+        "UPDATE storage_state SET namespace=?1, state='running' WHERE singleton=1",
+        [&namespace],
+    )? != 1
+    {
+        return Err(StorageError::Corrupt);
+    }
+    audit(&tx, None, &old, "running", "restore_pending_review")?;
+    let generation = tx.query_row(
+        "SELECT generation FROM storage_state WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    check_time(deadline)?;
+    tx.commit()?;
+    Ok((namespace, generation))
+}
+
+fn transfer(backup: CheckedBackup, destination: &Path) -> Result<(OwnedFd, BackupVerification)> {
     let (parent, name) = area_parent(destination)?;
     check_separate_destination(&backup.root, &parent)?;
     let limits = Limits::default();
@@ -65,7 +158,7 @@ fn transfer(backup: CheckedBackup, destination: &Path) -> Result<BackupVerificat
     }
     fs::fsync(&parent)?;
     check_time(backup.deadline)?;
-    Ok(backup.verification)
+    Ok((target, backup.verification))
 }
 
 #[cfg(test)]
@@ -77,6 +170,119 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+    type StoredIdentity = ([u8; 32], i64, String);
+
+    fn stored_identity(conn: &Connection) -> StoredIdentity {
+        conn.query_row(
+            "SELECT namespace,generation,state FROM storage_state WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    fn open_readonly_database(path: &Path) -> Connection {
+        Connection::open_with_flags(path.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+    }
+
+    #[test]
+    fn review_preparation_assigns_a_new_identity_and_keeps_the_clean_backup_unchanged() {
+        let temp = Temp::new();
+        let (source, _) = completed_backup(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = stored_identity(&open_readonly_database(&source));
+        assert_eq!(original.2, "clean");
+        let mut previous = original.0;
+        for name in ["restore-a", "restore-b"] {
+            let destination = temp.root.join(name);
+            let report =
+                prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+                    .unwrap();
+            assert_ne!(report.namespace, original.0);
+            assert_ne!(report.namespace, previous);
+            assert_eq!(report.generation, original.1 + 1);
+            assert_eq!(report.backup.blob_count, 1);
+            previous = report.namespace;
+
+            let conn = open_readonly_database(&destination);
+            assert_eq!(
+                stored_identity(&conn),
+                (report.namespace, report.generation, "running".into())
+            );
+            assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+            let (old_namespace, old_state): ([u8; 32], String) = conn
+                .query_row(
+                    "SELECT namespace,new_state FROM history WHERE generation=?1",
+                    [original.1],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((old_namespace, old_state), (original.0, "clean".into()));
+            let (from, to, reason): (String, String, String) = conn.query_row(
+                "SELECT old_state,new_state,reason FROM history WHERE generation=?1 AND namespace=?2",
+                params![report.generation, report.namespace], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(
+                (from.as_str(), to.as_str(), reason.as_str()),
+                ("clean", "running", "restore_pending_review")
+            );
+            assert!(!destination.join("lock").exists());
+            assert!(RecordStore::open(&destination, Limits::default()).is_err());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert_eq!(stored_identity(&open_readonly_database(&source)), original);
+    }
+
+    #[test]
+    fn failed_restore_audit_rolls_back_the_new_identity_and_review_state() {
+        let temp = Temp::new();
+        let (source, _) = completed_backup(&temp);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER refuse_restore BEFORE INSERT ON history
+          WHEN NEW.reason='restore_pending_review' BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        )
+        .unwrap();
+        let original = stored_identity(&conn);
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            Err(StorageError::Sql(_)),
+        ));
+        assert_eq!(stored_identity(&conn), original);
+        let absent: bool = conn
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM history WHERE generation>?1)",
+                [original.1],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(absent);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_review_rejects_unexpected_persistent_state_triggers() {
+        let temp = Temp::new();
+        let (source, _) = completed_backup(&temp);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER extra_state_action AFTER UPDATE ON storage_state
+             BEGIN DELETE FROM history; END;",
+        )
+        .unwrap();
+        let original = stored_identity(&conn);
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            Err(StorageError::UnsupportedFormat),
+        ));
+        assert_eq!(stored_identity(&conn), original);
+        assert!(!destination.join("lock").exists());
+    }
 
     #[test]
     fn restore_preparation_copies_exact_bytes_into_a_non_startable_area() {
