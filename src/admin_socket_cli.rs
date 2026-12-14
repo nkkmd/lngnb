@@ -93,6 +93,7 @@ mod tests {
                 "admin-evaluate.sock",
                 "admin-config.sock",
                 "admin-source-status.sock",
+                "admin-backup.sock",
             ]
             .map(
                 |name| lngnb::storage::admin_transport::AdminSocketPathEntry {

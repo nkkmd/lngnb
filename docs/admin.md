@@ -54,6 +54,18 @@
 
 前面端末のCtrl-C（SIGINT）または対象プロセスへのSIGTERMで終了を要求します。受付待ちは100 msごとに停止要求を確認し、既に処理中の一要求は終結させます。受信と応答の通信予算は既定では各30秒で、起動検査・保存syscallを即時中断する保証はありません。障害がなければ自分が作成した同一socketだけを閉じて整理・fsyncし、その後の最後の保存操作で正常停止を記録します。socket整理や正常停止commitの失敗は終了3であり、socket整理後に失敗するとsocketが残らない場合もあります。起動途中の取消し・不正通信・保存障害・応答喪失も終了3、signal設定失敗と正常停止後の結果出力失敗は終了1、引数不正は2です。signal設定前の中断やSIGKILL等は通常のsignal終了となり、正常終了やsocket整理は保証しません。常駐化、遠隔停止CLI、公開リレーは未実装です。ローカル保存の明示再開には別操作の`data resume-local`を使います。根拠復旧の確認記録は停止中の`data recovery-confirm`で行います。
 
+## 稼働中のバックアップ
+
+```sh
+./target/release/lngnb admin backup --data-dir /path/to/data --destination /existing/parent/new-backup
+```
+
+専用の `admin-backup.sock` へ接続します。管理接続の認証に加え、呼出し側には受理側と同じ実効UIDが必要です。出力先にはデータ領域外にある未作成の絶対パスを指定します。
+
+SQLiteのコピー点と保持対象をwriterで確定した後、Blobの転送と照合を別スレッドに渡し、一般配信・書込みの受付を再開します。転送中の対象Blobは整理から保護されます。同時に実行できるバックアップは一件です。正常停止時はバックアップ処理の終結を待ってから正常停止を記録します。
+
+既定の件数・容量・時間予算は[停止中のバックアップ](local-operations.md#停止中のデータをバックアップする)と共通です。稼働中は同じオプションで既定値以下に設定できます。確定応答を受け取ると終了0、未接続や処理拒否は終了1、引数不正は終了2、送信後に確定結果が不明なら終了3です。応答を失っても受理済みの処理は続く場合があります。出力先を確認し、再実行時は別の未作成パスを指定します。
+
 ## 設定の保存と変更
 
 ### 停止中の保存値確認
@@ -478,7 +490,7 @@ SQL予算超過は破損・署名不正とはせず、受付/成功表示を止�
 ./target/release/lngnb admin socket-inventory --data-dir /path/to/existing-data
 ```
 
-同じ排他・directory fdの下で`admin.sock`、`admin-status.sock`、`admin-evaluate.sock`、`admin-config.sock`、`admin-source-status.sock`を二度NOFOLLOWで観測し、一致した種類・dev/inode・所有者・権限・link数・長さ/変更時刻だけを表示します。不在はその観測だけの情報で、metadataから利用中/不使用・残存元・削除資格は判定できません。通常file・symlink等も追跡/修正せず、内容は読みません。接続・要求送信・採用・削除・writer/finish・手動待ち解除は行いません。
+同じ排他・directory fdの下で`admin.sock`、`admin-status.sock`、`admin-evaluate.sock`、`admin-config.sock`、`admin-source-status.sock`、`admin-backup.sock`を二度NOFOLLOWで観測し、一致した種類・dev/inode・所有者・権限・link数・長さ/変更時刻だけを表示します。不在はその観測だけの情報で、metadataから利用中/不使用・残存元・削除資格は判定できません。通常file・symlink等も追跡/修正せず、内容は読みません。接続・要求送信・採用・削除・writer/finish・手動待ち解除は行いません。
 
 明示領域が必須で、不正/重複/余分な引数は接触前に終了2。排他競合・領域検査失敗・観測不一致・予算不足は部分結果を出さず終了1、IPCへ切り替えません。観測は固定14回のmetadata取得と処理境界の30秒予算で、既存openのRecord/Blob/SQL検査予算とは別です。OS I/O強制中断や原子的namespace snapshot、返却後の不変は保証しません。表示まで排他を保持し、write/flush失敗も終了1で観測失敗と区別します。
 

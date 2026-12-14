@@ -27,6 +27,7 @@ const MAGIC: [u8; 4] = *b"LNA\x01";
 const MAX_FRAME: usize = crate::cbor::MAX_RECORD;
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 
+mod backup;
 pub mod client;
 mod configuration;
 mod evaluation;
@@ -34,6 +35,9 @@ mod inventory;
 mod origin;
 mod source_status;
 mod status;
+pub use backup::{
+    LIVE_BACKUP_BLOBS, LIVE_BACKUP_BYTES, LIVE_BACKUP_SNAPSHOT_MS, LIVE_BACKUP_TRANSFER_MS,
+};
 pub use configuration::ConfigError;
 pub use evaluation::Snapshot as EvaluationStatus;
 pub use inventory::{
@@ -80,6 +84,8 @@ pub struct Listener {
     source_status: Option<status::Endpoint>,
     evaluation: Option<status::Endpoint>,
     configuration: Option<status::Endpoint>,
+    backup: Option<status::Endpoint>,
+    backup_worker: Option<std::thread::JoinHandle<()>>,
     evaluation_records: u64,
     access: Access,
     identity: (u64, u64),
@@ -151,6 +157,8 @@ impl Listener {
             source_status: None,
             evaluation: None,
             configuration: None,
+            backup: None,
+            backup_worker: None,
             evaluation_records: 10_000,
             access,
             identity: (created.dev(), created.ino()),
@@ -316,7 +324,7 @@ impl Listener {
             _ => unreachable!(),
         }
     }
-    fn close_access(self) -> Result<Access> {
+    fn close_access(mut self) -> Result<Access> {
         self.check_endpoint()?;
         if let Some(status) = &self.status {
             status.check(self.access.store(), self.owner)?;
@@ -330,18 +338,26 @@ impl Listener {
         if let Some(endpoint) = &self.source_status {
             endpoint.check(self.access.store(), self.owner)?;
         }
+        if let Some(endpoint) = &self.backup {
+            endpoint.check(self.access.store(), self.owner)?;
+        }
+        self.wait_for_backup()?;
         let Self {
             socket,
             status,
             source_status,
             evaluation,
             configuration,
+            backup,
             access,
             owner,
             ..
         } = self;
         drop(socket);
         let store = access.store();
+        if let Some(endpoint) = backup {
+            endpoint.close(store, owner)?;
+        }
         if let Some(endpoint) = source_status {
             endpoint.close(store, owner)?;
         }
