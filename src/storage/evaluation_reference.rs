@@ -49,20 +49,55 @@ impl EvaluationReference {
 
     /// 指定Recordの最後の状態変化を指定世代まで遡る。取消し後は過去の可視行を返さない。
     pub fn lookup(&self, store: &RecordStore, record: Id) -> Result<Option<serde_json::Value>> {
+        self.lookup_in(&store.conn, record)
+    }
+
+    pub(super) fn lookup_in(
+        &self,
+        conn: &Connection,
+        record: Id,
+    ) -> Result<Option<serde_json::Value>> {
         if record.kind != Kind::Record {
             return Ok(None);
         }
+        let current =
+            self.lookup_history(conn, record, "disclosure_generations", "disclosure_history")?;
+        if current.is_some()
+            || !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+             WHERE type='table' AND name='retired_disclosure_generations')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(current);
+        }
+        self.lookup_history(
+            conn,
+            record,
+            "retired_disclosure_generations",
+            "retired_disclosure_history",
+        )
+    }
+
+    fn lookup_history(
+        &self,
+        conn: &Connection,
+        record: Id,
+        generations: &str,
+        history: &str,
+    ) -> Result<Option<serde_json::Value>> {
         let scope: &[u8] = if self.public {
             &[]
         } else {
             &self.genesis.bytes
         };
-        store.conn.query_row(
-            "SELECT generation,payload,reason,rules FROM (
-             SELECT h.* FROM disclosure_generations g JOIN disclosure_history h ON h.namespace=g.namespace
+        conn.query_row(
+            &format!("SELECT generation,payload,reason,rules FROM (
+             SELECT h.* FROM {generations} g JOIN {history} h ON h.namespace=g.namespace
              WHERE g.namespace=?1 AND g.knowledge_id=?2 AND g.scope_genesis=?3 AND g.generation>=?4
              AND h.record_id=?5 AND h.generation<=?4 ORDER BY h.generation DESC LIMIT 1
-             ) WHERE visible=1 AND genesis=?6",
+             ) WHERE visible=1 AND genesis=?6"),
             params![self.namespace,self.knowledge.bytes,scope,self.generation,record.bytes,self.genesis.bytes],
             |r| Ok(serde_json::json!({
                 "record_id":record.to_string(), "knowledge_id":self.knowledge.to_string(),
