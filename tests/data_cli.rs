@@ -53,6 +53,119 @@ fn reject(out: Output, code: i32) {
     assert!(out.stdout.is_empty());
 }
 
+fn backup_cli(data: &Path, destination: &Path, options: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lngnb"))
+        .args(["data", "backup", "--data-dir"])
+        .arg(data)
+        .arg("--destination")
+        .arg(destination)
+        .args(options)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn data_backup_cli_preserves_source_state_and_supports_missing_catalog_payload() {
+    use sha2::{Digest, Sha256};
+
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.insert(&record("genesis")).unwrap();
+    writer.insert(&record("revision")).unwrap();
+    writer.finish().unwrap();
+    let before = snapshot(&data);
+    let destination = temp.0.join("backup 日本語");
+    let text = success(backup_cli(&data, &destination, &["--max-blobs", "0"]));
+    assert!(text.contains("blobs: 0"));
+    assert_eq!(snapshot(&destination), before);
+    assert_eq!(snapshot(&data), before);
+    assert_eq!(fs::read_dir(destination.join("blobs")).unwrap().count(), 0);
+
+    let manifest = fs::read(destination.join("manifest.cbor")).unwrap();
+    let complete = fs::read(destination.join("COMPLETE")).unwrap();
+    assert_eq!(
+        complete,
+        format!("{:x}\n", Sha256::digest(&manifest)).as_bytes()
+    );
+    reject(backup_cli(&data, &destination, &[]), 1);
+    assert_eq!(
+        fs::read(destination.join("manifest.cbor")).unwrap(),
+        manifest
+    );
+    assert_eq!(fs::read(destination.join("COMPLETE")).unwrap(), complete);
+    assert_eq!(snapshot(&data), before);
+}
+
+#[test]
+fn data_backup_cli_transfers_retained_blobs_and_preserves_incomplete_output() {
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let body = b"retained body";
+    let blob = id::blob_id(body);
+    let name = data_encoding::HEXLOWER.encode(&blob.bytes);
+    let mut writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    writer.put_blob(blob, &body[..]).unwrap();
+    writer.finish().unwrap();
+    let before = snapshot(&data);
+    let complete = temp.0.join("complete");
+    assert!(success(backup_cli(&data, &complete, &[])).contains("blobs: 1"));
+    assert_eq!(fs::read(complete.join("blobs").join(&name)).unwrap(), body);
+    assert!(complete.join("COMPLETE").is_file());
+
+    fs::remove_file(data.join("blobs").join(&name)).unwrap();
+    let incomplete = temp.0.join("incomplete");
+    reject(backup_cli(&data, &incomplete, &[]), 1);
+    assert!(incomplete.join("database.sqlite").is_file());
+    assert!(!incomplete.join("COMPLETE").exists());
+    assert_eq!(snapshot(&data), before);
+}
+
+#[test]
+fn data_backup_cli_rejects_busy_review_unsafe_and_out_of_budget_requests() {
+    let temp = Temp::new();
+    let data = temp.data();
+    success(cli("init", &data));
+    let destination = temp.0.join("backup");
+    let before = snapshot(&data);
+    for options in [
+        &["--max-bytes", "1"][..],
+        &["--snapshot-timeout-ms", "0"][..],
+        &["--max-blobs", "1", "--max-blobs", "2"][..],
+    ] {
+        let exit = if options[0] == "--max-bytes" { 1 } else { 2 };
+        reject(backup_cli(&data, &destination, options), exit);
+        assert!(!destination.exists());
+    }
+    let inside = data.join("backup");
+    reject(backup_cli(&data, &inside, &[]), 1);
+    assert!(!inside.exists());
+    assert_eq!(snapshot(&data), before);
+
+    let writer = RecordStore::open(&data, Limits::default())
+        .unwrap()
+        .begin()
+        .unwrap();
+    let busy = backup_cli(&data, &destination, &[]);
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("data_area_busy"));
+    reject(busy, 1);
+    drop(writer);
+    let before = snapshot(&data);
+    let review = backup_cli(&data, &destination, &[]);
+    assert!(String::from_utf8_lossy(&review.stderr).contains("manual_review_required"));
+    reject(review, 1);
+    assert!(!destination.exists());
+    assert_eq!(snapshot(&data), before);
+}
+
 fn source_command(data: &Path, action: &str, options: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lngnb"));
     command

@@ -81,6 +81,10 @@ impl BackupSnapshot {
 
     /// 対象をID・実長で検査しながら一件転送する。失敗時は未完成の出力を残す。
     pub fn copy_blob(&self, id: Id) -> Result<()> {
+        self.copy_blob_until(id, None)
+    }
+
+    fn copy_blob_until(&self, id: Id, deadline: Option<Instant>) -> Result<()> {
         let blob = find_blob(&self.inventory, id).ok_or(StorageError::InvalidBlobId)?;
         check_capacity(&self.target_blobs, self.limits, blob.byte_length)?;
         let name = blobs::hex(&id.bytes);
@@ -94,6 +98,9 @@ impl BackupSnapshot {
         let mut remaining = blob.byte_length;
         let mut buffer = [0; 65536];
         loop {
+            if let Some(deadline) = deadline {
+                check_time(deadline)?;
+            }
             let n = input.read(&mut buffer)?;
             if n == 0 {
                 break;
@@ -114,9 +121,20 @@ impl BackupSnapshot {
 
     /// 転送先を照合し、manifestと完了印を永続化する。
     pub fn complete(self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(StorageError::BudgetExceeded)?;
+        self.complete_until(deadline_after(timeout)?)
+    }
+
+    /// Blobの転送と完成処理に一つの処理期限を適用する。
+    pub fn copy_all_and_complete(self, timeout: Duration) -> Result<()> {
+        let deadline = deadline_after(timeout)?;
+        for blob in self.blobs() {
+            check_time(deadline)?;
+            self.copy_blob_until(blob.id, Some(deadline))?;
+        }
+        self.complete_until(deadline)
+    }
+
+    fn complete_until(self, deadline: Instant) -> Result<()> {
         check_time(deadline)?;
         if blobs::entries(&self.target, &mut 2)? != ["blobs", DB] {
             return Err(StorageError::Corrupt);
@@ -295,6 +313,12 @@ fn create_file(dir: &OwnedFd, name: &str) -> Result<File> {
     .into())
 }
 
+fn deadline_after(timeout: Duration) -> Result<Instant> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or(StorageError::BudgetExceeded)
+}
+
 fn check_time(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         return Err(StorageError::BudgetExceeded);
@@ -368,19 +392,52 @@ impl RecordWriter {
         if self.backup_blobs.upgrade().is_some() {
             return Err(StorageError::Busy);
         }
+        let snapshot = self.store.capture_backup(destination, budget)?;
+        // コピーとhold設定の間にwriterを他の操作へ渡さない。
+        self.backup_blobs = Arc::downgrade(&snapshot.inventory);
+        Ok(snapshot)
+    }
+}
+
+impl RecordStore {
+    /// 元領域を正常停止のまま排他し、コピー点を確定する。
+    pub fn begin_stopped_backup(
+        path: &Path,
+        limits: Limits,
+        destination: &Path,
+        budget: BackupBudget,
+    ) -> Result<BackupSnapshot> {
+        let mut store = Self::open_locked(path, limits)?;
+        if state(&store.conn)? == StartupState::NeedsReview {
+            return Err(StorageError::NeedsReview);
+        }
+        if inspection::checkpoint(&store.conn, store.limits.sql_inspection)?.pending() {
+            return Err(StorageError::InspectionPending);
+        }
+        inspection::validate_aux(&store)?;
+        store.check_records()?;
+        // Blob実体は転送時に期待する長さとIDで検査する。
+        store.capture_backup(destination, budget)
+    }
+
+    fn capture_backup(
+        &mut self,
+        destination: &Path,
+        budget: BackupBudget,
+    ) -> Result<BackupSnapshot> {
         let start = Instant::now();
         let deadline = start
             .checked_add(budget.snapshot_time)
             .ok_or(StorageError::BudgetExceeded)?;
         check_time(deadline)?;
-        let limits = self.store.limits;
+        let limits = self.limits;
         let (parent, name) = area_parent(destination)?;
-        let source_path = std::fs::canonicalize(anchored(&self.store.dir, "."))?;
+        let source_path = std::fs::canonicalize(anchored(&self.dir, "."))?;
         if std::fs::canonicalize(anchored(&parent, "."))?.starts_with(source_path) {
             return Err(StorageError::UnsafePath);
         }
 
-        let source = self.store.conn.transaction()?;
+        let source = self.conn.transaction()?;
         let sql_budget = limits.sql_inspection.within(start, budget.snapshot_time);
         if cleanup::pending(&source, sql_budget)? {
             return Err(StorageError::CleanupPending);
@@ -416,7 +473,7 @@ impl RecordWriter {
         )?;
         check_time(deadline)?;
 
-        let source_blobs = blobs::blob_directory(&self.store.dir, "blobs")?;
+        let source_blobs = blobs::blob_directory(&self.dir, "blobs")?;
         let target = create_area(&parent, name)?;
         // staging等はバックアップの対象外。
         fs::mkdirat(&target, "blobs", Mode::RWXU)?;
@@ -463,11 +520,8 @@ impl RecordWriter {
         check_time(deadline)?;
         source.commit()?;
 
-        let inventory = Arc::new(copied);
-        // コピーとhold設定の間にwriterを他の操作へ渡さない。
-        self.backup_blobs = Arc::downgrade(&inventory);
         Ok(BackupSnapshot {
-            inventory,
+            inventory: Arc::new(copied),
             source_blobs,
             target_blobs,
             target,
@@ -475,7 +529,7 @@ impl RecordWriter {
             database_sha256,
             metadata,
             limits,
-            _lock: Arc::clone(&self.store.lock),
+            _lock: Arc::clone(&self.lock),
         })
     }
 }
