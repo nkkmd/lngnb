@@ -92,6 +92,38 @@ impl RecordWriter {
 }
 
 impl RecordStore {
+    /// 復元先の索引を一時領域に組み立て、全通常公開Revisionを処理できたことを照合する。
+    pub(in crate::storage) fn check_restored_citation_index(
+        &self,
+        tx: &Transaction<'_>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let budget = self
+            .limits
+            .sql_inspection
+            .within(started, deadline.saturating_duration_since(started));
+        tx.execute_batch(TEMP_SCHEMA)?;
+        self.extend_citation_index(tx, started, budget)?;
+        let complete: bool = sql_inspection::run(
+            tx,
+            budget.within(started, budget.elapsed),
+            || {
+                Ok(tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM disclosure_records r
+                 WHERE r.visible_scope=X'' AND r.record_id<>r.genesis
+                 AND NOT EXISTS(SELECT 1 FROM temp.citation_sources s WHERE s.revision=r.record_id))",
+                [],
+                |row| row.get(0),
+            )?)
+            },
+        )?;
+        if !complete {
+            return Err(StorageError::BudgetExceeded);
+        }
+        Ok(())
+    }
+
     fn citation_target(
         &self,
         tx: &Transaction<'_>,
@@ -433,6 +465,139 @@ mod tests {
     fn citation_url(reference: FixedReference, endpoint: &str) -> String {
         let (k, g, r) = reference.ids();
         format!("/v1/records/{r}/{endpoint}?knowledge_id={k}&genesis_id={g}&page_size=1")
+    }
+
+    #[test]
+    fn restore_rebuilds_public_catalog_and_citations_without_reviving_stopped_sources() {
+        let temp = Temp::new();
+        let [target_genesis, citing_genesis, stopped_genesis] =
+            [genesis(0x70), genesis(0x71), genesis(0x72)];
+        let target = revision(&target_genesis, &[], "target", &[]);
+        let citing = revision(&citing_genesis, &[], "citing", &[reference(&target)]);
+        let stopped = revision(&stopped_genesis, &[], "stopped", &[reference(&target)]);
+        let never_approved = revision(
+            &citing_genesis,
+            &[citing.id()],
+            "automatic later",
+            &[reference(&target)],
+        );
+        let (knowledge, genesis_id, _) = reference(&citing).ids();
+
+        let mut writer = temp.store().begin().unwrap();
+        for genesis in [&target_genesis, &citing_genesis, &stopped_genesis] {
+            writer.insert(genesis).unwrap();
+        }
+        for record in [&target, &citing, &stopped] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        for record in [&target, &citing, &stopped] {
+            let (knowledge, genesis_id, _) = reference(record).ids();
+            writer
+                .save_pin(knowledge, Some(genesis_id), "fixture pin")
+                .unwrap();
+            published(&mut writer, record, ManualPublicationChange::ApprovePublic);
+        }
+        published(&mut writer, &stopped, ManualPublicationChange::Revoke);
+        let expected = writer
+            .citation_index(
+                reference(&target),
+                CitationDirection::Incoming,
+                DistributionGate::Open,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(expected.count, Some(1));
+        writer
+            .save_auto_publication_rule(
+                crate::record::PROFILE,
+                knowledge,
+                genesis_id,
+                true,
+                "future rule",
+            )
+            .unwrap();
+        writer.insert(&never_approved).unwrap();
+        writer.finish().unwrap();
+
+        let time = std::time::Duration::from_secs(10);
+        let backup = temp.root.join("backup");
+        let restore = temp.root.join("restore");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &backup,
+            BackupBudget {
+                blobs: 0,
+                bytes: 4 * 1024 * 1024,
+                snapshot_time: time,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(time)
+        .unwrap();
+        let report = rebuild_backup_restore_for_review(
+            &backup,
+            &restore,
+            0,
+            4 * 1024 * 1024,
+            time,
+            EvaluationLimits::default(),
+        )
+        .unwrap();
+        assert!(!restore.join("lock").exists());
+        assert!(RecordStore::open(&restore, Limits::default()).is_err());
+
+        // 準備領域を読取り専用で検査する。通常起動の入口は使わない。
+        let dir = directory(&restore).unwrap();
+        let fd = dir.try_clone().unwrap();
+        fs::flock(&fd, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let store = RecordStore {
+            conn: connection(&dir, true).unwrap(),
+            lock: Arc::new(DataLock(fd)),
+            dir,
+            limits: Limits::default(),
+            blob_recovery: BlobRecovery::default(),
+            records_checked: false,
+        };
+        assert_eq!(store.startup_state().unwrap(), StartupState::NeedsReview);
+        assert_eq!(store.generation().unwrap(), report.generation);
+        let eligible: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM record_listing_members WHERE visible_scope=X''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(eligible, 2);
+        let tx = store.conn.unchecked_transaction().unwrap();
+        let actual = store
+            .incoming_citations(
+                &tx,
+                reference(&target),
+                Instant::now(),
+                SqlInspectionBudget::default(),
+            )
+            .unwrap();
+        assert_eq!(actual, expected);
+        tx.commit().unwrap();
+        assert!(
+            store
+                .saved_publication_permission(stopped.id())
+                .unwrap()
+                .unwrap()
+                .explicitly_stopped
+        );
+        assert_eq!(
+            store
+                .saved_publication_permission(never_approved.id())
+                .unwrap()
+                .unwrap()
+                .permission,
+            PublicationPermission::None
+        );
     }
 
     #[test]

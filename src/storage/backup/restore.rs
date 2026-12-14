@@ -34,6 +34,37 @@ pub fn prepare_backup_restore_for_review(
     max_bytes: u64,
     timeout: Duration,
 ) -> Result<PreparedRestoreReview> {
+    prepare_review(source, destination, max_blobs, max_bytes, timeout, None)
+}
+
+/// 手動確認待ちを記録した復元先で、通常保存Recordの評価と公開用索引を作り直す。
+/// 起動用lockを作らず、評価の途中・完了後とも外部から利用可能にしない。
+pub fn rebuild_backup_restore_for_review(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+    limits: EvaluationLimits,
+) -> Result<PreparedRestoreReview> {
+    prepare_review(
+        source,
+        destination,
+        max_blobs,
+        max_bytes,
+        timeout,
+        Some(limits),
+    )
+}
+
+fn prepare_review(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+    evaluation: Option<EvaluationLimits>,
+) -> Result<PreparedRestoreReview> {
     let backup = verify::check_backup(source, max_blobs, max_bytes, timeout)?;
     let deadline = backup.deadline;
     let (target, backup) = transfer(backup, destination)?;
@@ -41,8 +72,14 @@ pub fn prepare_backup_restore_for_review(
     let mut conn = connection(&target, false)?;
     configure(&conn)?;
     let (namespace, generation, disclosure_scopes) = mark_restore_for_review(&mut conn, deadline)?;
-    conn.close()
-        .map_err(|(_, error)| StorageError::Sql(error))?;
+    let generation = match evaluation {
+        Some(limits) => rebuild_evaluation(conn, &target, limits, deadline)?,
+        None => {
+            conn.close()
+                .map_err(|(_, error)| StorageError::Sql(error))?;
+            generation
+        }
+    };
     blobs::checked_file(&target, DB)?.sync_all()?;
     fs::fsync(&target)?;
     let held = fs::fstat(&target)?;
@@ -57,6 +94,39 @@ pub fn prepare_backup_restore_for_review(
         generation,
         disclosure_scopes,
     })
+}
+
+fn rebuild_evaluation(
+    conn: Connection,
+    target: &OwnedFd,
+    mut limits: EvaluationLimits,
+    deadline: Instant,
+) -> Result<i64> {
+    let dir = target.try_clone()?;
+    let guard = target.try_clone()?;
+    // 起動用ファイルではなく新規領域のdirectory fdで内部の排他を保持する。
+    fs::flock(&guard, FlockOperation::NonBlockingLockExclusive)?;
+    let mut store_limits = Limits::default();
+    limits.elapsed = limits
+        .elapsed
+        .min(deadline.saturating_duration_since(Instant::now()));
+    store_limits.sql_inspection.elapsed = store_limits.sql_inspection.elapsed.min(limits.elapsed);
+    let mut writer = RecordWriter::new(RecordStore {
+        conn,
+        lock: Arc::new(DataLock(guard)),
+        dir,
+        limits: store_limits,
+        blob_recovery: BlobRecovery::default(),
+        records_checked: false,
+    });
+    let result = writer.revalidate_restored(limits)?;
+    writer
+        .store
+        .conn
+        .close()
+        .map_err(|(_, error)| StorageError::Sql(error))?;
+    check_time(deadline)?;
+    Ok(result.generation)
 }
 
 fn mark_restore_for_review(
@@ -496,6 +566,29 @@ mod tests {
                 Err(StorageError::Corrupt)
             ));
         }
+    }
+
+    #[test]
+    fn exhausted_rebuild_never_publishes_old_visibility() {
+        let temp = Temp::new();
+        let (source, _) = backup_with_publication(&temp, false);
+        let destination = temp.root.join("restore");
+        let limits = EvaluationLimits {
+            records: 0,
+            ..EvaluationLimits::default()
+        };
+        assert!(matches!(
+            rebuild_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT, limits),
+            Err(StorageError::BudgetExceeded),
+        ));
+        let conn = open_readonly_database(&destination);
+        assert!(conn.query_row(
+            "SELECT dirty=1 AND NOT EXISTS(SELECT 1 FROM disclosure_records WHERE visible_scope IS NOT NULL)
+             FROM evaluation_state WHERE singleton=1",
+            [], |row| row.get::<_, bool>(0),
+        ).unwrap());
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
