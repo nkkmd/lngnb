@@ -11,6 +11,8 @@ mod admin_server;
 #[cfg(target_os = "linux")]
 mod admin_socket_cli;
 #[cfg(target_os = "linux")]
+mod backup_cli;
+#[cfg(target_os = "linux")]
 mod data_cli;
 #[cfg(target_os = "linux")]
 mod document_cli;
@@ -39,6 +41,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb config show [--data-dir PATH]
   lngnb data init --data-dir PATH
   lngnb data status --data-dir PATH
+  lngnb data backup --data-dir PATH --destination PATH [--max-blobs N] [--max-bytes N] [--snapshot-timeout-ms N] [--transfer-timeout-ms N]
   lngnb data recovery-confirm --data-dir PATH --expect-generation N --restored TEXT --unconfirmed TEXT
   lngnb data resume-local --data-dir PATH --source-generation N --review-generation N --checked-evidence N --confirm-restrictions-reapplied --confirmation TEXT
   lngnb admin socket-inventory --data-dir PATH
@@ -251,6 +254,8 @@ enum Command {
     #[cfg(target_os = "linux")]
     ResumeLocal(resume_cli::Command),
     #[cfg(target_os = "linux")]
+    Backup(backup_cli::Command),
+    #[cfg(target_os = "linux")]
     Data(data_cli::Command),
     #[cfg(target_os = "linux")]
     Record(record_cli::Command),
@@ -281,6 +286,8 @@ enum AppError {
     #[cfg(target_os = "linux")]
     ResumeLocal(resume_cli::Error),
     #[cfg(target_os = "linux")]
+    Backup(backup_cli::Error),
+    #[cfg(target_os = "linux")]
     Data(data_cli::Error),
     #[cfg(target_os = "linux")]
     Record(record_cli::Error),
@@ -309,6 +316,8 @@ impl AppError {
             Self::RecoveryConfirm(e) => e.exit_code(),
             #[cfg(target_os = "linux")]
             Self::ResumeLocal(e) => e.exit_code(),
+            #[cfg(target_os = "linux")]
+            Self::Backup(_) => 1,
             #[cfg(target_os = "linux")]
             Self::Data(e) => e.exit_code(),
             #[cfg(target_os = "linux")]
@@ -341,6 +350,8 @@ impl fmt::Display for AppError {
             #[cfg(target_os = "linux")]
             Self::ResumeLocal(e) => e.fmt(f),
             #[cfg(target_os = "linux")]
+            Self::Backup(e) => e.fmt(f),
+            #[cfg(target_os = "linux")]
             Self::Data(e) => e.fmt(f),
             #[cfg(target_os = "linux")]
             Self::Record(e) => e.fmt(f),
@@ -371,6 +382,8 @@ impl std::error::Error for AppError {
             Self::RecoveryConfirm(_) => None,
             #[cfg(target_os = "linux")]
             Self::ResumeLocal(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Backup(_) => None,
             #[cfg(target_os = "linux")]
             Self::Data(_) => None,
             #[cfg(target_os = "linux")]
@@ -413,6 +426,10 @@ fn parse(args: &[OsString]) -> Result<Command, AppError> {
         #[cfg(target_os = "linux")]
         [group, action, rest @ ..] if group == "data" && action == "resume-local" => {
             resume_cli::parse(rest).map(Command::ResumeLocal)
+        }
+        #[cfg(target_os = "linux")]
+        [group, action, rest @ ..] if group == "data" && action == "backup" => {
+            backup_cli::parse(rest).map(Command::Backup)
         }
         #[cfg(target_os = "linux")]
         [group, rest @ ..] if group == "data" => data_cli::parse(rest).map(Command::Data),
@@ -491,6 +508,10 @@ fn run(args: &[OsString], output: &mut impl Write) -> Result<(), AppError> {
         #[cfg(target_os = "linux")]
         Command::ResumeLocal(command) => {
             return resume_cli::run(command, output).map_err(AppError::ResumeLocal);
+        }
+        #[cfg(target_os = "linux")]
+        Command::Backup(command) => {
+            return backup_cli::run(command, output).map_err(AppError::Backup);
         }
         #[cfg(target_os = "linux")]
         Command::Data(command) => return data_cli::run(command, output).map_err(AppError::Data),
