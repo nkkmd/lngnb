@@ -969,7 +969,8 @@ mod admin_config;
 mod backup;
 pub use backup::{
     BackupBlob, BackupBudget, BackupSnapshot, BackupVerification, PreparedRestoreReview,
-    prepare_backup_restore, prepare_backup_restore_for_review, verify_backup,
+    prepare_backup_restore, prepare_backup_restore_for_review, rebuild_backup_restore_for_review,
+    verify_backup,
 };
 pub mod admin_transport;
 pub mod management;

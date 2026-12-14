@@ -670,7 +670,7 @@ impl RecordWriter {
         if self.failed {
             return Err(StorageError::UnresolvedFailure);
         }
-        let result = self.revalidate_inner(limits);
+        let result = self.revalidate_inner(limits, false);
         if let Err(ref e) = result {
             if !matches!(e, StorageError::BudgetExceeded | StorageError::Capacity) {
                 self.failed = true;
@@ -678,7 +678,22 @@ impl RecordWriter {
         }
         result
     }
-    fn revalidate_inner(&mut self, limits: EvaluationLimits) -> Result<EvaluationSnapshot> {
+    pub(super) fn revalidate_restored(
+        &mut self,
+        limits: EvaluationLimits,
+    ) -> Result<EvaluationSnapshot> {
+        if self.failed || self.began_clean || state(&self.store.conn)? != StartupState::NeedsReview
+        {
+            return Err(StorageError::NeedsReview);
+        }
+        self.revalidate_inner(limits, true)
+    }
+
+    fn revalidate_inner(
+        &mut self,
+        limits: EvaluationLimits,
+        restore: bool,
+    ) -> Result<EvaluationSnapshot> {
         let mut computed = self.store.compute_evaluation(limits)?;
         if computed.storage_fault {
             return Err(StorageError::Corrupt);
@@ -706,9 +721,21 @@ impl RecordWriter {
         let result: Result<()> = (|| {
             let tx = self.store.conn.unchecked_transaction()?;
             let auto_publication =
-                (self.began_clean && self.publication_block.is_none()).then_some(&self.store);
+                (!restore && self.began_clean && self.publication_block.is_none())
+                    .then_some(&self.store);
             publish(&tx, &mut computed, limits, auto_publication)?;
+            if restore {
+                register_restored_disclosures(&tx, &computed)?;
+            }
             self.store.refresh_disclosures(&tx, None, None)?;
+            if restore {
+                let deadline = computed
+                    .budget
+                    .start
+                    .checked_add(limits.elapsed)
+                    .ok_or(StorageError::BudgetExceeded)?;
+                self.store.check_restored_citation_index(&tx, deadline)?;
+            }
             computed.budget.check()?;
             #[cfg(test)]
             if self.evaluation_pause {
@@ -727,6 +754,25 @@ impl RecordWriter {
         computed.snapshot.committed = true;
         Ok(computed.snapshot)
     }
+}
+
+// 復元したDBの派生行は採用せず、署名済みRecordと照合済みの設定から候補を作る。
+fn register_restored_disclosures(tx: &Transaction<'_>, computed: &Computed) -> Result<()> {
+    tx.execute("DELETE FROM disclosure_records", [])?;
+    for node in computed.nodes.values() {
+        computed.budget.check()?;
+        let saved =
+            publication::load_permission(tx, node.identity.id)?.ok_or(StorageError::Corrupt)?;
+        if !saved.explicitly_stopped && saved.permission != PublicationPermission::None {
+            publication::register_disclosure(
+                tx,
+                node.identity.id,
+                node.identity.knowledge,
+                node.genesis,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

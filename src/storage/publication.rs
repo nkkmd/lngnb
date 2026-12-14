@@ -204,7 +204,7 @@ fn write_decision(
     Ok(())
 }
 
-fn register_disclosure(
+pub(super) fn register_disclosure(
     tx: &Transaction<'_>,
     id: Id,
     knowledge: [u8; 32],
