@@ -44,6 +44,7 @@ const HELP: &str = "lngnb — 分散図書館・知識基盤（開発初期段�
   lngnb data backup --data-dir PATH --destination PATH [--max-blobs N] [--max-bytes N] [--snapshot-timeout-ms N] [--transfer-timeout-ms N]
   lngnb data recovery-confirm --data-dir PATH --expect-generation N --restored TEXT --unconfirmed TEXT
   lngnb data resume-local --data-dir PATH --source-generation N --review-generation N --checked-evidence N --confirm-restrictions-reapplied --confirmation TEXT
+  lngnb admin backup --data-dir PATH --destination ABSOLUTE_PATH [--max-blobs N] [--max-bytes N] [--snapshot-timeout-ms N] [--transfer-timeout-ms N]
   lngnb admin socket-inventory --data-dir PATH
   lngnb admin probe --data-dir PATH
   lngnb admin status --data-dir PATH
@@ -317,7 +318,7 @@ impl AppError {
             #[cfg(target_os = "linux")]
             Self::ResumeLocal(e) => e.exit_code(),
             #[cfg(target_os = "linux")]
-            Self::Backup(_) => 1,
+            Self::Backup(e) => e.exit_code(),
             #[cfg(target_os = "linux")]
             Self::Data(e) => e.exit_code(),
             #[cfg(target_os = "linux")]
@@ -428,8 +429,10 @@ fn parse(args: &[OsString]) -> Result<Command, AppError> {
             resume_cli::parse(rest).map(Command::ResumeLocal)
         }
         #[cfg(target_os = "linux")]
-        [group, action, rest @ ..] if group == "data" && action == "backup" => {
-            backup_cli::parse(rest).map(Command::Backup)
+        [group, action, rest @ ..]
+            if (group == "data" || group == "admin") && action == "backup" =>
+        {
+            backup_cli::parse(rest, group == "admin").map(Command::Backup)
         }
         #[cfg(target_os = "linux")]
         [group, rest @ ..] if group == "data" => data_cli::parse(rest).map(Command::Data),

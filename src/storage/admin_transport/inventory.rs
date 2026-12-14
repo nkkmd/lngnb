@@ -66,11 +66,11 @@ pub struct AdminSocketPathInventory {
     pub directory_device: u64,
     pub directory_inode: u64,
     pub owner_uid: u32,
-    /// Record/RuntimeStatus/EvaluationStatus/Configuration/SourceStatusの固定順。
-    pub entries: [AdminSocketPathEntry; 5],
+    /// Record/RuntimeStatus/EvaluationStatus/Configuration/SourceStatus/Backupの固定順。
+    pub entries: [AdminSocketPathEntry; 6],
 }
 impl RecordStore {
-    /// 同じ排他とdirectory fdに束縛して、固定5名をNOFOLLOWで2回観測する。
+    /// 同じ排他とdirectory fdに束縛して、固定6名をNOFOLLOWで2回観測する。
     /// 一致した観測だけを返す。OS namespaceの原子的snapshotや不使用の証明ではない。
     /// payload/SQL/接続/要求送信/作成/削除/採用・writer/finish/手動待ち解除なし。
     /// elapsedは処理境界の予算で、lstat等のOS I/Oを強制中断しない。
@@ -97,13 +97,14 @@ impl RecordStore {
             check()?;
             check_area(&self.dir)?;
             let directory = std::fs::metadata(anchored(&self.dir, "."))?;
-            let mut entries = Vec::with_capacity(5);
+            let mut entries = Vec::with_capacity(6);
             for name in [
                 NAME,
                 status::NAME,
                 evaluation::NAME,
                 configuration::NAME,
                 source_status::NAME,
+                backup::NAME,
             ] {
                 check()?;
                 let observed = match std::fs::symlink_metadata(anchored(&self.dir, name)) {
@@ -227,7 +228,8 @@ mod tests {
                 "admin-status.sock",
                 "admin-evaluate.sock",
                 "admin-config.sock",
-                "admin-source-status.sock"
+                "admin-source-status.sock",
+                "admin-backup.sock"
             ]
         );
         assert!(empty.entries.iter().all(|e| e.observed.is_none()));

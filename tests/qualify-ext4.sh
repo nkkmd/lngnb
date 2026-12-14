@@ -38,6 +38,7 @@ cargo test --locked --offline --lib storage::filesystem_tests:: -- --ignored --t
 cargo test --locked --offline --lib storage::tests:: -- --test-threads=1
 cargo test --locked --offline --lib -- storage::backup:: backup_point_blocks_cleanup_of_its_blobs_only --test-threads=1
 cargo test --locked --offline --test data_cli data_backup_cli_ -- --test-threads=1
+cargo test --locked --offline --test record_cli live_backup_cli_ -- --test-threads=1
 cargo test --locked --offline --lib storage::cleanup::execution::tests::outstanding_plan_cannot_remove_a_preexisting_quarantine_reference -- --exact --test-threads=1
 cargo test --locked --offline --lib storage::cleanup::tests::quarantined_reference_protects_before_and_after_blob_arrival -- --exact --test-threads=1
 cargo test --locked --offline --lib storage::cleanup::tests::record_and_both_retention_changes_roll_back_if_plan_cancellation_cannot_persist -- --exact --test-threads=1

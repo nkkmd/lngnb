@@ -292,6 +292,80 @@ impl Drop for Server {
         let _ = self.child.wait();
     }
 }
+#[test]
+fn live_backup_cli_finalizes_a_copy_and_keeps_serving_after_rejection() {
+    use sha2::{Digest, Sha256};
+
+    let temp = Temp::new();
+    let store = RecordStore::initialize(&temp.data(), Limits::default()).unwrap();
+    let mut writer = store.begin().unwrap();
+    let body = b"retained live backup input";
+    let id = lngnb::id::blob_id(body);
+    writer.put_blob(id, &body[..]).unwrap();
+    writer.finish().unwrap();
+    let destination = temp.0.join("backup-live");
+    let backup = |destination: &Path, options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lngnb"))
+            .args(["admin", "backup", "--data-dir"])
+            .arg(temp.data())
+            .arg("--destination")
+            .arg(destination)
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    // 専用endpointがないときは、停止中操作やRecord受理へ切り替えない。
+    assert_eq!(backup(&destination, &[]).status.code(), Some(1));
+    assert!(!destination.exists());
+    let mut server = Server::start(&temp);
+    assert!(temp.data().join("admin-backup.sock").exists());
+    assert_eq!(
+        backup(&destination, &["--max-blobs", "0"]).status.code(),
+        Some(1)
+    );
+    assert!(!destination.exists());
+    let result = backup(&destination, &[]);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert!(String::from_utf8_lossy(&result.stdout).contains("blobs: 1"));
+
+    let manifest = fs::read(destination.join("manifest.cbor")).unwrap();
+    let marker = fs::read(destination.join("COMPLETE")).unwrap();
+    assert_eq!(
+        marker,
+        format!("{:x}\n", Sha256::digest(manifest)).as_bytes()
+    );
+    let name = data_encoding::HEXLOWER.encode(&id.bytes);
+    assert_eq!(
+        fs::read(destination.join("blobs").join(name)).unwrap(),
+        body
+    );
+    assert_eq!(backup(&destination, &[]).status.code(), Some(1));
+    assert_eq!(fs::read(destination.join("COMPLETE")).unwrap(), marker);
+
+    fs::write(temp.input(), fixture().bytes()).unwrap();
+    let received = cli(&temp.data(), &temp.input());
+    assert!(received.status.success(), "{:?}", received.stderr);
+    let copied = rusqlite::Connection::open_with_flags(
+        destination.join("database.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let copied_records: i64 = copied
+        .query_row("SELECT count(*) FROM records", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(copied_records, 0);
+    server.signal("-TERM");
+    assert!(server.wait().success());
+    assert!(!temp.data().join("admin-backup.sock").exists());
+    assert_eq!(
+        RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .startup_state()
+            .unwrap(),
+        lngnb::storage::StartupState::Clean
+    );
+}
+
 fn send_raw(data: &Path, bytes: &[u8]) -> std::os::unix::net::UnixStream {
     use std::{io::Write, os::fd::AsRawFd, os::unix::net::UnixStream};
     let dir = fs::File::open(data).unwrap();
@@ -6481,7 +6555,19 @@ fn socket_inventory_cli_observes_without_contact_or_repair_and_preserves_wait() 
         let empty = socket_inventory_command(&temp.data()).output().unwrap();
         assert!(empty.status.success(), "{:?}", empty.stderr);
         let text = String::from_utf8(empty.stdout).unwrap();
-        assert_eq!(text.matches(".observed: absent\n").count(), 5);
+        let expected = [
+            "admin.sock",
+            "admin-status.sock",
+            "admin-evaluate.sock",
+            "admin-config.sock",
+            "admin-source-status.sock",
+            "admin-backup.sock",
+        ];
+        assert_eq!(text.matches(".observed: absent\n").count(), expected.len());
+        for (n, name) in expected.into_iter().enumerate() {
+            let entry = format!("entry[{n}].name: {name}\nentry[{n}].observed: absent\n");
+            assert!(text.contains(&entry));
+        }
         let dir = fs::File::open(temp.data()).unwrap();
         let anchored = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let listener = UnixListener::bind(anchored.join("admin.sock")).unwrap();

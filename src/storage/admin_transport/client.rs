@@ -24,6 +24,8 @@ pub enum Error {
     Unauthorized,
     OutcomeUnknown,
     StatusUnavailable,
+    BackupRefused,
+    BackupBusy,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -34,6 +36,8 @@ impl fmt::Display for Error {
             Self::Unauthorized => "admin_client_server_unauthorized",
             Self::StatusUnavailable => "admin_client_status_unavailable",
             Self::OutcomeUnknown => "admin_client_commit_unknown",
+            Self::BackupRefused => "admin_backup_refused",
+            Self::BackupBusy => "admin_backup_busy",
         })
     }
 }
@@ -339,6 +343,37 @@ pub fn change_pin(
         1 => Ok(Some(true)),
         2 => Ok(None),
         _ => Err(Error::OutcomeUnknown),
+    }
+}
+
+/// 稼働中の専用endpointへ一件だけ要求し、完成応答まで待つ。
+pub fn backup(
+    data: &Path,
+    destination: &Path,
+    budget: crate::storage::BackupBudget,
+    transfer_time: Duration,
+) -> Result<u64> {
+    use super::backup::{MAGIC, NAME, REPLY_SIZE, Reply, encode};
+
+    let request = encode(destination, budget, transfer_time).ok_or(Error::Policy)?;
+    let (mut stream, deadline) = connect_to(data, NAME, MAX_TIMEOUT)?;
+    let mut header = [0; 8];
+    header[..4].copy_from_slice(&MAGIC);
+    header[4..].copy_from_slice(&(request.len() as u32).to_be_bytes());
+    send_all(&mut stream, &header, deadline).map_err(|_| Error::OutcomeUnknown)?;
+    send_all(&mut stream, &request, deadline).map_err(|_| Error::OutcomeUnknown)?;
+    let deadline = deadline + budget.snapshot_time + transfer_time + MAX_TIMEOUT;
+    transfer(&mut stream, &mut header, deadline).map_err(|_| Error::OutcomeUnknown)?;
+    if header[..4] != MAGIC || header[4..] != (REPLY_SIZE as u32).to_be_bytes() {
+        return Err(Error::OutcomeUnknown);
+    }
+    let mut reply = [0; REPLY_SIZE];
+    transfer(&mut stream, &mut reply, deadline).map_err(|_| Error::OutcomeUnknown)?;
+    match Reply::check(reply, budget.blobs) {
+        Some(Reply::Complete(count)) => Ok(count),
+        Some(Reply::Refused) => Err(Error::BackupRefused),
+        Some(Reply::Busy) => Err(Error::BackupBusy),
+        None => Err(Error::OutcomeUnknown),
     }
 }
 
