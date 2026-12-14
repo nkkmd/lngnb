@@ -1,10 +1,11 @@
 //! §13.3・A9.4: SQLiteのコピー時点と、それが保持するBlobの転送中保護。
 use super::*;
-use crate::id::BlobHasher;
+use crate::{cbor, id::BlobHasher};
 use rusqlite::backup::{Backup, StepResult};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
     time::{Duration, Instant},
 };
 
@@ -23,11 +24,51 @@ pub struct BackupBlob {
     pub byte_length: u64,
 }
 
-/// コピー先はこの段階では未完成。dropで整理保護を終え、残存出力は保全する。
+const MANIFEST: &str = "manifest.cbor";
+const COMPLETE: &str = "COMPLETE";
+const COMPLETE_TEMP: &str = ".complete.tmp";
+
+struct BackupMetadata {
+    created_at: String,
+    namespace: [u8; 32],
+    schema_version: i64,
+    rules_version: String,
+}
+
+impl BackupMetadata {
+    fn read(conn: &Connection) -> Result<Self> {
+        let schema_version = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let (created_at, namespace, implementation, rules_version): (String, _, String, String) =
+            conn.query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now'), s.namespace,
+                        s.implementation, h.rules
+                 FROM storage_state s JOIN history h ON h.generation=s.generation
+                 WHERE s.singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        if implementation != IMPLEMENTATION || !(0..=i64::from(i32::MAX)).contains(&schema_version)
+        {
+            return Err(StorageError::UnsupportedFormat);
+        }
+        Ok(Self {
+            created_at,
+            namespace,
+            schema_version,
+            rules_version,
+        })
+    }
+}
+
+/// 完成するときまで整理保護を保持する。途中で終了した出力は保全する。
 pub struct BackupSnapshot {
     inventory: Arc<Vec<BackupBlob>>,
     source_blobs: OwnedFd,
     target_blobs: OwnedFd,
+    target: OwnedFd,
+    database_bytes: u64,
+    database_sha256: [u8; 32],
+    metadata: BackupMetadata,
     limits: Limits,
     // writer終了後も、この転送が終わるまで別のStoreを開かせない。
     _lock: Arc<DataLock>,
@@ -70,6 +111,168 @@ impl BackupSnapshot {
         fs::fsync(&self.target_blobs)?;
         Ok(())
     }
+
+    /// 転送先を照合し、manifestと完了印を永続化する。
+    pub fn complete(self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(StorageError::BudgetExceeded)?;
+        check_time(deadline)?;
+        if blobs::entries(&self.target, &mut 2)? != ["blobs", DB] {
+            return Err(StorageError::Corrupt);
+        }
+        let target_blobs = blobs::blob_directory(&self.target, "blobs")?;
+        let held = fs::fstat(&self.target_blobs)?;
+        let current = fs::fstat(&target_blobs)?;
+        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino) {
+            return Err(StorageError::UnsafePath);
+        }
+        // 各期待名を開いて照合し、件数も合わせて余分なファイルを拒否する。
+        let mut remaining = self.inventory.len();
+        for entry in std::fs::read_dir(anchored(&target_blobs, "."))? {
+            check_time(deadline)?;
+            entry?;
+            remaining = remaining.checked_sub(1).ok_or(StorageError::Corrupt)?;
+        }
+        if remaining != 0 {
+            return Err(StorageError::Corrupt);
+        }
+        for blob in self.blobs() {
+            let (file, _) = blobs::verify_file_until(
+                &target_blobs,
+                blob.id,
+                Some(blob.byte_length),
+                blob.byte_length,
+                Some(deadline),
+            )?;
+            file.sync_all()?;
+        }
+        if database_hash(&self.target, self.database_bytes, deadline)? != self.database_sha256 {
+            return Err(StorageError::Corrupt);
+        }
+        check_capacity(
+            &self.target,
+            self.limits,
+            manifest_space(self.inventory.len()),
+        )?;
+        let mut manifest = BufWriter::new(create_file(&self.target, MANIFEST)?);
+        let manifest_hash = self.write_manifest(&mut manifest, deadline)?;
+        manifest.flush()?;
+        manifest.get_ref().sync_all()?;
+
+        let mut marker = create_file(&self.target, COMPLETE_TEMP)?;
+        writeln!(marker, "{}", blobs::hex(&manifest_hash))?;
+        marker.sync_all()?;
+        fs::fsync(&target_blobs)?;
+        fs::fsync(&self.target)?;
+        check_time(deadline)?;
+        fs::renameat_with(
+            &self.target,
+            COMPLETE_TEMP,
+            &self.target,
+            COMPLETE,
+            fs::RenameFlags::NOREPLACE,
+        )?;
+        if let Err(error) = fs::fsync(&self.target) {
+            // 完了印の永続化が確認できなければ、可能な限り一時名へ戻す。
+            if fs::renameat_with(
+                &self.target,
+                COMPLETE,
+                &self.target,
+                COMPLETE_TEMP,
+                fs::RenameFlags::NOREPLACE,
+            )
+            .is_ok()
+            {
+                let _ = fs::fsync(&self.target);
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    fn write_manifest(&self, output: &mut impl Write, deadline: Instant) -> Result<[u8; 32]> {
+        use cbor::Value::{Bytes, Int, Map, Text};
+
+        let mut hash = Sha256::new();
+        let mut write = |bytes: &[u8]| -> Result<()> {
+            check_time(deadline)?;
+            output.write_all(bytes)?;
+            hash.update(bytes);
+            Ok(())
+        };
+        let encode = |value| cbor::encode(&value).map_err(|_| StorageError::Corrupt);
+
+        // A1のキー順で固定ヘッダー、Blob配列、残りの固定フィールドを逐次出力する。
+        let mut header = vec![0xa9];
+        header.extend(encode(Text("blobs".into()))?);
+        cbor::head(4, self.inventory.len() as u64, &mut header);
+        write(&header)?;
+        for blob in self.blobs() {
+            write(&encode(Map(vec![
+                ("blob_id".into(), Bytes(blob.id.bytes.to_vec())),
+                ("byte_length".into(), Int(blob.byte_length as i64)),
+            ]))?)?;
+        }
+        // 固定マップの先頭1 byteを除き、既に出力したマップの続きとして書く。
+        let fields = encode(Map(vec![
+            ("format".into(), Text("lngnb-backup-1".into())),
+            ("created_at".into(), Text(self.metadata.created_at.clone())),
+            (
+                "database_sha256".into(),
+                Bytes(self.database_sha256.to_vec()),
+            ),
+            (
+                "rules_version".into(),
+                Text(self.metadata.rules_version.clone()),
+            ),
+            ("record_profile".into(), Text(crate::record::PROFILE.into())),
+            (
+                "source_state_namespace".into(),
+                Bytes(self.metadata.namespace.to_vec()),
+            ),
+            (
+                "storage_implementation_id".into(),
+                Text(IMPLEMENTATION.into()),
+            ),
+            (
+                "storage_schema_version".into(),
+                Int(self.metadata.schema_version),
+            ),
+        ]))?;
+        write(&fields[1..])?;
+        Ok(hash.finalize().into())
+    }
+}
+
+fn database_hash(dir: &OwnedFd, expected_bytes: u64, deadline: Instant) -> Result<[u8; 32]> {
+    let file = blobs::checked_file(dir, DB)?;
+    if file.metadata()?.len() != expected_bytes {
+        return Err(StorageError::Corrupt);
+    }
+    let mut input = (&file).take(expected_bytes + 1);
+    let mut hash = Sha256::new();
+    let mut total = 0;
+    let mut buffer = [0; 65536];
+    loop {
+        check_time(deadline)?;
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hash.update(&buffer[..n]);
+    }
+    if total != expected_bytes {
+        return Err(StorageError::Corrupt);
+    }
+    file.sync_all()?;
+    Ok(hash.finalize().into())
+}
+
+fn manifest_space(blobs: usize) -> u64 {
+    // 一件はキー・生ID・最大のu63を含めて64 bytes以下。固定フィールドと完了印も見込む。
+    (blobs as u64).saturating_mul(64).saturating_add(1024)
 }
 
 fn find_blob(inventory: &[BackupBlob], id: Id) -> Option<&BackupBlob> {
@@ -204,7 +407,13 @@ impl RecordWriter {
         let overhead = (expected.len() as u64)
             .saturating_add(1)
             .saturating_mul(block_size);
-        check_capacity(&parent, limits, total_bytes.saturating_add(overhead))?;
+        check_capacity(
+            &parent,
+            limits,
+            total_bytes
+                .saturating_add(overhead)
+                .saturating_add(manifest_space(expected.len())),
+        )?;
         check_time(deadline)?;
 
         let source_blobs = blobs::blob_directory(&self.store.dir, "blobs")?;
@@ -231,6 +440,7 @@ impl RecordWriter {
             return Err(StorageError::UnsupportedFormat);
         }
         let (copied, _) = inventory(&copy, budget, db_bytes, deadline)?;
+        let metadata = BackupMetadata::read(&copy)?;
         if copied != expected || db_file.metadata()?.len() != db_bytes {
             return Err(StorageError::Corrupt);
         }
@@ -247,7 +457,7 @@ impl RecordWriter {
                 Ok(_) => return Err(StorageError::Corrupt),
             }
         }
-        db_file.sync_all()?;
+        let database_sha256 = database_hash(&target, db_bytes, deadline)?;
         fs::fsync(&target_blobs)?;
         fs::fsync(&target)?;
         check_time(deadline)?;
@@ -260,6 +470,10 @@ impl RecordWriter {
             inventory,
             source_blobs,
             target_blobs,
+            target,
+            database_bytes: db_bytes,
+            database_sha256,
+            metadata,
             limits,
             _lock: Arc::clone(&self.store.lock),
         })
@@ -331,6 +545,154 @@ mod tests {
         assert!(writer.backup_protects(evidence));
         drop(snapshot);
         assert!(!writer.backup_protects(evidence));
+    }
+
+    #[test]
+    fn completion_matches_the_copy_point_and_the_canonical_manifest() {
+        use cbor::Value::{Array, Bytes, Int, Map, Text};
+
+        let t = Temp::new();
+        let mut writer = t.store().begin().unwrap();
+        let data = [b"first".as_slice(), b"second"];
+        for bytes in data {
+            writer.put_blob(crate::id::blob_id(bytes), bytes).unwrap();
+        }
+        let destination = t.root.join("backup");
+        let snapshot = writer.begin_backup(&destination, BUDGET).unwrap();
+        let expected_blobs = snapshot.blobs().to_vec();
+        let namespace = snapshot.metadata.namespace;
+        let created_at = snapshot.metadata.created_at.clone();
+        // 新しい書込みはコピー点にもmanifestにも入らない。
+        writer
+            .put_blob(crate::id::blob_id(b"later"), &b"later"[..])
+            .unwrap();
+        for blob in expected_blobs.iter().rev() {
+            snapshot.copy_blob(blob.id).unwrap();
+        }
+        snapshot.complete(Duration::from_secs(10)).unwrap();
+
+        let db = std::fs::read(destination.join(DB)).unwrap();
+        let schema = i32::from_be_bytes(db[60..64].try_into().unwrap());
+        let hash = Sha256::digest(&db);
+        let expected = cbor::encode(&Map(vec![
+            ("format".into(), Text("lngnb-backup-1".into())),
+            ("created_at".into(), Text(created_at)),
+            ("database_sha256".into(), Bytes(hash.to_vec())),
+            (
+                "blobs".into(),
+                Array(
+                    expected_blobs
+                        .iter()
+                        .map(|blob| {
+                            Map(vec![
+                                ("blob_id".into(), Bytes(blob.id.bytes.to_vec())),
+                                ("byte_length".into(), Int(blob.byte_length as i64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("rules_version".into(), Text("lngnb-validation-1".into())),
+            ("record_profile".into(), Text(crate::record::PROFILE.into())),
+            ("source_state_namespace".into(), Bytes(namespace.to_vec())),
+            (
+                "storage_implementation_id".into(),
+                Text(IMPLEMENTATION.into()),
+            ),
+            ("storage_schema_version".into(), Int(i64::from(schema))),
+        ]))
+        .unwrap();
+        assert_eq!(std::fs::read(destination.join(MANIFEST)).unwrap(), expected);
+        let manifest_hash: [u8; 32] = Sha256::digest(&expected).into();
+        assert_eq!(
+            std::fs::read_to_string(destination.join(COMPLETE)).unwrap(),
+            format!("{}\n", blobs::hex(&manifest_hash)),
+        );
+        assert!(!destination.join(COMPLETE_TEMP).exists());
+        assert!(
+            expected_blobs
+                .iter()
+                .all(|blob| !writer.backup_protects(blob.id))
+        );
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn manifest_supports_more_than_the_record_array_limit() {
+        let t = Temp::new();
+        let mut writer = t.store().begin().unwrap();
+        let mut snapshot = writer.begin_backup(&t.root.join("backup"), BUDGET).unwrap();
+        snapshot.inventory = Arc::new(
+            (0..4097_u32)
+                .map(|number| {
+                    let mut bytes = [0; 32];
+                    bytes[..4].copy_from_slice(&number.to_be_bytes());
+                    BackupBlob {
+                        id: Id {
+                            kind: Kind::Blob,
+                            bytes,
+                        },
+                        byte_length: 0,
+                    }
+                })
+                .collect(),
+        );
+        let mut manifest = Vec::new();
+        let hash = snapshot
+            .write_manifest(&mut manifest, Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        // 9キーのmapに続く "blobs" と、4097要素の最短形式の配列ヘッダー。
+        assert_eq!(&manifest[..10], b"\xa9\x65blobs\x99\x10\x01");
+        assert_eq!(hash.as_slice(), &Sha256::digest(manifest)[..]);
+    }
+
+    #[test]
+    fn completion_refuses_missing_changed_and_unexpected_files() {
+        let t = Temp::new();
+        let mut writer = t.store().begin().unwrap();
+        let data = b"blob";
+        let id = crate::id::blob_id(data);
+        writer.put_blob(id, &data[..]).unwrap();
+        for case in ["missing", "blob", "database", "extra", "marker", "timeout"] {
+            let destination = t.root.join(case);
+            let snapshot = writer.begin_backup(&destination, BUDGET).unwrap();
+            if case != "missing" {
+                snapshot.copy_blob(id).unwrap();
+            }
+            let marker = destination.join(COMPLETE);
+            match case {
+                "blob" => std::fs::write(
+                    destination.join("blobs").join(blobs::hex(&id.bytes)),
+                    b"bad!",
+                )
+                .unwrap(),
+                "database" => {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(destination.join(DB))
+                        .unwrap();
+                    use std::os::unix::fs::FileExt;
+                    file.write_all_at(b"broken", 100).unwrap();
+                }
+                "extra" => std::fs::write(destination.join("blobs").join("extra"), b"").unwrap(),
+                "marker" => std::fs::write(&marker, b"existing").unwrap(),
+                _ => (),
+            }
+            let timeout = if case == "timeout" {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(10)
+            };
+            assert!(snapshot.complete(timeout).is_err(), "{case}");
+            assert!(!destination.join(MANIFEST).exists(), "{case}");
+            if case == "marker" {
+                assert_eq!(std::fs::read(marker).unwrap(), b"existing");
+            } else {
+                assert!(!marker.exists(), "{case}");
+            }
+            assert!(!writer.backup_protects(id));
+        }
+        writer.finish().unwrap();
     }
 
     #[test]
