@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod verify;
+pub use verify::{BackupVerification, verify_backup};
+
 #[derive(Debug, Clone, Copy)]
 pub struct BackupBudget {
     pub blobs: usize,
@@ -145,26 +148,7 @@ impl BackupSnapshot {
         if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino) {
             return Err(StorageError::UnsafePath);
         }
-        // 各期待名を開いて照合し、件数も合わせて余分なファイルを拒否する。
-        let mut remaining = self.inventory.len();
-        for entry in std::fs::read_dir(anchored(&target_blobs, "."))? {
-            check_time(deadline)?;
-            entry?;
-            remaining = remaining.checked_sub(1).ok_or(StorageError::Corrupt)?;
-        }
-        if remaining != 0 {
-            return Err(StorageError::Corrupt);
-        }
-        for blob in self.blobs() {
-            let (file, _) = blobs::verify_file_until(
-                &target_blobs,
-                blob.id,
-                Some(blob.byte_length),
-                blob.byte_length,
-                Some(deadline),
-            )?;
-            file.sync_all()?;
-        }
+        check_blob_inventory(&target_blobs, self.blobs(), deadline, true)?;
         if database_hash(&self.target, self.database_bytes, deadline)? != self.database_sha256 {
             return Err(StorageError::Corrupt);
         }
@@ -210,8 +194,6 @@ impl BackupSnapshot {
     }
 
     fn write_manifest(&self, output: &mut impl Write, deadline: Instant) -> Result<[u8; 32]> {
-        use cbor::Value::{Bytes, Int, Map, Text};
-
         let mut hash = Sha256::new();
         let mut write = |bytes: &[u8]| -> Result<()> {
             check_time(deadline)?;
@@ -219,56 +201,102 @@ impl BackupSnapshot {
             hash.update(bytes);
             Ok(())
         };
-        let encode = |value| cbor::encode(&value).map_err(|_| StorageError::Corrupt);
-
-        // A1のキー順で固定ヘッダー、Blob配列、残りの固定フィールドを逐次出力する。
-        let mut header = vec![0xa9];
-        header.extend(encode(Text("blobs".into()))?);
-        cbor::head(4, self.inventory.len() as u64, &mut header);
-        write(&header)?;
-        for blob in self.blobs() {
-            write(&encode(Map(vec![
-                ("blob_id".into(), Bytes(blob.id.bytes.to_vec())),
-                ("byte_length".into(), Int(blob.byte_length as i64)),
-            ]))?)?;
-        }
+        manifest_inventory(self.blobs(), &mut write)?;
+        let fields = manifest_fields(&self.metadata, self.database_sha256)?;
         // 固定マップの先頭1 byteを除き、既に出力したマップの続きとして書く。
-        let fields = encode(Map(vec![
-            ("format".into(), Text("lngnb-backup-1".into())),
-            ("created_at".into(), Text(self.metadata.created_at.clone())),
-            (
-                "database_sha256".into(),
-                Bytes(self.database_sha256.to_vec()),
-            ),
-            (
-                "rules_version".into(),
-                Text(self.metadata.rules_version.clone()),
-            ),
-            ("record_profile".into(), Text(crate::record::PROFILE.into())),
-            (
-                "source_state_namespace".into(),
-                Bytes(self.metadata.namespace.to_vec()),
-            ),
-            (
-                "storage_implementation_id".into(),
-                Text(IMPLEMENTATION.into()),
-            ),
-            (
-                "storage_schema_version".into(),
-                Int(self.metadata.schema_version),
-            ),
-        ]))?;
         write(&fields[1..])?;
         Ok(hash.finalize().into())
     }
 }
 
+fn manifest_inventory(
+    inventory: &[BackupBlob],
+    mut write: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    use cbor::Value::{Bytes, Int, Map, Text};
+    // A1のキー順で固定ヘッダーとBlob配列を逐次出力する。
+    let mut header = vec![0xa9];
+    header.extend(cbor::encode(&Text("blobs".into())).map_err(|_| StorageError::Corrupt)?);
+    cbor::head(4, inventory.len() as u64, &mut header);
+    write(&header)?;
+    for blob in inventory {
+        let entry = cbor::encode(&Map(vec![
+            ("blob_id".into(), Bytes(blob.id.bytes.to_vec())),
+            ("byte_length".into(), Int(blob.byte_length as i64)),
+        ]))
+        .map_err(|_| StorageError::Corrupt)?;
+        write(&entry)?;
+    }
+    Ok(())
+}
+
+fn manifest_fields(metadata: &BackupMetadata, database_sha256: [u8; 32]) -> Result<Vec<u8>> {
+    use cbor::Value::{Bytes, Int, Map, Text};
+    cbor::encode(&Map(vec![
+        ("format".into(), Text("lngnb-backup-1".into())),
+        ("created_at".into(), Text(metadata.created_at.clone())),
+        ("database_sha256".into(), Bytes(database_sha256.to_vec())),
+        ("rules_version".into(), Text(metadata.rules_version.clone())),
+        ("record_profile".into(), Text(crate::record::PROFILE.into())),
+        (
+            "source_state_namespace".into(),
+            Bytes(metadata.namespace.to_vec()),
+        ),
+        (
+            "storage_implementation_id".into(),
+            Text(IMPLEMENTATION.into()),
+        ),
+        (
+            "storage_schema_version".into(),
+            Int(metadata.schema_version),
+        ),
+    ]))
+    .map_err(|_| StorageError::Corrupt)
+}
+
+fn check_blob_inventory(
+    dir: &OwnedFd,
+    inventory: &[BackupBlob],
+    deadline: Instant,
+    sync: bool,
+) -> Result<()> {
+    // 各期待名を開いて照合し、件数も合わせて余分なファイルを拒否する。
+    let mut remaining = inventory.len();
+    for entry in std::fs::read_dir(anchored(dir, "."))? {
+        check_time(deadline)?;
+        entry?;
+        remaining = remaining.checked_sub(1).ok_or(StorageError::Corrupt)?;
+    }
+    if remaining != 0 {
+        return Err(StorageError::Corrupt);
+    }
+    for blob in inventory {
+        let (file, _) = blobs::verify_file_until(
+            dir,
+            blob.id,
+            Some(blob.byte_length),
+            blob.byte_length,
+            Some(deadline),
+        )?;
+        if sync {
+            file.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 fn database_hash(dir: &OwnedFd, expected_bytes: u64, deadline: Instant) -> Result<[u8; 32]> {
     let file = blobs::checked_file(dir, DB)?;
+    let hash = file_hash(&file, expected_bytes, deadline)?;
+    file.sync_all()?;
+    Ok(hash)
+}
+
+fn file_hash(file: &File, expected_bytes: u64, deadline: Instant) -> Result<[u8; 32]> {
     if file.metadata()?.len() != expected_bytes {
         return Err(StorageError::Corrupt);
     }
-    let mut input = (&file).take(expected_bytes + 1);
+    let mut input = file.take(expected_bytes.saturating_add(1));
     let mut hash = Sha256::new();
     let mut total = 0;
     let mut buffer = [0; 65536];
@@ -284,7 +312,6 @@ fn database_hash(dir: &OwnedFd, expected_bytes: u64, deadline: Instant) -> Resul
     if total != expected_bytes {
         return Err(StorageError::Corrupt);
     }
-    file.sync_all()?;
     Ok(hash.finalize().into())
 }
 
@@ -373,6 +400,19 @@ fn inventory(
     Ok((inventory, budget.bytes - remaining))
 }
 
+fn check_evidence_inventory(conn: &Connection) -> Result<()> {
+    let missing: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM known_invalid k LEFT JOIN blobs b ON b.id=k.blob_id
+         WHERE b.id IS NULL OR b.byte_length!=k.actual_length)",
+        [],
+        |r| r.get(0),
+    )?;
+    if missing {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
 impl RecordWriter {
     pub(super) fn backup_protects(&self, id: Id) -> bool {
         self.backup_blobs
@@ -442,17 +482,7 @@ impl RecordStore {
         if cleanup::pending(&source, sql_budget)? {
             return Err(StorageError::CleanupPending);
         }
-        let missing_evidence: bool = sql_inspection::run(&source, sql_budget, || {
-            Ok(source.query_row(
-                "SELECT EXISTS(SELECT 1 FROM known_invalid k LEFT JOIN blobs b ON b.id=k.blob_id
-                 WHERE b.id IS NULL OR b.byte_length!=k.actual_length)",
-                [],
-                |r| r.get(0),
-            )?)
-        })?;
-        if missing_evidence {
-            return Err(StorageError::Corrupt);
-        }
+        sql_inspection::run(&source, sql_budget, || check_evidence_inventory(&source))?;
         let pages: u64 = source.pragma_query_value(None, "page_count", |r| r.get(0))?;
         let page_size: u64 = source.pragma_query_value(None, "page_size", |r| r.get(0))?;
         let db_bytes = pages
