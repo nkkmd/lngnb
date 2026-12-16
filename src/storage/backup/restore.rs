@@ -165,7 +165,12 @@ fn mark_restore_for_review(
             |row| row.get(0),
         )?)
     })?;
-    let (disclosure_scopes, policies) = disclosures::prepare(&tx, deadline)?;
+    let saved_config =
+        sql_inspection::run(&tx, sql_budget, || admin_config::load_with_generation(&tx))?;
+    let (disclosure_scopes, mut policies) = disclosures::prepare(&tx, deadline)?;
+    if let Some((_, config_generation)) = saved_config {
+        policies.push(config_generation);
+    }
     disclosures::apply(&tx, disclosure_scopes, deadline)?;
     advance(&tx)?;
     if tx.execute(
@@ -291,6 +296,7 @@ mod tests {
                 (report.namespace, report.generation, "running".into())
             );
             assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+            assert_eq!(admin_config::load(&conn).unwrap(), None);
             let (old_namespace, old_state): ([u8; 32], String) = conn
                 .query_row(
                     "SELECT namespace,new_state FROM history WHERE generation=?1",
@@ -312,6 +318,103 @@ mod tests {
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         assert_eq!(stored_identity(&open_readonly_database(&source)), original);
+    }
+
+    fn backup_with_admin_config(temp: &Temp) -> (std::path::PathBuf, AdminConfig, i64) {
+        let mut writer = temp.store().begin().unwrap();
+        let latest = AdminConfig {
+            request_timeout_ms: 5000,
+            max_new_records: 100,
+            max_diagnostic_records: 500,
+            startup_records_per_step: 1,
+        };
+        writer
+            .save_admin_config(AdminConfig {
+                max_new_records: 200,
+                ..latest
+            })
+            .unwrap();
+        writer.save_admin_config(latest).unwrap();
+        let generation = writer.store.generation().unwrap();
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        (source, latest, generation)
+    }
+
+    #[test]
+    fn restored_admin_config_retains_only_the_checked_latest_generation() {
+        let temp = Temp::new();
+        let (source, expected, generation) = backup_with_admin_config(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original_namespace = stored_identity(&open_readonly_database(&source)).0;
+        let destination = temp.root.join("restore");
+        let report =
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(admin_config::load(&conn).unwrap(), Some(expected));
+        check_format(&conn, SqlInspectionBudget::default()).unwrap();
+        let inherited: Vec<i64> = conn
+            .prepare("SELECT policy_generation FROM restored_publication_history WHERE restore_generation=?1")
+            .unwrap()
+            .query_map([report.generation], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(inherited, vec![generation]);
+        let old: [u8; 32] = conn
+            .query_row(
+                "SELECT namespace FROM history WHERE generation=?1",
+                [generation],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, original_namespace);
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+
+        conn.execute("UPDATE storage_state SET namespace=randomblob(32)", [])
+            .unwrap();
+        assert!(matches!(
+            admin_config::load(&conn),
+            Err(StorageError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn restore_rejects_mismatched_admin_config_without_advancing_identity() {
+        let temp = Temp::new();
+        let (source, _, _) = backup_with_admin_config(&temp);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute("UPDATE admin_config SET max_new_records=1", [])
+            .unwrap();
+        let original = stored_identity(&conn);
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stored_identity(&conn), original);
+        assert!(
+            conn.prepare("SELECT 1 FROM restored_publication_history")
+                .is_err()
+        );
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]

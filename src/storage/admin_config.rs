@@ -35,6 +35,11 @@ type StoredConfig = (
 );
 
 pub(super) fn load(conn: &Connection) -> Result<Option<AdminConfig>> {
+    Ok(load_with_generation(conn)?.map(|(config, _)| config))
+}
+
+/// 保存値と照合済みの最新監査世代を復元時にも同じ規則で取得する。
+pub(super) fn load_with_generation(conn: &Connection) -> Result<Option<(AdminConfig, i64)>> {
     let (timeout, records, diagnostic, startup, generation):
         StoredConfig = conn.query_row(
         "SELECT request_timeout_ms,max_new_records,max_diagnostic_records,startup_records_per_step,generation FROM admin_config WHERE singleton=1",
@@ -60,13 +65,14 @@ pub(super) fn load(conn: &Connection) -> Result<Option<AdminConfig>> {
     if !config.is_valid() || generation < 0 {
         return Err(StorageError::Corrupt);
     }
+    let namespace = publication_history::namespace_condition(conn)?;
     let valid: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM history h,storage_state s WHERE h.generation=?1 AND s.singleton=1 AND h.namespace=s.namespace AND h.generation<=s.generation AND h.target IS NULL AND h.new_state='admin_config_saved_local_only' AND h.reason=?2 AND h.rules='lngnb-validation-1')",
+        &format!("SELECT EXISTS(SELECT 1 FROM history h,storage_state s WHERE h.generation=?1 AND s.singleton=1 AND ({namespace}) AND h.target IS NULL AND h.new_state='admin_config_saved_local_only' AND h.reason=?2 AND h.rules='lngnb-validation-1')"),
         params![generation,config.description()], |r| r.get(0))?;
     if !valid {
         return Err(StorageError::Corrupt);
     }
-    Ok(Some(config))
+    Ok(Some((config, generation)))
 }
 impl RecordStore {
     /// 停止中の保存値だけをread-only接続・同一排他・同一snapshotで照合する。
