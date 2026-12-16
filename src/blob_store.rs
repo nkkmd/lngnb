@@ -134,12 +134,18 @@ fn temporary_budget_inner(
     Ok(())
 }
 pub(super) fn validate_holds(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
-    sql_inspection::run(conn, budget, || validate_holds_inner(conn))
+    sql_inspection::run(conn, budget, || {
+        validate_hold_rows(conn)?;
+        cleanup::validate_inner(conn)
+    })
 }
-fn validate_holds_inner(conn: &Connection) -> Result<()> {
+
+// 呼出側のSQL予算内で保持台帳のみを照合する。整理履歴は別の照合対象。
+pub(super) fn validate_hold_rows(conn: &Connection) -> Result<()> {
+    let namespace = publication_history::namespace_condition(conn)?;
     // 約束を失った場合、明示保持済みの同じBlobがあっても黙って忘れない。
     let bad: bool = conn.query_row(
-        "SELECT EXISTS(
+        &format!("SELECT EXISTS(
             SELECT 1 FROM blobs b LEFT JOIN blob_objects o ON o.id=b.id WHERE o.id IS NULL OR b.byte_length!=o.byte_length
         ) OR EXISTS(
             SELECT 1 FROM blob_objects o WHERE NOT EXISTS(SELECT 1 FROM blobs b WHERE b.id=o.id)
@@ -152,9 +158,10 @@ fn validate_holds_inner(conn: &Connection) -> Result<()> {
         ) OR EXISTS(
             SELECT 1 FROM quarantine_records q LEFT JOIN history h ON h.generation=q.managed_generation
             LEFT JOIN blobs b ON b.id=q.payload_id
+            LEFT JOIN storage_state s ON s.singleton=1
             WHERE q.managed_genesis IS NOT NULL AND (b.byte_length IS NOT q.declared_length
                 OR h.target IS NOT q.id OR h.new_state IS NOT 'payload_managed_local_only'
-                OR h.namespace IS NOT (SELECT namespace FROM storage_state WHERE singleton=1)
+                OR ({namespace}) IS NOT 1
                 OR h.rules IS NOT 'lngnb-validation-1'
                 OR h.generation>(SELECT generation FROM storage_state WHERE singleton=1)
                 OR NOT EXISTS(SELECT 1 FROM pin_changes p JOIN history ph ON ph.generation=p.generation
@@ -180,21 +187,21 @@ fn validate_holds_inner(conn: &Connection) -> Result<()> {
             SELECT 1 FROM temporary_blob_holds t
             LEFT JOIN blob_objects b ON b.id=t.blob_id
             LEFT JOIN history h ON h.generation=t.generation
+            LEFT JOIN storage_state s ON s.singleton=1
             WHERE b.id IS NULL OR length(t.hold_id)!=32 OR t.created_at<0
                OR t.expires_at<=t.created_at OR t.expires_at>253402300799
                OR h.generation IS NULL OR h.target IS NOT t.blob_id
-               OR h.namespace IS NOT (SELECT namespace FROM storage_state WHERE singleton=1)
+               OR ({namespace}) IS NOT 1
                OR h.new_state!='blob_staged_local_only' OR h.rules!='lngnb-validation-1'
                OR h.reason!='temporary_local_blob_promise:'||lower(hex(t.hold_id))||':'||t.created_at||':'||t.expires_at
         ) OR EXISTS(
             SELECT 1 FROM history h LEFT JOIN temporary_blob_holds t ON t.generation=h.generation
             WHERE h.new_state='blob_staged_local_only' AND t.hold_id IS NULL
-        )", [], |r| r.get(0),
+        )"), [], |r| r.get(0),
     )?;
     if bad {
         return Err(StorageError::Corrupt);
     }
-    cleanup::validate_inner(conn)?;
     Ok(())
 }
 pub(super) fn unix_now() -> Result<i64> {
