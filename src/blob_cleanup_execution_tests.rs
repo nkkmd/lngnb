@@ -191,8 +191,12 @@ fn restored_pending_cleanup_cannot_be_reused_or_executed_but_retention_can_cance
         check_format(&w.store.conn, SqlInspectionBudget::default()).unwrap();
         assert!(executions(&w.store.conn, 10).unwrap().is_empty());
         assert_eq!(
-            std::fs::read(destination.join("blobs").join(blobs::hex(&plan.blob_id.bytes)))
-                .unwrap(),
+            std::fs::read(
+                destination
+                    .join("blobs")
+                    .join(blobs::hex(&plan.blob_id.bytes))
+            )
+            .unwrap(),
             bytes()
         );
         assert_eq!(state(&w.store.conn).unwrap(), StartupState::NeedsReview);
