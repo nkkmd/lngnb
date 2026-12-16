@@ -172,6 +172,13 @@ fn mark_restore_for_review(
         policies.push(config_generation);
     }
     policies.extend(checked_hold_generations(&tx, deadline)?);
+    // 転送時の全Blob照合に加え、通常・隔離の一次Recordと不正根拠の対応を確認する。
+    let start = Instant::now();
+    let mut protection_budget = ProtectionBudget::default();
+    protection_budget.elapsed = protection_budget
+        .elapsed
+        .min(deadline.saturating_duration_since(start));
+    protection::collect(&tx, protection_budget, start, None)?;
     disclosures::apply(&tx, disclosure_scopes, deadline)?;
     advance(&tx)?;
     if tx.execute(
@@ -626,6 +633,142 @@ mod tests {
             );
             assert!(!destination.join("lock").exists());
         }
+    }
+
+    fn backup_with_evidence_and_quarantine(temp: &Temp) -> (std::path::PathBuf, Id, Id, Id) {
+        use crate::storage::evaluation::tests::{bytes, rev};
+        let mut writer = temp.store().begin().unwrap();
+        writer.insert(&crate::storage::tests::fixture()).unwrap();
+        let bad = rev(&[], 15, "restore evidence");
+        let child = rev(&[bad.id()], 14, "restore child");
+        let quarantined = rev(&[], 14, "restore quarantine");
+        writer.insert(&bad).unwrap();
+        writer.insert(&child).unwrap();
+        writer.receive_record(&quarantined).unwrap();
+        let body = bytes();
+        writer
+            .put_blob(crate::id::blob_id(&body), body.as_slice())
+            .unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 1,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        (source, bad.id(), child.id(), quarantined.id())
+    }
+
+    #[test]
+    fn restored_evidence_and_quarantine_keep_original_rows_and_invalid_descendants() {
+        let temp = Temp::new();
+        let (source, bad, child, quarantined) = backup_with_evidence_and_quarantine(&temp);
+        let original = open_readonly_database(&source);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let evidence = |conn: &Connection| -> (Vec<u8>, i64, String, String, i64, String) {
+            conn.query_row(
+                "SELECT blob_id,actual_length,reason,rules,generation,at FROM known_invalid
+                 WHERE record_id=?1",
+                [bad.bytes],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let quarantine = |conn: &Connection| -> (Vec<u8>, i64) {
+            conn.query_row(
+                "SELECT bytes,adopted FROM quarantine_records WHERE id=?1",
+                [quarantined.bytes],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let destination = temp.root.join("restore");
+        rebuild_backup_restore_for_review(
+            &source,
+            &destination,
+            1,
+            MAX_BYTES,
+            TIMEOUT,
+            EvaluationLimits::default(),
+        )
+        .unwrap();
+        let conn = open_readonly_database(&destination);
+        assert_eq!(evidence(&conn), evidence(&original));
+        assert_eq!(quarantine(&conn), quarantine(&original));
+        for (id, reason) in [(bad, "declared_length_mismatch"), (child, "invalid_parent")] {
+            let actual: (String, String) = conn
+                .query_row(
+                    "SELECT validation,reason FROM evaluations WHERE record_id=?1",
+                    [id.bytes],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(actual, ("invalid".into(), reason.into()));
+        }
+        let normal: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM records WHERE id=?1)",
+                [quarantined.bytes],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!normal);
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_rejects_damaged_quarantine_and_evidence_before_changing_identity() {
+        let temp = Temp::new();
+        let (source, _, _, _) = backup_with_evidence_and_quarantine(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, damage) in [
+            (
+                "bytes",
+                "UPDATE quarantine_records SET bytes=zeroblob(length(bytes))",
+            ),
+            (
+                "length",
+                "UPDATE quarantine_records SET declared_length=declared_length+1",
+            ),
+            (
+                "evidence",
+                "DROP TRIGGER evidence_no_update;
+                 UPDATE known_invalid SET generation=(SELECT generation+1 FROM storage_state)",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(damage).unwrap();
+            let original = stored_identity(&conn);
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), original);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
     #[test]
