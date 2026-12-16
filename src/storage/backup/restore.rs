@@ -171,6 +171,7 @@ fn mark_restore_for_review(
     if let Some((_, config_generation)) = saved_config {
         policies.push(config_generation);
     }
+    policies.extend(checked_hold_generations(&tx, deadline)?);
     disclosures::apply(&tx, disclosure_scopes, deadline)?;
     advance(&tx)?;
     if tx.execute(
@@ -187,9 +188,40 @@ fn mark_restore_for_review(
         |row| row.get(0),
     )?;
     publication_history::inherit(&tx, &policies, generation, deadline)?;
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(&tx, budget, || blobs::validate_hold_rows(&tx))?;
     check_time(deadline)?;
     tx.commit()?;
     Ok((namespace, generation, disclosure_scopes))
+}
+
+// 期限切れの約束も来歴として保持する。現在の管理参照だけを引き継ぐ。
+fn checked_hold_generations(conn: &Connection, deadline: Instant) -> Result<Vec<i64>> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        blobs::validate_hold_rows(conn)?;
+        let mut statement = conn.prepare(
+            "SELECT generation FROM temporary_blob_holds
+             UNION SELECT managed_generation FROM quarantine_records WHERE managed_genesis IS NOT NULL
+             ORDER BY 1",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut generations = Vec::new();
+        while let Some(row) = rows.next()? {
+            check_time(deadline)?;
+            if generations.len() as u64 >= limits.scan_records {
+                return Err(StorageError::BudgetExceeded);
+            }
+            generations.push(row.get(0)?);
+        }
+        Ok(generations)
+    })
 }
 
 fn transfer(backup: CheckedBackup, destination: &Path) -> Result<(OwnedFd, BackupVerification)> {
@@ -414,6 +446,193 @@ mod tests {
             conn.prepare("SELECT 1 FROM restored_publication_history")
                 .is_err()
         );
+        assert!(!destination.join("lock").exists());
+    }
+
+    fn backup_with_quarantine_retention(
+        temp: &Temp,
+        present: bool,
+        release_pin: bool,
+    ) -> (std::path::PathBuf, Id, Id, TemporaryBlob) {
+        use crate::storage::evaluation::tests::{bytes, rev};
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = crate::storage::tests::fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let revision = rev(&[], 14, "restore retention");
+        writer.insert(&genesis).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "fixture pin")
+            .unwrap();
+        writer.receive_record(&revision).unwrap();
+        let body = if present { bytes() } else { b"other".to_vec() };
+        let hold = writer
+            .stage_blob(
+                crate::id::blob_id(&body),
+                body.as_slice(),
+                60,
+                TemporaryLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            writer
+                .admit_quarantined_revision(revision.id(), Some(14))
+                .unwrap(),
+            Some(true)
+        );
+        if release_pin {
+            writer.save_pin(knowledge, None, "fixture release").unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 1,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        (source, revision.id(), genesis.id(), hold)
+    }
+
+    #[test]
+    fn restored_quarantine_retention_preserves_hold_deadline_and_managed_audit() {
+        let temp = Temp::new();
+        let (source, revision, genesis, hold) =
+            backup_with_quarantine_retention(&temp, true, false);
+        let original = open_readonly_database(&source);
+        let read_managed = |conn: &Connection| -> ([u8; 32], i64) {
+            conn.query_row(
+                "SELECT managed_genesis,managed_generation FROM quarantine_records WHERE id=?1",
+                [revision.bytes],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let managed = read_managed(&original);
+        assert_eq!(managed.0, genesis.bytes);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        let report = rebuild_backup_restore_for_review(
+            &source,
+            &destination,
+            1,
+            MAX_BYTES,
+            TIMEOUT,
+            EvaluationLimits::default(),
+        )
+        .unwrap();
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        check_format(&conn, SqlInspectionBudget::default()).unwrap();
+        assert_eq!(read_managed(&conn), managed);
+        let times: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT created_at,expires_at,generation FROM temporary_blob_holds WHERE hold_id=?1",
+                [hold.hold_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((times.0, times.1), (hold.created_at, hold.expires_at));
+        for generation in [managed.1, times.2] {
+            let inherited: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM restored_publication_history p
+                     JOIN history h ON h.generation=p.restore_generation
+                     WHERE p.policy_generation=?1 AND h.namespace=?2)",
+                    params![generation, report.namespace],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(inherited);
+        }
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+
+        conn.execute("UPDATE storage_state SET namespace=randomblob(32)", [])
+            .unwrap();
+        assert!(matches!(
+            blobs::validate_holds(&conn, SqlInspectionBudget::default()),
+            Err(StorageError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn restored_reservation_uses_current_pin_at_late_payload_arrival() {
+        use crate::storage::evaluation::tests::bytes;
+        for released in [false, true] {
+            let temp = Temp::new();
+            let (source, revision, genesis, _) =
+                backup_with_quarantine_retention(&temp, false, released);
+            let destination = temp.root.join("restore");
+            prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            // 隔離試験だけで新しい本文を保存する内部writerを組み立てる。
+            // 復元CLIや通常起動・明示再開への接続は行わない。
+            let dir = directory(&destination).unwrap();
+            fs::mkdirat(&dir, "staging", Mode::RWXU).unwrap();
+            let guard = dir.try_clone().unwrap();
+            fs::flock(&guard, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let conn = connection(&dir, false).unwrap();
+            configure(&conn).unwrap();
+            let mut writer = RecordWriter::new(RecordStore {
+                conn,
+                lock: Arc::new(DataLock(guard)),
+                dir,
+                limits: Limits::default(),
+                blob_recovery: BlobRecovery::default(),
+                records_checked: false,
+            });
+            let body = bytes();
+            writer
+                .put_blob(crate::id::blob_id(&body), body.as_slice())
+                .unwrap();
+            let managed: Option<[u8; 32]> = writer
+                .store
+                .conn
+                .query_row(
+                    "SELECT managed_genesis FROM quarantine_records WHERE id=?1",
+                    [revision.bytes],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(managed, (!released).then_some(genesis.bytes));
+            blobs::validate_holds(&writer.store.conn, SqlInspectionBudget::default()).unwrap();
+            assert_eq!(
+                state(&writer.store.conn).unwrap(),
+                StartupState::NeedsReview
+            );
+            assert!(!destination.join("lock").exists());
+        }
+    }
+
+    #[test]
+    fn restore_rejects_invalid_hold_audit_before_changing_identity() {
+        let temp = Temp::new();
+        let (source, _, _, _) = backup_with_quarantine_retention(&temp, true, false);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute(
+            "UPDATE history SET reason='changed' WHERE new_state='blob_staged_local_only'",
+            [],
+        )
+        .unwrap();
+        let original = stored_identity(&conn);
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stored_identity(&conn), original);
         assert!(!destination.join("lock").exists());
     }
 
