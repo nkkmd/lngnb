@@ -1,7 +1,7 @@
 //! 明示選択された同期範囲の定期実行設定を管理する。
 
 use super::*;
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, num::NonZeroU32, time::Instant};
 
 mod run;
 
@@ -50,6 +50,107 @@ fn read(conn: &Connection, key: &ScopeKey, version: i64) -> Result<Option<Source
         })
     })
     .transpose()
+}
+
+type RestoredKey = (i64, [u8; 32], [u8; 32], String, String);
+
+/// 過去の有効化・変更・無効化を確定順に照合し、現在設定と突き合わせる。
+/// 設定時刻は保存値のまま維持し、自動実行や再評価は行わない。
+pub(in crate::storage) fn checked_schedule_generations(
+    conn: &Connection,
+    sources: &[i64],
+    deadline: Instant,
+) -> Result<Vec<i64>> {
+    if source_registry::schema_version(conn)? < SOURCE_SCHEDULE_SCHEMA_VERSION {
+        return Ok(Vec::new());
+    }
+    let namespace = publication_history::namespace_condition(conn)?;
+    let mut statement = conn.prepare(&format!(
+        "SELECT h.generation,h.target,h.reason,h.at,
+                ({namespace}) AND h.old_state='clean' AND h.new_state='clean'
+                AND h.rules='lngnb-validation-1'
+                AND strftime('%Y-%m-%dT%H:%M:%fZ',h.at,'+0 seconds') IS h.at
+         FROM history h JOIN storage_state s ON s.singleton=1
+         WHERE h.reason GLOB 'source_schedule:*' ORDER BY h.generation"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut generations = Vec::new();
+    let mut active = BTreeMap::<RestoredKey, (u32, String)>::new();
+    let max_history = Limits::default().scan_records;
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline || generations.len() as u64 >= max_history {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let generation: i64 = row.get(0)?;
+        let knowledge: [u8; 32] = row.get(1)?;
+        let reason: String = row.get(2)?;
+        let at: String = row.get(3)?;
+        if !row.get::<_, bool>(4)? || reason.len() > 180 {
+            return Err(StorageError::Corrupt);
+        }
+        let fields: Vec<_> = reason.split(':').collect();
+        let ["source_schedule", source, genesis, scope, mode, old, new] = fields.as_slice() else {
+            return Err(StorageError::Corrupt);
+        };
+        let source: i64 = source.parse().map_err(|_| StorageError::Corrupt)?;
+        let genesis = Id::parse(Kind::Record, genesis).map_err(|_| StorageError::Corrupt)?;
+        let old: u32 = old.parse().map_err(|_| StorageError::Corrupt)?;
+        let new: u32 = new.parse().map_err(|_| StorageError::Corrupt)?;
+        if !sources.contains(&source)
+            || source >= generation
+            || listing::Scope::parse(scope).is_none()
+            || listing::Mode::parse(mode).is_none()
+            || old == new
+            || reason != format!("source_schedule:{source}:{genesis}:{scope}:{mode}:{old}:{new}")
+        {
+            return Err(StorageError::Corrupt);
+        }
+        let key = (
+            source,
+            knowledge,
+            genesis.bytes,
+            scope.to_string(),
+            mode.to_string(),
+        );
+        if active.get(&key).map_or(0, |value| value.0) != old {
+            return Err(StorageError::Corrupt);
+        }
+        if new == 0 {
+            active.remove(&key);
+        } else {
+            active.insert(key, (new, at));
+            if active.len() > MAX_LISTINGS as usize {
+                return Err(StorageError::BudgetExceeded);
+            }
+        }
+        generations.push(generation);
+    }
+    drop(rows);
+    drop(statement);
+    let mut statement = conn.prepare(
+        "SELECT source_generation,knowledge,genesis,scope,mode,interval_seconds,configured_at,
+                profile=?1 AND strftime('%Y-%m-%dT%H:%M:%fZ',configured_at,'+0 seconds') IS configured_at
+         FROM replication_schedules",
+    )?;
+    let mut rows = statement.query([PROFILE])?;
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let key = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+        let (interval, audit_at) = active.remove(&key).ok_or(StorageError::Corrupt)?;
+        let configured_at: String = row.get(6)?;
+        // 旧監査形式は設定時刻を直接束縛しない。同一transactionの監査時刻より
+        // 後の時刻を採用せず、正規表記と元の保存値を保全する。
+        let valid_time_and_profile: bool = row.get(7)?;
+        if !valid_time_and_profile || row.get::<_, u32>(5)? != interval || configured_at > audit_at {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    if !active.is_empty() {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(generations)
 }
 
 impl RecordStore {

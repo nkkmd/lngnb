@@ -176,6 +176,10 @@ fn mark_restore_for_review(
         source_registry::checked_generations(&tx, deadline)
     })?;
     policies.extend_from_slice(&source_generations);
+    let schedule_generations = sql_inspection::run(&tx, sql_budget, || {
+        source_listing::checked_schedule_generations(&tx, &source_generations, deadline)
+    })?;
+    policies.extend_from_slice(&schedule_generations);
     // 転送時の全Blob照合に加え、通常・隔離の一次Recordと不正根拠の対応を確認する。
     let start = Instant::now();
     let mut protection_budget = ProtectionBudget::default();
@@ -207,6 +211,12 @@ fn mark_restore_for_review(
         source_registry::checked_generations(&tx, deadline)
     })?;
     if inherited_sources != source_generations {
+        return Err(StorageError::Corrupt);
+    }
+    let inherited_schedules = sql_inspection::run(&tx, budget, || {
+        source_listing::checked_schedule_generations(&tx, &inherited_sources, deadline)
+    })?;
+    if inherited_schedules != schedule_generations {
         return Err(StorageError::Corrupt);
     }
     check_time(deadline)?;
@@ -382,7 +392,7 @@ mod tests {
         assert_eq!(stored_identity(&open_readonly_database(&source)), original);
     }
 
-    fn backup_with_sources(temp: &Temp) -> (std::path::PathBuf, Vec<SourceRegistration>) {
+    fn register_sources(temp: &Temp) -> Vec<SourceRegistration> {
         drop(temp.store());
         let sources = vec![
             SourceRegistration::check(
@@ -403,6 +413,11 @@ mod tests {
         for source in &sources {
             assert!(source.register_stopped(&temp.data()).unwrap());
         }
+        sources
+    }
+
+    fn backup_with_sources(temp: &Temp) -> (std::path::PathBuf, Vec<SourceRegistration>) {
+        let sources = register_sources(temp);
         let backup = temp.root.join("backup");
         RecordStore::begin_stopped_backup(
             &temp.data(),
@@ -478,6 +493,130 @@ mod tests {
             (
                 "removed",
                 "DELETE FROM replication_sources WHERE name='first'",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(damage).unwrap();
+            let original = stored_identity(&conn);
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), original);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    fn backup_with_schedules(temp: &Temp) -> std::path::PathBuf {
+        use crate::replication::listing::{Mode, Scope, Selection};
+        use std::num::NonZeroU32;
+        let sources = register_sources(temp);
+        let genesis = crate::storage::tests::fixture();
+        let selection = Selection {
+            knowledge: Id {
+                kind: Kind::Knowledge,
+                bytes: genesis.identity().knowledge,
+            },
+            genesis: genesis.id(),
+            scope: Scope::Public,
+            mode: Mode::Metadata,
+        };
+        let payloads = Selection {
+            mode: Mode::WithPayloads,
+            ..selection
+        };
+        for (selected, interval) in [
+            (selection, NonZeroU32::new(60)),
+            (selection, NonZeroU32::new(120)),
+            (payloads, NonZeroU32::new(90)),
+            (payloads, None),
+        ] {
+            let status =
+                RecordStore::set_source_schedule(&temp.data(), sources[0].name(), selected, interval)
+                    .unwrap()
+                    .unwrap();
+            assert!(status.changed);
+        }
+        let backup = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &backup,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        backup
+    }
+
+    #[test]
+    fn restored_schedule_preserves_setting_time_and_disabled_history() {
+        let temp = Temp::new();
+        let source = backup_with_schedules(&temp);
+        let original = open_readonly_database(&source);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let sources = source_registry::checked_generations(&original, deadline).unwrap();
+        let history =
+            source_listing::checked_schedule_generations(&original, &sources, deadline).unwrap();
+        assert_eq!(history.len(), 4);
+        let setting = |conn: &Connection| -> (String, u32, String) {
+            conn.query_row(
+                "SELECT mode,interval_seconds,configured_at FROM replication_schedules",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        let saved = setting(&original);
+        assert_eq!((saved.0.as_str(), saved.1), ("metadata", 120));
+        let destination = temp.root.join("restore");
+        prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_readonly_database(&destination);
+        assert_eq!(setting(&conn), saved);
+        let count: u64 = conn
+            .query_row("SELECT count(*) FROM replication_schedules", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            source_listing::checked_schedule_generations(&conn, &sources, Instant::now() + TIMEOUT)
+            .unwrap(),
+            history
+        );
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_rejects_unconfirmed_schedule_before_identity_change() {
+        let temp = Temp::new();
+        let source = backup_with_schedules(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, damage) in [
+            (
+                "interval",
+                "UPDATE replication_schedules SET interval_seconds=1",
+            ),
+            (
+                "time",
+                "UPDATE replication_schedules SET configured_at='9999-01-01T00:00:00.000Z'",
+            ),
+            ("removed", "DELETE FROM replication_schedules"),
+            (
+                "history",
+                "UPDATE history SET reason=replace(reason,':0:60',':1:60')
+                 WHERE reason GLOB 'source_schedule:*:0:60'",
             ),
         ] {
             let destination = temp.root.join(name);
