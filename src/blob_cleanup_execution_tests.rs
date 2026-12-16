@@ -58,6 +58,153 @@ fn recover(s: &mut RecordStore, r: &CleanupExecution, p: &BlobCleanupPlan) -> Cl
     )
     .unwrap()
 }
+fn cleanup_backup(t: &Temp, blobs: usize) -> std::path::PathBuf {
+    let destination = t.root.join("backup");
+    let timeout = std::time::Duration::from_secs(10);
+    RecordStore::begin_stopped_backup(
+        &t.data(),
+        Limits::default(),
+        &destination,
+        BackupBudget {
+            blobs,
+            bytes: 4 * 1024 * 1024,
+            snapshot_time: timeout,
+        },
+    )
+    .unwrap()
+    .copy_all_and_complete(timeout)
+    .unwrap();
+    destination
+}
+
+#[test]
+fn restored_cleanup_history_preserves_completed_and_cancelled_plans() {
+    for completed in [false, true] {
+        let t = Temp::new();
+        let (mut w, plan) = setup(&t);
+        if completed {
+            execute(&mut w, &plan);
+        } else {
+            w.put_blob(plan.blob_id, Cursor::new(bytes())).unwrap();
+        }
+        let expected_plans = w.store.blob_cleanup_plans(10).unwrap();
+        let expected_runs = w.store.blob_cleanup_executions(10).unwrap();
+        w.finish().unwrap();
+        let blob_count = if completed { 0 } else { 1 };
+        let source = cleanup_backup(&t, blob_count);
+        let original = std::fs::read(source.join(DB)).unwrap();
+        let destination = t.root.join("restore");
+        prepare_backup_restore_for_review(
+            &source,
+            &destination,
+            blob_count,
+            4 * 1024 * 1024,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        check_format(&conn, SqlInspectionBudget::default()).unwrap();
+        assert_eq!(plans(&conn, 10).unwrap(), expected_plans);
+        assert_eq!(executions(&conn, 10).unwrap(), expected_runs);
+        assert_eq!(
+            destination
+                .join("blobs")
+                .join(blobs::hex(&plan.blob_id.bytes))
+                .exists(),
+            !completed
+        );
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert_eq!(std::fs::read(source.join(DB)).unwrap(), original);
+        conn.execute("UPDATE storage_state SET namespace=randomblob(32)", [])
+            .unwrap();
+        assert!(matches!(
+            validate(&conn, SqlInspectionBudget::default()),
+            Err(StorageError::Corrupt)
+        ));
+    }
+}
+
+#[test]
+fn restored_pending_cleanup_cannot_be_reused_or_executed_but_retention_can_cancel() {
+    let t = Temp::new();
+    let (w, plan) = setup(&t);
+    w.finish().unwrap();
+    let source = cleanup_backup(&t, 1);
+    let original = std::fs::read(source.join(DB)).unwrap();
+    for operation in ["reuse", "execute", "cancel"] {
+        let destination = t.root.join(operation);
+        prepare_backup_restore_for_review(
+            &source,
+            &destination,
+            1,
+            4 * 1024 * 1024,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let dir = directory(&destination).unwrap();
+        fs::mkdirat(&dir, "staging", Mode::RWXU).unwrap();
+        let guard = dir.try_clone().unwrap();
+        fs::flock(&guard, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let conn = connection(&dir, false).unwrap();
+        configure(&conn).unwrap();
+        // 隔離試験の内部writer。復元先の起動用lockや正常停止印を作らない。
+        let mut w = RecordWriter::new(RecordStore {
+            conn,
+            lock: Arc::new(DataLock(guard)),
+            dir,
+            limits: Limits::default(),
+            blob_recovery: BlobRecovery::default(),
+            records_checked: false,
+        });
+        assert_eq!(plans(&w.store.conn, 10).unwrap(), vec![plan.clone()]);
+        match operation {
+            "reuse" => assert!(matches!(
+                w.plan_at(
+                    plan.blob_id,
+                    CleanupBudget::default(),
+                    plan.planned_at,
+                    |_, _| Ok(())
+                ),
+                Err(StorageError::ProtectionChanged)
+            )),
+            "execute" => assert!(matches!(
+                w.execute_at(
+                    plan.plan_id,
+                    CleanupBudget::default(),
+                    plan.planned_at,
+                    |_, _| Ok(())
+                ),
+                Err(StorageError::ProtectionChanged)
+            )),
+            _ => {
+                w.put_blob(plan.blob_id, Cursor::new(bytes())).unwrap();
+                let cancelled = plans(&w.store.conn, 10).unwrap();
+                assert_eq!(cancelled[0].plan_id, plan.plan_id);
+                assert_eq!(
+                    cancelled[0].cancellation.as_deref(),
+                    Some("manual_retention")
+                );
+                assert!(cancelled[0].cancelled_generation.is_some());
+            }
+        }
+        check_format(&w.store.conn, SqlInspectionBudget::default()).unwrap();
+        assert!(executions(&w.store.conn, 10).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(
+                destination
+                    .join("blobs")
+                    .join(blobs::hex(&plan.blob_id.bytes))
+            )
+            .unwrap(),
+            bytes()
+        );
+        assert_eq!(state(&w.store.conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+    }
+    assert_eq!(std::fs::read(source.join(DB)).unwrap(), original);
+}
+
 #[test]
 fn blob_receipt_remains_missing_after_its_cleaned_bytes_are_posted_again() {
     let t = Temp::new();

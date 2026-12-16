@@ -33,19 +33,22 @@ pub struct CleanupExecution {
     pub outcome: Option<CleanupOutcome>,
 }
 pub(super) fn validate_runs(conn: &Connection) -> Result<()> {
+    let namespace = publication_history::namespace_condition(conn)?;
     let bad:bool=conn.query_row(
-        "SELECT EXISTS(
+        &format!("SELECT EXISTS(
             SELECT 1 FROM blob_cleanup_runs r
             LEFT JOIN blob_cleanup_plans p ON p.plan_id=r.plan_id
             LEFT JOIN history h ON h.generation=r.started_generation
             LEFT JOIN history f ON f.generation=r.finished_generation
+            LEFT JOIN history planned ON planned.generation=p.planned_generation
+            LEFT JOIN storage_state s ON s.singleton=1
             WHERE p.plan_id IS NULL OR length(r.run_id)!=32
                OR r.started_generation<=p.planned_generation
                OR r.started_generation>(SELECT generation FROM storage_state WHERE singleton=1)
                OR p.cancelled_generation IS NOT NULL OR h.generation IS NULL
                OR h.target IS NOT p.blob_id OR h.old_state!='blob_cleanup_planned_local_only'
                OR h.new_state!='blob_cleanup_started_local_only' OR h.rules!='lngnb-validation-1'
-               OR h.namespace IS NOT (SELECT namespace FROM storage_state WHERE singleton=1)
+               OR ({namespace}) IS NOT 1 OR h.namespace IS NOT planned.namespace
                OR h.reason!='start_blob_cleanup:'||lower(hex(r.run_id))||':'||lower(hex(p.plan_id))
                OR (r.finished_generation IS NULL)!=(r.outcome IS NULL)
                OR p.completed_generation IS NOT r.finished_generation
@@ -54,6 +57,7 @@ pub(super) fn validate_runs(conn: &Connection) -> Result<()> {
                    OR r.finished_generation>(SELECT generation FROM storage_state WHERE singleton=1)
                    OR r.outcome NOT IN ('removed','recovery_removed','recovery_absent')
                    OR f.target IS NOT p.blob_id OR f.namespace IS NOT h.namespace
+                   OR NOT EXISTS(SELECT 1 FROM history h WHERE h.generation=f.generation AND ({namespace}))
                    OR f.rules!='lngnb-validation-1' OR f.old_state!='blob_cleanup_started_local_only'
                    OR f.new_state!='blob_cleanup_completed_local_only'
                    OR f.reason!='finish_blob_cleanup:'||lower(hex(r.run_id))||':'||lower(hex(p.plan_id))||':'||r.outcome
@@ -64,7 +68,7 @@ pub(super) fn validate_runs(conn: &Connection) -> Result<()> {
         ) OR EXISTS(
             SELECT 1 FROM history h LEFT JOIN blob_cleanup_runs r ON r.finished_generation=h.generation
             WHERE h.new_state='blob_cleanup_completed_local_only' AND r.run_id IS NULL
-        )",[],|r|r.get(0))?;
+        )"),[],|r|r.get(0))?;
     if bad {
         return Err(StorageError::Corrupt);
     }
@@ -357,6 +361,7 @@ impl RecordWriter {
             if p.cancelled_generation.is_some() || p.completed_generation.is_some() {
                 return Err(StorageError::ProtectionChanged);
             }
+            require_current_plan_namespace(&tx, p.planned_generation)?;
             if p.byte_length
                 .checked_mul(2)
                 .is_none_or(|n| n > b.hash_bytes)

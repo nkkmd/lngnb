@@ -49,12 +49,14 @@ pub(super) fn validate(conn: &Connection, budget: SqlInspectionBudget) -> Result
 }
 // validate_holdsの予算scopeを共有する。ここへ独立handlerをネストしない。
 pub(super) fn validate_inner(conn: &Connection) -> Result<()> {
+    let namespace = publication_history::namespace_condition(conn)?;
     let bad:bool=conn.query_row(
-        "SELECT EXISTS(
+        &format!("SELECT EXISTS(
             SELECT 1 FROM blob_cleanup_plans p
             LEFT JOIN blob_objects b ON b.id=p.blob_id
             LEFT JOIN history h ON h.generation=p.planned_generation
             LEFT JOIN history c ON c.generation=p.cancelled_generation
+            LEFT JOIN storage_state s ON s.singleton=1
             WHERE b.id IS NULL OR b.byte_length!=p.byte_length OR p.byte_length<0
                OR length(p.plan_id)!=32 OR p.planned_at NOT BETWEEN 0 AND 253402300799
                OR length(p.fingerprint) NOT BETWEEN 1 AND 512
@@ -65,7 +67,7 @@ pub(super) fn validate_inner(conn: &Connection) -> Result<()> {
                    OR NOT EXISTS(SELECT 1 FROM blob_cleanup_runs r WHERE r.plan_id=p.plan_id AND r.finished_generation=p.completed_generation)))
                OR h.generation IS NULL OR h.target IS NOT p.blob_id
                OR h.old_state!='temporary_blob_expired' OR h.new_state!='blob_cleanup_planned_local_only'
-               OR h.namespace IS NOT (SELECT namespace FROM storage_state WHERE singleton=1)
+               OR ({namespace}) IS NOT 1
                OR h.rules!='lngnb-validation-1'
                OR h.reason!='plan_blob_cleanup:'||lower(hex(p.plan_id))||':'||p.planned_at||':'||p.byte_length||':'||p.fingerprint
                OR (p.cancelled_generation IS NOT NULL AND (
@@ -74,7 +76,8 @@ pub(super) fn validate_inner(conn: &Connection) -> Result<()> {
                    OR p.cancellation NOT IN ('record_reference','manual_retention','temporary_promise')
                    OR c.generation IS NULL OR c.target IS NOT p.blob_id
                    OR c.old_state!='blob_cleanup_planned_local_only' OR c.new_state!='blob_cleanup_cancelled_local_only'
-                   OR c.namespace IS NOT h.namespace OR c.rules!='lngnb-validation-1'
+                   OR NOT EXISTS(SELECT 1 FROM history h WHERE h.generation=c.generation AND ({namespace}))
+                   OR c.rules!='lngnb-validation-1'
                    OR c.reason!='cancel_blob_cleanup:'||lower(hex(p.plan_id))||':'||p.cancellation
                ))
         ) OR EXISTS(
@@ -83,13 +86,28 @@ pub(super) fn validate_inner(conn: &Connection) -> Result<()> {
         ) OR EXISTS(
             SELECT 1 FROM history h LEFT JOIN blob_cleanup_plans p ON p.cancelled_generation=h.generation
             WHERE h.new_state='blob_cleanup_cancelled_local_only' AND p.plan_id IS NULL
-        )", [], |r|r.get(0))?;
+        )"), [], |r|r.get(0))?;
     if bad {
         return Err(StorageError::Corrupt);
     }
     execution::validate_runs(conn)?;
     Ok(())
 }
+// 復元で照合した予定は履歴として参照できるが、旧実体の削除資格にはならない。
+fn require_current_plan_namespace(conn: &Connection, generation: i64) -> Result<()> {
+    let current: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history h JOIN storage_state s ON s.singleton=1
+         WHERE h.generation=?1 AND h.namespace=s.namespace
+         AND h.generation<=s.generation AND h.new_state='blob_cleanup_planned_local_only')",
+        [generation],
+        |row| row.get(0),
+    )?;
+    if !current {
+        return Err(StorageError::ProtectionChanged);
+    }
+    Ok(())
+}
+
 fn plans(conn: &Connection, limit: u64) -> Result<Vec<BlobCleanupPlan>> {
     let mut stmt=conn.prepare("SELECT plan_id,blob_id,byte_length,planned_at,planned_generation,cancelled_generation,cancellation,completed_generation FROM blob_cleanup_plans ORDER BY planned_generation")?;
     let mut query = stmt.query([])?;
@@ -280,6 +298,7 @@ impl RecordWriter {
             p.blob_id == id && p.cancelled_generation.is_none() && p.completed_generation.is_none()
         });
         let plan = if let Some(plan) = pending {
+            require_current_plan_namespace(&tx, plan.planned_generation)?;
             let saved: String = tx.query_row(
                 "SELECT fingerprint FROM blob_cleanup_plans WHERE plan_id=?1",
                 [&plan.plan_id],
