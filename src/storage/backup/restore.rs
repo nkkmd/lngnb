@@ -191,13 +191,13 @@ fn mark_restore_for_review(
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
-    sql_inspection::run(&tx, budget, || blobs::validate_hold_rows(&tx))?;
+    blobs::validate_holds(&tx, budget)?;
     check_time(deadline)?;
     tx.commit()?;
     Ok((namespace, generation, disclosure_scopes))
 }
 
-// 期限切れの約束も来歴として保持する。現在の管理参照だけを引き継ぐ。
+// 期限切れの約束・整理履歴も保持する。旧整理予定を実行可能にはしない。
 fn checked_hold_generations(conn: &Connection, deadline: Instant) -> Result<Vec<i64>> {
     let now = Instant::now();
     let limits = Limits::default();
@@ -206,9 +206,22 @@ fn checked_hold_generations(conn: &Connection, deadline: Instant) -> Result<Vec<
         .within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(conn, budget, || {
         blobs::validate_hold_rows(conn)?;
+        cleanup::validate_inner(conn)?;
+        let unfinished: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blob_cleanup_runs WHERE finished_generation IS NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        if unfinished {
+            return Err(StorageError::CleanupPending);
+        }
         let mut statement = conn.prepare(
             "SELECT generation FROM temporary_blob_holds
              UNION SELECT managed_generation FROM quarantine_records WHERE managed_genesis IS NOT NULL
+             UNION SELECT planned_generation FROM blob_cleanup_plans
+             UNION SELECT cancelled_generation FROM blob_cleanup_plans WHERE cancelled_generation IS NOT NULL
+             UNION SELECT started_generation FROM blob_cleanup_runs
+             UNION SELECT finished_generation FROM blob_cleanup_runs WHERE finished_generation IS NOT NULL
              ORDER BY 1",
         )?;
         let mut rows = statement.query([])?;
