@@ -137,13 +137,20 @@ pub(in crate::storage) fn checked_schedule_generations(
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
         }
-        let key = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+        let key = (
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+        );
         let (interval, audit_at) = active.remove(&key).ok_or(StorageError::Corrupt)?;
         let configured_at: String = row.get(6)?;
         // 旧監査形式は設定時刻を直接束縛しない。同一transactionの監査時刻より
         // 後の時刻を採用せず、正規表記と元の保存値を保全する。
         let valid_time_and_profile: bool = row.get(7)?;
-        if !valid_time_and_profile || row.get::<_, u32>(5)? != interval || configured_at > audit_at {
+        if !valid_time_and_profile || row.get::<_, u32>(5)? != interval || configured_at > audit_at
+        {
             return Err(StorageError::Corrupt);
         }
     }

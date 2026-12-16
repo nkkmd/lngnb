@@ -534,10 +534,14 @@ mod tests {
             (payloads, NonZeroU32::new(90)),
             (payloads, None),
         ] {
-            let status =
-                RecordStore::set_source_schedule(&temp.data(), sources[0].name(), selected, interval)
-                    .unwrap()
-                    .unwrap();
+            let status = RecordStore::set_source_schedule(
+                &temp.data(),
+                sources[0].name(),
+                selected,
+                interval,
+            )
+            .unwrap()
+            .unwrap();
             assert!(status.changed);
         }
         let backup = temp.root.join("backup");
@@ -590,7 +594,7 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(
             source_listing::checked_schedule_generations(&conn, &sources, Instant::now() + TIMEOUT)
-            .unwrap(),
+                .unwrap(),
             history
         );
         assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
