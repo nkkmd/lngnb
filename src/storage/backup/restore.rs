@@ -548,9 +548,11 @@ mod tests {
             )
         );
         let count: u64 = conn
-            .query_row("SELECT count(*) FROM replication_listing_pages", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM replication_listing_pages",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(count, 1);
         let observation: (String, String, String) = conn
@@ -617,9 +619,11 @@ mod tests {
             conn.execute_batch(damage).unwrap();
             mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, backup_time).unwrap();
             let count: u64 = conn
-                .query_row("SELECT count(*) FROM replication_listing_pages", [], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT count(*) FROM replication_listing_pages",
+                    [],
+                    |row| row.get(0),
+                )
                 .unwrap();
             assert_eq!(count, 0);
             assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
