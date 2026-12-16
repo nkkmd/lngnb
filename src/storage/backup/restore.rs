@@ -172,6 +172,10 @@ fn mark_restore_for_review(
         policies.push(config_generation);
     }
     policies.extend(checked_hold_generations(&tx, deadline)?);
+    let source_generations = sql_inspection::run(&tx, sql_budget, || {
+        source_registry::checked_generations(&tx, deadline)
+    })?;
+    policies.extend_from_slice(&source_generations);
     // 転送時の全Blob照合に加え、通常・隔離の一次Recordと不正根拠の対応を確認する。
     let start = Instant::now();
     let mut protection_budget = ProtectionBudget::default();
@@ -199,6 +203,12 @@ fn mark_restore_for_review(
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
     blobs::validate_holds(&tx, budget)?;
+    let inherited_sources = sql_inspection::run(&tx, budget, || {
+        source_registry::checked_generations(&tx, deadline)
+    })?;
+    if inherited_sources != source_generations {
+        return Err(StorageError::Corrupt);
+    }
     check_time(deadline)?;
     tx.commit()?;
     Ok((namespace, generation, disclosure_scopes))
@@ -370,6 +380,119 @@ mod tests {
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         assert_eq!(stored_identity(&open_readonly_database(&source)), original);
+    }
+
+    fn backup_with_sources(temp: &Temp) -> (std::path::PathBuf, Vec<SourceRegistration>) {
+        drop(temp.store());
+        let sources = vec![
+            SourceRegistration::check(
+                SourceName::parse("first").unwrap(),
+                "https://example.org/api",
+                &[],
+                &[],
+            )
+            .unwrap(),
+            SourceRegistration::check(
+                SourceName::parse("second").unwrap(),
+                "https://10.0.0.1:8443",
+                &["10.0.0.1".parse().unwrap()],
+                &[],
+            )
+            .unwrap(),
+        ];
+        for source in &sources {
+            assert!(source.register_stopped(&temp.data()).unwrap());
+        }
+        let backup = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &backup,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        (backup, sources)
+    }
+
+    #[test]
+    fn restored_source_registrations_keep_endpoint_permissions_and_generation() {
+        let temp = Temp::new();
+        let (source, expected) = backup_with_sources(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        let generations =
+            source_registry::checked_generations(&original, Instant::now() + TIMEOUT).unwrap();
+        assert_eq!(generations.len(), expected.len());
+        let destination = temp.root.join("restore");
+        let report =
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            source_registry::checked_generations(&conn, Instant::now() + TIMEOUT).unwrap(),
+            generations
+        );
+        for entry in expected {
+            let loaded = source_registry::load(&conn, entry.name()).unwrap();
+            assert_eq!(loaded, Some(entry));
+        }
+        let inherited: Vec<i64> = conn
+            .prepare("SELECT policy_generation FROM restored_publication_history WHERE restore_generation=?1 ORDER BY policy_generation")
+            .unwrap()
+            .query_map([report.generation], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(inherited, generations);
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        conn.execute("UPDATE storage_state SET namespace=randomblob(32)", [])
+            .unwrap();
+        assert!(matches!(
+            source_registry::checked_generations(&conn, Instant::now() + TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn restore_rejects_changed_or_missing_source_registration_before_identity_change() {
+        let temp = Temp::new();
+        let (source, _) = backup_with_sources(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, damage) in [
+            (
+                "url",
+                "UPDATE replication_sources SET url='https://example.net' WHERE name='first'",
+            ),
+            (
+                "ips",
+                "UPDATE replication_sources SET permitted='10.0.0.1' WHERE name='first'",
+            ),
+            (
+                "removed",
+                "DELETE FROM replication_sources WHERE name='first'",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(damage).unwrap();
+            let original = stored_identity(&conn);
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), original);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
     fn backup_with_admin_config(temp: &Temp) -> (std::path::PathBuf, AdminConfig, i64) {

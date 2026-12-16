@@ -179,17 +179,29 @@ fn reason(name: &SourceName, url: &str, ips: &str) -> String {
 }
 
 pub(super) fn load(conn: &Connection, name: &SourceName) -> Result<Option<SourceRegistration>> {
-    let row: Option<(String, String, Option<String>)> = conn
+    Ok(load_with_generation(conn, name)?.map(|(source, _)| source))
+}
+
+fn load_with_generation(
+    conn: &Connection,
+    name: &SourceName,
+) -> Result<Option<(SourceRegistration, i64)>> {
+    let namespace = publication_history::namespace_condition(conn)?;
+    let row: Option<(String, String, Option<String>, i64)> = conn
         .query_row(
-            "SELECT s.url,s.permitted,h.reason FROM replication_sources s
-         LEFT JOIN history h ON h.generation=s.generation AND h.new_state='clean'
-           AND h.old_state='clean' AND h.target IS NULL AND h.rules='lngnb-validation-1'
-         WHERE s.name=?1",
+            &format!(
+                "SELECT r.url,r.permitted,h.reason,r.generation FROM replication_sources r
+                 JOIN storage_state s ON s.singleton=1
+                 LEFT JOIN history h ON h.generation=r.generation AND h.new_state='clean'
+                   AND h.old_state='clean' AND h.target IS NULL AND h.rules='lngnb-validation-1'
+                   AND ({namespace})
+                 WHERE r.name=?1"
+            ),
             [name.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((url, permitted, audit_reason)) = row else {
+    let Some((url, permitted, audit_reason, generation)) = row else {
         return Ok(None);
     };
     if url.len() > MAX_URL || permitted.len() > 1279 {
@@ -212,5 +224,38 @@ pub(super) fn load(conn: &Connection, name: &SourceName) -> Result<Option<Source
     {
         return Err(StorageError::Corrupt);
     }
-    Ok(Some(source))
+    Ok(Some((source, generation)))
+}
+
+/// 復元元の明示登録を全件照合する。接続・名前解決・許可範囲の追加は行わない。
+pub(super) fn checked_generations(
+    conn: &Connection,
+    deadline: std::time::Instant,
+) -> Result<Vec<i64>> {
+    if schema_version(conn)? < REGISTRY_SCHEMA_VERSION {
+        return Ok(Vec::new());
+    }
+    let orphan: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history h
+         LEFT JOIN replication_sources r ON r.generation=h.generation
+         WHERE h.reason GLOB 'source_registered_local_only:*' AND r.name IS NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if orphan {
+        return Err(StorageError::Corrupt);
+    }
+    let mut statement = conn.prepare("SELECT name FROM replication_sources ORDER BY name")?;
+    let mut rows = statement.query([])?;
+    let mut generations = Vec::new();
+    while let Some(row) = rows.next()? {
+        if std::time::Instant::now() >= deadline || generations.len() >= MAX_SOURCES as usize {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let raw: String = row.get(0)?;
+        let name = SourceName::parse(&raw).ok_or(StorageError::Corrupt)?;
+        let (_, generation) = load_with_generation(conn, &name)?.ok_or(StorageError::Corrupt)?;
+        generations.push(generation);
+    }
+    Ok(generations)
 }
