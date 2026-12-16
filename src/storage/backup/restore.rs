@@ -607,7 +607,10 @@ mod tests {
                 .unwrap();
             assert_eq!(managed, (!released).then_some(genesis.bytes));
             blobs::validate_holds(&writer.store.conn, SqlInspectionBudget::default()).unwrap();
-            assert_eq!(state(&writer.store.conn).unwrap(), StartupState::NeedsReview);
+            assert_eq!(
+                state(&writer.store.conn).unwrap(),
+                StartupState::NeedsReview
+            );
             assert!(!destination.join("lock").exists());
         }
     }

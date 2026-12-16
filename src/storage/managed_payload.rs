@@ -181,8 +181,8 @@ pub(super) fn retain_arriving_payload(
     let start = std::time::Instant::now();
     let candidates = sql_inspection::run(tx, limits.sql_inspection, || {
         let namespace = publication_history::namespace_condition(tx)?;
-        let mut stmt = tx.prepare(
-            &format!("SELECT q.id,a.genesis_id FROM quarantine_records q
+        let mut stmt = tx.prepare(&format!(
+            "SELECT q.id,a.genesis_id FROM quarantine_records q
              JOIN quarantine_admissions a ON a.record_id=q.id
              WHERE q.payload_id=?1 AND q.declared_length=?2 AND q.managed_genesis IS NULL
                AND EXISTS (
@@ -193,8 +193,8 @@ pub(super) fn retain_arriving_payload(
                      SELECT 1 FROM history newer WHERE newer.target=h.target
                      AND newer.new_state='pin_saved_local_only' AND newer.generation>h.generation
                    )
-               )"),
-        )?;
+               )"
+        ))?;
         let mut rows = stmt.query(params![payload.bytes, length])?;
         let mut candidates = Vec::new();
         while let Some(row) = rows.next()? {
