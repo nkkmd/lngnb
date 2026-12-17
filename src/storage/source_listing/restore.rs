@@ -30,8 +30,192 @@ fn scope_key(row: &rusqlite::Row<'_>, sources: &[i64]) -> Result<ScopeKey> {
     })
 }
 
+// 同一復元操作で親の署名bytesを繰り返し検査する場合も合算する。
+struct FetchBudget {
+    records: u64,
+    bytes: u64,
+    deadline: Instant,
+}
+
+impl FetchBudget {
+    fn read(&mut self, conn: &Connection, bytes: [u8; 32]) -> Result<Option<LocalRecord>> {
+        if Instant::now() >= self.deadline || self.records == 0 {
+            return Err(StorageError::BudgetExceeded);
+        }
+        self.records -= 1;
+        let id = Id {
+            kind: Kind::Record,
+            bytes,
+        };
+        let record = RecordStore::read_record_with_byte_budget(conn, id, self.bytes)?;
+        if let Some(record) = &record {
+            self.bytes -= record.bytes().len() as u64;
+        }
+        Ok(record)
+    }
+}
+
+fn expected_kind(key: &ScopeKey, id: [u8; 32]) -> RecordKind {
+    if id == key.selection.genesis.bytes {
+        RecordKind::Genesis
+    } else {
+        RecordKind::Revision
+    }
+}
+
+// 発行鍵が後着すると以前の探索が不正と判明することがある。
+// 履歴上の親参照を確認するため、ここでは署名bytes・範囲・kindを照合する。
+fn signed_parents(record: &LocalRecord, key: &ScopeKey) -> Result<Vec<[u8; 32]>> {
+    if record.kind() != RecordKind::Revision
+        || remote_record::check_scope(record, key.selection).is_err()
+    {
+        return Ok(Vec::new());
+    }
+    let mut ids = record.parents().map_err(|_| StorageError::Corrupt)?;
+    ids.push(key.selection.genesis.bytes);
+    Ok(ids)
+}
+
+fn checked_frontier(
+    conn: &Connection,
+    key: &ScopeKey,
+    listed: &[[u8; 32]],
+    budget: &mut FetchBudget,
+) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT root_id,record_id,depth,kind,state FROM replication_parent_frontier
+         WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+           AND scope=?5 AND mode=?6 ORDER BY root_id,depth,record_id",
+    )?;
+    let mut rows = stmt.query(key.params())?;
+    let mut root = None;
+    let mut genesis = None;
+    let mut seen = HashSet::new();
+    let mut required = HashSet::new();
+    let mut edges = HashSet::new();
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= budget.deadline || count >= MAX_RETAINED_IDS {
+            return Err(StorageError::BudgetExceeded);
+        }
+        count += 1;
+        let current: [u8; 32] = row.get(0)?;
+        let id: [u8; 32] = row.get(1)?;
+        let depth: u32 = row.get(2)?;
+        let kind: u32 = row.get(3)?;
+        let state: u32 = row.get(4)?;
+        let expected = expected_kind(key, id);
+        if depth > MAX_RETAINED_IDS as u32
+            || kind != u32::from(expected == RecordKind::Revision)
+            || state > 3
+            || state == 3 && expected != RecordKind::Revision
+        {
+            return Err(StorageError::Corrupt);
+        }
+        if root != Some(current) {
+            if !required.is_subset(&seen)
+                || listed.binary_search(&current).is_err()
+                || current != id
+                || depth != 0
+                || expected != RecordKind::Revision
+            {
+                return Err(StorageError::Corrupt);
+            }
+            root = Some(current);
+            seen.clear();
+            required.clear();
+            edges.clear();
+        } else if depth == 0 || !edges.contains(&(depth, id)) {
+            return Err(StorageError::Corrupt);
+        }
+        if !seen.insert(id) {
+            return Err(StorageError::Corrupt);
+        }
+        // 未取得の親はstate=0でよいが、根と展開・拒否済みの行は実体が必要。
+        if depth == 0 || state != 0 {
+            let record = budget.read(conn, id)?.ok_or(StorageError::Corrupt)?;
+            let scoped = check_parent(&record, key.selection, expected, None).is_ok();
+            if (depth == 0 || state != 2) && !scoped {
+                return Err(StorageError::Corrupt);
+            }
+            if scoped && matches!(state, 1 | 2) && expected == RecordKind::Revision {
+                if genesis.is_none() {
+                    let origin = budget.read(conn, key.selection.genesis.bytes)?;
+                    genesis = Some(origin.ok_or(StorageError::Corrupt)?);
+                }
+                let valid =
+                    check_parent(&record, key.selection, expected, genesis.as_ref()).is_ok();
+                if valid != (state == 1) {
+                    return Err(StorageError::Corrupt);
+                }
+            } else if scoped && state == 2 {
+                return Err(StorageError::Corrupt);
+            }
+            if scoped && state != 0 {
+                for parent in signed_parents(&record, key)? {
+                    edges.insert((depth + 1, parent));
+                    // state=2は以前state=3だった可能性がある。その場合の
+                    // 既存の辺は許容するが、新たな展開済みとは見なさない。
+                    if state != 2 {
+                        required.insert(parent);
+                    }
+                }
+                if edges.len() > MAX_RETAINED_IDS || required.len() > MAX_RETAINED_IDS {
+                    return Err(StorageError::BudgetExceeded);
+                }
+            }
+        }
+    }
+    if !required.is_subset(&seen) {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
+// 手動の直接親取得はfrontier行を作らない。確定一覧から署名参照をたどり、
+// 一覧外の再試行先が正当な必要親であることを独立に確認する。
+fn checked_attempt_targets(
+    conn: &Connection,
+    key: &ScopeKey,
+    listed: &[[u8; 32]],
+    budget: &mut FetchBudget,
+) -> Result<()> {
+    let attempts = retry::load(conn, key)?;
+    let mut missing: HashSet<_> = attempts
+        .keys()
+        .filter(|id| listed.binary_search(id).is_err())
+        .copied()
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut queued: HashSet<_> = listed.iter().copied().collect();
+    let mut pending = listed.to_vec();
+    while let Some(id) = pending.pop() {
+        let Some(record) = budget.read(conn, id)? else {
+            continue;
+        };
+        if record.kind() != expected_kind(key, id) {
+            continue;
+        }
+        for parent in signed_parents(&record, key)? {
+            missing.remove(&parent);
+            if queued.insert(parent) {
+                if queued.len() > MAX_RETAINED_IDS {
+                    return Err(StorageError::BudgetExceeded);
+                }
+                pending.push(parent);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+    }
+    Err(StorageError::Corrupt)
+}
+
 /// 確定一覧は期限に関係なく検査し、未完了一覧の再利用不能な行だけを返す。
-/// 取得台帳と観測の全体照合は別段階で行う。確定一覧の破損は現段階では拒否する。
+/// 親探索・再試行の根拠も確認する。集計・観測の全体照合は別段階で行う。
 pub(in crate::storage) fn checked_restore_listings(
     conn: &Connection,
     sources: &[i64],
@@ -42,6 +226,12 @@ pub(in crate::storage) fn checked_restore_listings(
     if version < COMPLETE_LISTING_SCHEMA_VERSION {
         return Ok(Vec::new());
     }
+    let limits = Limits::default();
+    let mut budget = FetchBudget {
+        records: limits.scan_records,
+        bytes: limits.scan_bytes,
+        deadline,
+    };
     let mut stmt = conn.prepare(
         "SELECT source_generation,profile,knowledge,genesis,scope,mode,
                 snapshot,expires_at,observed_at FROM replication_listings",
@@ -60,9 +250,15 @@ pub(in crate::storage) fn checked_restore_listings(
         if super::super::listing::parse_token(&snapshot, "st1_").is_none()
             || !listing::valid_expiry(&expiry)
             || !listing::valid_expiry(&observed)
-            || complete_listing_ids(conn, &key)?.is_none()
         {
             return Err(StorageError::Corrupt);
+        }
+        let ids = complete_listing_ids(conn, &key)?.ok_or(StorageError::Corrupt)?;
+        if version >= PARENT_FRONTIER_SCHEMA_VERSION {
+            checked_frontier(conn, &key, &ids, &mut budget)?;
+        }
+        if version >= RECORD_RETRY_SCHEMA_VERSION {
+            checked_attempt_targets(conn, &key, &ids, &mut budget)?;
         }
     }
     if version < LISTING_PROGRESS_SCHEMA_VERSION {
