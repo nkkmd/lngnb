@@ -654,6 +654,7 @@ mod tests {
         for record in [&genesis, &root, &manual_root] {
             writer.insert(record).unwrap();
         }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
         writer.finish().unwrap();
         let conn = Connection::open(temp.data().join(DB)).unwrap();
         let mut ids = [root.id().bytes, manual_root.id().bytes];
