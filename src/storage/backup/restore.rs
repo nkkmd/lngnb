@@ -577,6 +577,119 @@ mod tests {
     }
 
     #[test]
+    fn restore_rejects_unconfirmed_listing_observations_before_identity_change() {
+        let temp = Temp::new();
+        let source = backup_with_listings(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, damage) in [
+            ("profile", "UPDATE replication_listing_observations SET profile='other'"),
+            ("scope", "UPDATE replication_listing_observations SET scope='other'"),
+            (
+                "time",
+                "UPDATE replication_listing_observations SET last_attempt_at='2000-01-01T00:01:00.00Z'",
+            ),
+            (
+                "floor",
+                "UPDATE replication_listing_observations SET clock_floor='invalid'",
+            ),
+            (
+                "reason",
+                "UPDATE replication_listing_observations SET result='success',reason='job_budget'",
+            ),
+            (
+                "no-listing",
+                "UPDATE replication_listing_observations SET mode='with_payloads',result='success',reason=NULL",
+            ),
+            (
+                "http-reason",
+                "UPDATE replication_listing_observations SET result='failure',reason='http_020'",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(damage).unwrap();
+            let original = stored_identity(&conn);
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), original);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_keeps_observation_times_and_expires_only_clock_uncertain_progress() {
+        let temp = Temp::new();
+        let source = backup_with_listings(&temp);
+        for (name, damage, expected_pages) in [
+            ("reversed-attempt", "SELECT 1", 1),
+            (
+                "backup-before-floor",
+                "UPDATE replication_listing_observations SET clock_floor='2000-01-01T00:04:00.000Z'",
+                0,
+            ),
+            (
+                "backup-before-observed",
+                "UPDATE replication_listings SET observed_at='2000-01-01T00:04:00.000Z'",
+                0,
+            ),
+            (
+                "backup-before-start",
+                "UPDATE replication_listing_progress SET started_at='2000-01-01T00:04:00.000Z' WHERE id=1",
+                0,
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            // 最後の成功より壁時計が戻った後の失敗も、履歴として保持する。
+            conn.execute(
+                "UPDATE replication_listing_observations
+                 SET last_attempt_at='2000-01-01T00:00:00.000Z',result='failure',reason='http_503'",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch(damage).unwrap();
+            let observe = |conn: &Connection| -> [String; 6] {
+                conn.query_row(
+                    "SELECT l.observed_at,l.expires_at,o.last_attempt_at,o.clock_floor,o.result,o.reason
+                     FROM replication_listings l JOIN replication_listing_observations o
+                     USING(source_generation,profile,knowledge,genesis,scope,mode)",
+                    [],
+                    |row| {
+                        Ok([
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ])
+                    },
+                )
+                .unwrap()
+            };
+            let original = observe(&conn);
+            mark_restore_for_review(
+                &mut conn,
+                Instant::now() + TIMEOUT,
+                "2000-01-01T00:03:00.000Z",
+            )
+            .unwrap();
+            assert_eq!(observe(&conn), original);
+            assert_eq!(
+                table_count(&conn, "replication_listing_pages"),
+                expected_pages
+            );
+            assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+            assert!(!destination.join("lock").exists());
+        }
+    }
+
+    #[test]
     fn restored_listing_rejects_damaged_complete_and_discards_inconsistent_partial() {
         let temp = Temp::new();
         let source = backup_with_listings(&temp);
@@ -600,18 +713,18 @@ mod tests {
             (
                 "invalid-offset",
                 "UPDATE replication_listing_pages SET offset=1 WHERE progress=1",
-                TEST_BACKUP_TIME,
+                "2000-01-01T00:03:00.000Z",
             ),
             (
                 "invalid-cursor",
                 "UPDATE replication_listing_pages SET cursor=printf('%056d',0) WHERE progress=1",
-                TEST_BACKUP_TIME,
+                "2000-01-01T00:03:00.000Z",
             ),
             ("clock-reversed", "SELECT 1", "9999-01-01T00:00:00.000Z"),
             (
                 "clock-floor",
                 "UPDATE replication_listing_observations SET clock_floor='9999-01-01T00:00:00.000Z'",
-                TEST_BACKUP_TIME,
+                "2000-01-01T00:03:00.000Z",
             ),
         ] {
             let destination = temp.root.join(name);

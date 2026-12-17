@@ -132,6 +132,25 @@ pub(super) fn fail(conn: &mut Connection, key: &ScopeKey, error: &ListingRunErro
     Ok(())
 }
 
+// 保存済み試行の結果と理由は、通常の一覧照合処理で生成する値に限る。
+pub(super) fn valid_saved_result(result: &str, reason: Option<&str>) -> bool {
+    match (result, reason) {
+        ("success", None) => true,
+        ("incomplete", Some("interrupted_or_unconfirmed" | "job_budget")) => true,
+        (
+            "failure",
+            Some("transport" | "policy_limit" | "incompatible" | "malformed_response" | "storage"),
+        ) => true,
+        ("failure", Some(reason)) => reason.strip_prefix("http_").is_some_and(|code| {
+            (1..=3).contains(&code.len())
+                && code.bytes().all(|b| b.is_ascii_digit())
+                && (code.len() == 1 || !code.starts_with('0'))
+                && code != "200"
+        }),
+        _ => false,
+    }
+}
+
 struct Attempt {
     time: String,
     floor: String,
