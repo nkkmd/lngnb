@@ -755,8 +755,10 @@ mod tests {
     }
 
     fn table_count(conn: &Connection, table: &str) -> usize {
-        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
-            .unwrap()
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
     }
 
     #[test]

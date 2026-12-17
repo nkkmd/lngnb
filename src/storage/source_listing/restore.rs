@@ -418,11 +418,10 @@ pub(in crate::storage) fn discard_restored_coverage(
             if trigger {
                 return Err(StorageError::UnsupportedFormat);
             }
-            let count: usize = tx.query_row(
-                &format!("SELECT count(*) FROM {table}"),
-                [],
-                |row| row.get(0),
-            )?;
+            let count: usize =
+                tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
             if count > max {
                 return Err(StorageError::BudgetExceeded);
             }
