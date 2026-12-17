@@ -631,6 +631,173 @@ mod tests {
         }
     }
 
+    fn backup_with_fetch_progress(temp: &Temp) -> (std::path::PathBuf, Id, Id) {
+        use crate::storage::evaluation::tests::rev;
+        register_sources(temp);
+        let genesis = crate::storage::tests::fixture();
+        let parent = rev(&[], 14, "restore missing parent");
+        let root = rev(&[parent.id()], 14, "restore frontier root");
+        let manual_parent = rev(&[], 14, "restore manual parent");
+        let manual_root = rev(&[manual_parent.id()], 14, "restore manual root");
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        for record in [&genesis, &root, &manual_root] {
+            writer.insert(record).unwrap();
+        }
+        writer.finish().unwrap();
+        let conn = Connection::open(temp.data().join(DB)).unwrap();
+        let mut ids = [root.id().bytes, manual_root.id().bytes];
+        ids.sort_unstable();
+        let ids: Vec<u8> = ids.into_iter().flatten().collect();
+        let snapshot = format!("st1_{}", "a".repeat(52));
+        conn.execute(
+            "INSERT INTO replication_listings
+             SELECT generation,?1,?2,?3,'public','metadata',
+                    ?4,'2000-01-01T00:10:00.000Z','2000-01-01T00:01:00.000Z',?5
+             FROM replication_sources WHERE name='first'",
+            params![
+                crate::record::PROFILE,
+                genesis.identity().knowledge,
+                genesis.id().bytes,
+                snapshot,
+                ids
+            ],
+        )
+        .unwrap();
+        for (id, depth, kind, state) in [
+            (root.id(), 0, 1, 1),
+            (genesis.id(), 1, 0, 1),
+            (parent.id(), 1, 1, 0),
+        ] {
+            conn.execute(
+                "INSERT INTO replication_parent_frontier
+                 SELECT source_generation,profile,knowledge,genesis,scope,mode,?1,?2,?3,?4,?5
+                 FROM replication_listings",
+                params![root.id().bytes, id.bytes, depth, kind, state],
+            )
+            .unwrap();
+        }
+        // 一覧外の親を二つ待機中。一方は手動取得でありfrontier行がない。
+        for id in [parent.id(), manual_parent.id()] {
+            conn.execute(
+                "INSERT INTO replication_record_attempts
+                 SELECT source_generation,profile,knowledge,genesis,scope,mode,
+                        ?1,2,100,130,'transport' FROM replication_listings",
+                [id.bytes],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let backup = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &backup,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        (backup, parent.id(), manual_parent.id())
+    }
+
+    #[test]
+    fn restored_fetch_progress_preserves_signed_frontier_and_manual_retry() {
+        let temp = Temp::new();
+        let (source, parent, manual_parent) = backup_with_fetch_progress(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_readonly_database(&destination);
+        for id in [parent, manual_parent] {
+            let attempt: (u32, i64, i64, String) = conn
+                .query_row(
+                    "SELECT attempts,last_at,next_at,reason FROM replication_record_attempts
+                     WHERE record_id=?1",
+                    [id.bytes],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(attempt, (2, 100, 130, "transport".into()));
+        }
+        let frontier: (u32, u32) = conn
+            .query_row(
+                "SELECT depth,state FROM replication_parent_frontier WHERE record_id=?1",
+                [parent.bytes],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(frontier, (1, 0));
+        let count: u32 = conn
+            .query_row(
+                "SELECT count(*) FROM replication_parent_frontier",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_rejects_unconfirmed_parent_frontier_and_retry_before_identity_change() {
+        let temp = Temp::new();
+        let (source, _, _) = backup_with_fetch_progress(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, damage) in [
+            (
+                "root",
+                "UPDATE replication_parent_frontier SET root_id=zeroblob(32)",
+            ),
+            (
+                "depth",
+                "UPDATE replication_parent_frontier SET depth=2 WHERE state=0",
+            ),
+            (
+                "edge",
+                "UPDATE replication_parent_frontier SET record_id=zeroblob(32) WHERE state=0",
+            ),
+            (
+                "omitted-parent",
+                "DELETE FROM replication_parent_frontier WHERE state=0",
+            ),
+            (
+                "false-expansion",
+                "UPDATE replication_parent_frontier SET state=1 WHERE state=0",
+            ),
+            (
+                "false-rejection",
+                "UPDATE replication_parent_frontier SET state=2 WHERE depth=0",
+            ),
+            (
+                "retry",
+                "UPDATE replication_record_attempts SET record_id=zeroblob(32)
+                 WHERE record_id NOT IN (SELECT record_id FROM replication_parent_frontier)",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(damage).unwrap();
+            let original = stored_identity(&conn);
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), original);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
     #[test]
     fn restored_source_registrations_keep_endpoint_permissions_and_generation() {
         let temp = Temp::new();
