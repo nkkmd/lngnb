@@ -717,7 +717,7 @@ mod tests {
         (backup, parent.id(), manual_parent.id())
     }
 
-    const RESTORE_COVERAGE_TABLES: [&str; 7] = [
+    const RESTORE_COVERAGE_TABLES: [&str; 11] = [
         "replication_record_coverage",
         "replication_record_coverage_queue",
         "replication_payload_coverage",
@@ -725,10 +725,36 @@ mod tests {
         "replication_validation_coverage",
         "replication_validation_coverage_queue",
         "replication_validation_coverage_evidence",
+        "replication_public_payload_steps",
+        "replication_public_payload_missing",
+        "replication_public_record_steps",
+        "replication_public_record_queue",
     ];
 
     fn backup_with_coverage(temp: &Temp) -> std::path::PathBuf {
+        use crate::replication::listing::{Mode, Scope, Selection};
         backup_with_fetch_progress_and(temp, |conn| {
+            // 観測の公開許可は通常の管理操作で保存し、非許可のmodeも区別する。
+            let genesis = crate::storage::tests::fixture();
+            let selection = Selection {
+                knowledge: Id {
+                    kind: Kind::Knowledge,
+                    bytes: genesis.identity().knowledge,
+                },
+                genesis: genesis.id(),
+                scope: Scope::Public,
+                mode: Mode::WithPayloads,
+            };
+            assert_eq!(
+                RecordStore::set_source_freshness_disclosure(
+                    &temp.data(),
+                    &SourceName::parse("first").unwrap(),
+                    selection,
+                    true,
+                )
+                .unwrap(),
+                Some(true)
+            );
             conn.execute_batch(
                 "INSERT INTO replication_listings
                  SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
@@ -751,6 +777,19 @@ mod tests {
                  INSERT INTO replication_validation_coverage_evidence VALUES(1,zeroblob(32),0,'old stamp');",
             )
             .unwrap();
+            conn.execute_batch(
+                "INSERT INTO replication_public_payload_steps
+                 (id,source_generation,profile,knowledge,genesis,scope,mode,namespace,position,missing)
+                 SELECT 1,source_generation,profile,knowledge,genesis,scope,mode,zeroblob(32),2,1
+                 FROM replication_public_scopes;
+                 INSERT INTO replication_public_payload_missing VALUES(1,zeroblob(32));
+                 INSERT INTO replication_public_record_steps
+                 (id,source_generation,profile,knowledge,genesis,scope,mode,namespace,position,queued)
+                 SELECT 1,source_generation,profile,knowledge,genesis,scope,mode,zeroblob(32),1,1
+                 FROM replication_public_scopes;
+                 INSERT INTO replication_public_record_queue VALUES(1,zeroblob(32),0);",
+            )
+            .unwrap();
         })
         .0
     }
@@ -759,6 +798,19 @@ mod tests {
         conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
             row.get(0)
         })
+        .unwrap()
+    }
+
+    type PublicSourceScope = (i64, [u8; 32], [u8; 32], [u8; 32], String);
+
+    fn public_source_scope(conn: &Connection) -> PublicSourceScope {
+        conn.query_row(
+            "SELECT a.source_generation,s.source_ref,a.knowledge,a.genesis,a.mode
+             FROM replication_public_scopes a JOIN replication_public_sources s USING(source_generation)
+             WHERE a.scope='public' AND a.profile=?1",
+            [crate::record::PROFILE],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
         .unwrap()
     }
 
@@ -775,6 +827,10 @@ mod tests {
             assert_eq!(table_count(&original, table), 1, "{table}");
             assert_eq!(table_count(&conn, table), 0, "{table}");
         }
+        assert_eq!(table_count(&conn, "replication_public_sources"), 1);
+        assert_eq!(table_count(&conn, "replication_public_scopes"), 1);
+        assert_eq!(public_source_scope(&conn), public_source_scope(&original));
+        assert_eq!(public_source_scope(&conn).4, "with_payloads");
         for (table, count) in [
             ("replication_listings", 2),
             ("replication_parent_frontier", 3),
@@ -792,25 +848,32 @@ mod tests {
     fn restore_rejects_unexpected_coverage_trigger_without_discarding_progress() {
         let temp = Temp::new();
         let source = backup_with_coverage(&temp);
-        let destination = temp.root.join("restore");
-        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
-        let mut conn = Connection::open(destination.join(DB)).unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER unexpected BEFORE DELETE ON replication_validation_coverage
-             BEGIN DELETE FROM replication_record_attempts; END;",
-        )
-        .unwrap();
-        let original = stored_identity(&conn);
-        assert!(matches!(
-            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
-            Err(StorageError::UnsupportedFormat)
-        ));
-        assert_eq!(stored_identity(&conn), original);
-        for table in RESTORE_COVERAGE_TABLES {
-            assert_eq!(table_count(&conn, table), 1, "{table}");
+        let saved_scope = public_source_scope(&open_readonly_database(&source));
+        for table in [
+            "replication_validation_coverage",
+            "replication_public_record_steps",
+        ] {
+            let destination = temp.root.join(table);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER unexpected BEFORE DELETE ON {table}
+                 BEGIN DELETE FROM replication_record_attempts; END;"
+            ))
+            .unwrap();
+            let original = stored_identity(&conn);
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(stored_identity(&conn), original);
+            for table in RESTORE_COVERAGE_TABLES {
+                assert_eq!(table_count(&conn, table), 1, "{table}");
+            }
+            assert_eq!(table_count(&conn, "replication_record_attempts"), 2);
+            assert_eq!(public_source_scope(&conn), saved_scope);
+            assert!(!destination.join("lock").exists());
         }
-        assert_eq!(table_count(&conn, "replication_record_attempts"), 2);
-        assert!(!destination.join("lock").exists());
     }
 
     #[test]
