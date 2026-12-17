@@ -71,7 +71,8 @@ fn prepare_review(
     check_time(deadline)?;
     let mut conn = connection(&target, false)?;
     configure(&conn)?;
-    let (namespace, generation, disclosure_scopes) = mark_restore_for_review(&mut conn, deadline)?;
+    let (namespace, generation, disclosure_scopes) =
+        mark_restore_for_review(&mut conn, deadline, &backup.created_at)?;
     let generation = match evaluation {
         Some(limits) => rebuild_evaluation(conn, &target, limits, deadline)?,
         None => {
@@ -132,6 +133,7 @@ fn rebuild_evaluation(
 fn mark_restore_for_review(
     conn: &mut Connection,
     deadline: Instant,
+    backup_created_at: &str,
 ) -> Result<([u8; 32], i64, usize)> {
     check_time(deadline)?;
     let mut namespace = [0u8; 32];
@@ -180,6 +182,15 @@ fn mark_restore_for_review(
         source_listing::checked_schedule_generations(&tx, &source_generations, deadline)
     })?;
     policies.extend_from_slice(&schedule_generations);
+    let discarded_progress = sql_inspection::run(&tx, sql_budget, || {
+        source_listing::checked_restore_listings(
+            &tx,
+            &source_generations,
+            backup_created_at,
+            deadline,
+        )
+    })?;
+    source_listing::discard_restored_progress(&tx, &discarded_progress, deadline)?;
     // 転送時の全Blob照合に加え、通常・隔離の一次Recordと不正根拠の対応を確認する。
     let start = Instant::now();
     let mut protection_budget = ProtectionBudget::default();
@@ -325,6 +336,7 @@ mod tests {
     use crate::storage::tests::Temp;
     use std::fs as stdfs;
 
+    const TEST_BACKUP_TIME: &str = "2000-01-01T00:00:00.000Z";
     const TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -435,6 +447,190 @@ mod tests {
         (backup, sources)
     }
 
+    fn backup_with_listings(temp: &Temp) -> std::path::PathBuf {
+        register_sources(temp);
+        let conn = Connection::open(temp.data().join(DB)).unwrap();
+        let snapshot = format!("st1_{}", "a".repeat(52));
+        let cursor = format!("cu1_{}", "a".repeat(52));
+        let partial_snapshot = format!("st1_b{}", "a".repeat(51));
+        conn.execute(
+            "INSERT INTO replication_listings
+             SELECT generation,?1,zeroblob(32),zeroblob(32),'public','metadata',
+                    ?2,'2000-01-01T00:10:00.000Z','2000-01-01T00:01:00.000Z',?3
+             FROM replication_sources WHERE name='first'",
+            params![crate::record::PROFILE, snapshot, vec![1u8; 32]],
+        )
+        .unwrap();
+        for (id, mode, expiry) in [
+            (1, "metadata", "9999-01-01T00:00:00.000Z"),
+            (2, "with_payloads", "2000-01-01T00:10:00.000Z"),
+        ] {
+            conn.execute(
+                "INSERT INTO replication_listing_progress
+                 SELECT ?1,generation,?2,zeroblob(32),zeroblob(32),'public',?3,
+                        ?4,?5,'2000-01-01T00:01:00.000Z',2
+                 FROM replication_sources WHERE name='first'",
+                params![id, crate::record::PROFILE, mode, partial_snapshot, expiry],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO replication_listing_pages VALUES(?1,0,?2,?3)",
+                params![id, cursor, vec![2u8; 32]],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO replication_listing_observations
+             SELECT generation,?1,zeroblob(32),zeroblob(32),'public','metadata',
+                    '2000-01-01T00:01:00.000Z','2000-01-01T00:02:00.000Z',
+                    'incomplete','job_budget'
+             FROM replication_sources WHERE name='first'",
+            [crate::record::PROFILE],
+        )
+        .unwrap();
+        drop(conn);
+        let backup = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &backup,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        backup
+    }
+
+    #[test]
+    fn restored_listings_keep_expired_complete_and_only_reusable_partial_pages() {
+        let temp = Temp::new();
+        let source = backup_with_listings(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_readonly_database(&destination);
+        let complete: (String, String, Vec<u8>) = conn
+            .query_row(
+                "SELECT expires_at,observed_at,record_ids FROM replication_listings",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            complete,
+            (
+                "2000-01-01T00:10:00.000Z".into(),
+                "2000-01-01T00:01:00.000Z".into(),
+                vec![1u8; 32]
+            )
+        );
+        let partial: (i64, String, String, Vec<u8>) = conn
+            .query_row(
+                "SELECT p.id,p.expires_at,p.started_at,q.ids
+                 FROM replication_listing_progress p JOIN replication_listing_pages q
+                 ON p.id=q.progress",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            partial,
+            (
+                1,
+                "9999-01-01T00:00:00.000Z".into(),
+                "2000-01-01T00:01:00.000Z".into(),
+                vec![2u8; 32]
+            )
+        );
+        let count: u64 = conn
+            .query_row(
+                "SELECT count(*) FROM replication_listing_pages",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let observation: (String, String, String) = conn
+            .query_row(
+                "SELECT last_attempt_at,clock_floor,result FROM replication_listing_observations",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            observation,
+            (
+                "2000-01-01T00:01:00.000Z".into(),
+                "2000-01-01T00:02:00.000Z".into(),
+                "incomplete".into()
+            )
+        );
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restored_listing_rejects_damaged_complete_and_discards_inconsistent_partial() {
+        let temp = Temp::new();
+        let source = backup_with_listings(&temp);
+        let destination = temp.root.join("corrupt-complete");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute(
+            "UPDATE replication_listings SET record_ids=?1",
+            [vec![1u8; 64]],
+        )
+        .unwrap();
+        let original = stored_identity(&conn);
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stored_identity(&conn), original);
+        assert!(!destination.join("lock").exists());
+
+        for (name, damage, backup_time) in [
+            (
+                "invalid-offset",
+                "UPDATE replication_listing_pages SET offset=1 WHERE progress=1",
+                TEST_BACKUP_TIME,
+            ),
+            (
+                "invalid-cursor",
+                "UPDATE replication_listing_pages SET cursor=printf('%056d',0) WHERE progress=1",
+                TEST_BACKUP_TIME,
+            ),
+            ("clock-reversed", "SELECT 1", "9999-01-01T00:00:00.000Z"),
+            (
+                "clock-floor",
+                "UPDATE replication_listing_observations SET clock_floor='9999-01-01T00:00:00.000Z'",
+                TEST_BACKUP_TIME,
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(damage).unwrap();
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, backup_time).unwrap();
+            let count: u64 = conn
+                .query_row(
+                    "SELECT count(*) FROM replication_listing_pages",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+            assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+            assert!(!destination.join("lock").exists());
+        }
+    }
+
     #[test]
     fn restored_source_registrations_keep_endpoint_permissions_and_generation() {
         let temp = Temp::new();
@@ -501,7 +697,7 @@ mod tests {
             conn.execute_batch(damage).unwrap();
             let original = stored_identity(&conn);
             assert!(matches!(
-                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
                 Err(StorageError::Corrupt)
             ));
             assert_eq!(stored_identity(&conn), original);
@@ -629,7 +825,7 @@ mod tests {
             conn.execute_batch(damage).unwrap();
             let original = stored_identity(&conn);
             assert!(matches!(
-                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
                 Err(StorageError::Corrupt)
             ));
             assert_eq!(stored_identity(&conn), original);
@@ -724,7 +920,7 @@ mod tests {
             .unwrap();
         let original = stored_identity(&conn);
         assert!(matches!(
-            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
             Err(StorageError::Corrupt)
         ));
         assert_eq!(stored_identity(&conn), original);
@@ -1028,7 +1224,7 @@ mod tests {
             conn.execute_batch(damage).unwrap();
             let original = stored_identity(&conn);
             assert!(matches!(
-                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
                 Err(StorageError::Corrupt)
             ));
             assert_eq!(stored_identity(&conn), original);
@@ -1051,7 +1247,7 @@ mod tests {
         .unwrap();
         let original = stored_identity(&conn);
         assert!(matches!(
-            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
             Err(StorageError::Corrupt)
         ));
         assert_eq!(stored_identity(&conn), original);
@@ -1072,7 +1268,7 @@ mod tests {
         .unwrap();
         let original = stored_identity(&conn);
         assert!(matches!(
-            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
             Err(StorageError::Sql(_)),
         ));
         assert_eq!(stored_identity(&conn), original);
@@ -1109,7 +1305,7 @@ mod tests {
         .unwrap();
         let original = stored_identity(&conn);
         assert!(matches!(
-            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
             Err(StorageError::UnsupportedFormat),
         ));
         assert_eq!(stored_identity(&conn), original);
@@ -1374,7 +1570,7 @@ mod tests {
         .unwrap();
         let original = stored_identity(&conn);
         assert!(matches!(
-            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT),
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
             Err(StorageError::UnsupportedFormat),
         ));
         assert_eq!(stored_identity(&conn), original);
