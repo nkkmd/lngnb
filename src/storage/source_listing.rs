@@ -33,7 +33,9 @@ pub(super) use public_observation::PUBLIC_OBSERVATION_SCHEMA;
 pub use public_observation::PublicRecordProgress;
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
-pub(super) use restore::{checked_restore_listings, discard_restored_progress};
+pub(super) use restore::{
+    checked_restore_listings, discard_restored_coverage, discard_restored_progress,
+};
 pub(super) use retry::RETRY_SCHEMA;
 pub(super) use schedule::checked_schedule_generations;
 pub use schedule::{

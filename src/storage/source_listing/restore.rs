@@ -354,3 +354,91 @@ pub(in crate::storage) fn discard_restored_progress(
     }
     Ok(())
 }
+
+/// 旧namespace・入力世代・ファイル属性に束縛した派生集計は再利用しない。
+/// 取得済み一次データ、確定一覧、親探索、再試行、観測はこの処理の対象外。
+pub(in crate::storage) fn discard_restored_coverage(
+    tx: &Transaction<'_>,
+    deadline: Instant,
+) -> Result<()> {
+    let version = source_registry::schema_version(tx)?;
+    // 子を先に除く。取得の再開台帳とは異なり、以下は再集計可能なキャッシュだけ。
+    let tables = [
+        (
+            "replication_record_coverage_queue",
+            RECORD_COVERAGE_SCHEMA_VERSION,
+            1_000_000,
+        ),
+        (
+            "replication_record_coverage",
+            RECORD_COVERAGE_SCHEMA_VERSION,
+            MAX_LISTINGS as usize,
+        ),
+        (
+            "replication_payload_coverage_facts",
+            PAYLOAD_COVERAGE_SCHEMA_VERSION,
+            1_000_000,
+        ),
+        (
+            "replication_payload_coverage",
+            PAYLOAD_COVERAGE_SCHEMA_VERSION,
+            MAX_LISTINGS as usize,
+        ),
+        (
+            "replication_validation_coverage_queue",
+            VALIDATION_COVERAGE_SCHEMA_VERSION,
+            1_000_000,
+        ),
+        (
+            "replication_validation_coverage_evidence",
+            VALIDATION_COVERAGE_SCHEMA_VERSION,
+            1_000_000,
+        ),
+        (
+            "replication_validation_coverage",
+            VALIDATION_COVERAGE_SCHEMA_VERSION,
+            MAX_LISTINGS as usize,
+        ),
+    ];
+    let now = Instant::now();
+    let sql_budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    let counts = sql_inspection::run(tx, sql_budget, || {
+        let mut counts = Vec::new();
+        for (table, since, max) in tables {
+            if version < since {
+                continue;
+            }
+            let trigger: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
+                 AND lower(tbl_name)=?1)",
+                [table],
+                |row| row.get(0),
+            )?;
+            if trigger {
+                return Err(StorageError::UnsupportedFormat);
+            }
+            let count: usize =
+                tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+            if count > max {
+                return Err(StorageError::BudgetExceeded);
+            }
+            counts.push((table, count));
+        }
+        Ok(counts)
+    })?;
+    for (table, count) in counts {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        if tx.execute(&format!("DELETE FROM {table}"), [])? != count {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(StorageError::BudgetExceeded);
+    }
+    Ok(())
+}

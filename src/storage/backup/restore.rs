@@ -191,6 +191,7 @@ fn mark_restore_for_review(
         )
     })?;
     source_listing::discard_restored_progress(&tx, &discarded_progress, deadline)?;
+    source_listing::discard_restored_coverage(&tx, deadline)?;
     // 転送時の全Blob照合に加え、通常・隔離の一次Recordと不正根拠の対応を確認する。
     let start = Instant::now();
     let mut protection_budget = ProtectionBudget::default();
@@ -632,6 +633,13 @@ mod tests {
     }
 
     fn backup_with_fetch_progress(temp: &Temp) -> (std::path::PathBuf, Id, Id) {
+        backup_with_fetch_progress_and(temp, |_| {})
+    }
+
+    fn backup_with_fetch_progress_and(
+        temp: &Temp,
+        seed: impl FnOnce(&Connection),
+    ) -> (std::path::PathBuf, Id, Id) {
         use crate::storage::evaluation::tests::rev;
         register_sources(temp);
         let genesis = crate::storage::tests::fixture();
@@ -646,6 +654,7 @@ mod tests {
         for record in [&genesis, &root, &manual_root] {
             writer.insert(record).unwrap();
         }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
         writer.finish().unwrap();
         let conn = Connection::open(temp.data().join(DB)).unwrap();
         let mut ids = [root.id().bytes, manual_root.id().bytes];
@@ -689,6 +698,7 @@ mod tests {
             )
             .unwrap();
         }
+        seed(&conn);
         drop(conn);
         let backup = temp.root.join("backup");
         RecordStore::begin_stopped_backup(
@@ -705,6 +715,102 @@ mod tests {
         .copy_all_and_complete(TIMEOUT)
         .unwrap();
         (backup, parent.id(), manual_parent.id())
+    }
+
+    const RESTORE_COVERAGE_TABLES: [&str; 7] = [
+        "replication_record_coverage",
+        "replication_record_coverage_queue",
+        "replication_payload_coverage",
+        "replication_payload_coverage_facts",
+        "replication_validation_coverage",
+        "replication_validation_coverage_queue",
+        "replication_validation_coverage_evidence",
+    ];
+
+    fn backup_with_coverage(temp: &Temp) -> std::path::PathBuf {
+        backup_with_fetch_progress_and(temp, |conn| {
+            conn.execute_batch(
+                "INSERT INTO replication_listings
+                 SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                        snapshot,expires_at,observed_at,record_ids FROM replication_listings;
+                 INSERT INTO replication_record_coverage
+                 SELECT 1,source_generation,profile,knowledge,genesis,scope,mode,
+                        s.namespace,e.record_epoch,1,1,0,0,0
+                 FROM replication_listings,storage_state s,evaluation_state e WHERE mode='metadata';
+                 INSERT INTO replication_record_coverage_queue VALUES(1,zeroblob(32),0);
+                 INSERT INTO replication_payload_coverage
+                 SELECT 1,source_generation,profile,knowledge,genesis,scope,mode,
+                        s.namespace,e.record_epoch,e.payload_epoch,2,0
+                 FROM replication_listings,storage_state s,evaluation_state e WHERE mode='with_payloads';
+                 INSERT INTO replication_payload_coverage_facts VALUES(1,zeroblob(32),0,'old stamp',0);
+                 INSERT INTO replication_validation_coverage
+                 SELECT 1,source_generation,profile,knowledge,genesis,scope,mode,
+                        s.namespace,e.record_epoch,e.payload_epoch,e.generation,1,1,0,0,0,0
+                 FROM replication_listings,storage_state s,evaluation_state e WHERE mode='metadata';
+                 INSERT INTO replication_validation_coverage_queue VALUES(1,zeroblob(32),0);
+                 INSERT INTO replication_validation_coverage_evidence VALUES(1,zeroblob(32),0,'old stamp');",
+            )
+            .unwrap();
+        })
+        .0
+    }
+
+    fn table_count(conn: &Connection, table: &str) -> usize {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn restore_discards_old_coverage_without_losing_fetch_progress() {
+        let temp = Temp::new();
+        let source = backup_with_coverage(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_readonly_database(&destination);
+        for table in RESTORE_COVERAGE_TABLES {
+            assert_eq!(table_count(&original, table), 1, "{table}");
+            assert_eq!(table_count(&conn, table), 0, "{table}");
+        }
+        for (table, count) in [
+            ("replication_listings", 2),
+            ("replication_parent_frontier", 3),
+            ("replication_record_attempts", 2),
+            ("records", 3),
+        ] {
+            assert_eq!(table_count(&conn, table), count, "{table}");
+        }
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_rejects_unexpected_coverage_trigger_without_discarding_progress() {
+        let temp = Temp::new();
+        let source = backup_with_coverage(&temp);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER unexpected BEFORE DELETE ON replication_validation_coverage
+             BEGIN DELETE FROM replication_record_attempts; END;",
+        )
+        .unwrap();
+        let original = stored_identity(&conn);
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        assert_eq!(stored_identity(&conn), original);
+        for table in RESTORE_COVERAGE_TABLES {
+            assert_eq!(table_count(&conn, table), 1, "{table}");
+        }
+        assert_eq!(table_count(&conn, "replication_record_attempts"), 2);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
