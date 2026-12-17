@@ -44,6 +44,16 @@ pub use schedule::{
 pub(super) use validation_coverage::VALIDATION_COVERAGE_SCHEMA;
 pub use validation_coverage::ValidationCoverageProgress;
 
+// 復元fixtureでも通常の公開用集計のschema移行を使う。
+#[cfg(test)]
+pub(super) fn prepare_public_coverage_schema_for_test(conn: &mut Connection) -> Result<()> {
+    let version = source_registry::schema_version(conn)?;
+    let tx = conn.transaction()?;
+    public_observation::prepare_record_schema(&tx, version)?;
+    tx.commit()?;
+    Ok(())
+}
+
 const MAX_LISTINGS: u32 = 1024;
 const MAX_RETAINED_IDS: usize = 100_000;
 pub const MAX_RECORD_QUEUE_LIMIT: usize = 500;

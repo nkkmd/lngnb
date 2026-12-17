@@ -399,6 +399,28 @@ pub(in crate::storage) fn discard_restored_coverage(
             VALIDATION_COVERAGE_SCHEMA_VERSION,
             MAX_LISTINGS as usize,
         ),
+        // 公開用集計も旧開示namespaceに束縛される。
+        // 子表全体の100万行は復元処理の予算であり、一範囲の集計上限とは別。
+        (
+            "replication_public_payload_missing",
+            PUBLIC_PAYLOAD_SCHEMA_VERSION,
+            1_000_000,
+        ),
+        (
+            "replication_public_payload_steps",
+            PUBLIC_PAYLOAD_SCHEMA_VERSION,
+            MAX_LISTINGS as usize,
+        ),
+        (
+            "replication_public_record_queue",
+            PUBLIC_RECORD_SCHEMA_VERSION,
+            1_000_000,
+        ),
+        (
+            "replication_public_record_steps",
+            PUBLIC_RECORD_SCHEMA_VERSION,
+            MAX_LISTINGS as usize,
+        ),
     ];
     let now = Instant::now();
     let sql_budget =
