@@ -582,8 +582,14 @@ mod tests {
         let source = backup_with_listings(&temp);
         let source_bytes = stdfs::read(source.join(DB)).unwrap();
         for (name, damage) in [
-            ("profile", "UPDATE replication_listing_observations SET profile='other'"),
-            ("scope", "UPDATE replication_listing_observations SET scope='other'"),
+            (
+                "profile",
+                "UPDATE replication_listing_observations SET profile='other'",
+            ),
+            (
+                "scope",
+                "UPDATE replication_listing_observations SET scope='other'",
+            ),
             (
                 "time",
                 "UPDATE replication_listing_observations SET last_attempt_at='2000-01-01T00:01:00.00Z'",

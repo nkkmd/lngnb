@@ -351,9 +351,10 @@ pub(in crate::storage) fn checked_restore_listings(
                 |row| row.get(0),
             )
             .optional()?;
-        let clock_uncertain = [floor, observed].into_iter().flatten().any(|t| {
-            !listing::valid_expiry(&t) || now < t || backup_created_at < t.as_str()
-        });
+        let clock_uncertain = [floor, observed]
+            .into_iter()
+            .flatten()
+            .any(|t| !listing::valid_expiry(&t) || now < t || backup_created_at < t.as_str());
         if !listing::valid_expiry(&now)
             || !listing::valid_expiry(backup_created_at)
             || now.as_str() < backup_created_at
