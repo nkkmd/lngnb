@@ -638,7 +638,7 @@ mod tests {
 
     fn backup_with_fetch_progress_and(
         temp: &Temp,
-        seed: impl FnOnce(&Connection),
+        seed: impl FnOnce(&mut Connection),
     ) -> (std::path::PathBuf, Id, Id) {
         use crate::storage::evaluation::tests::rev;
         register_sources(temp);
@@ -656,7 +656,7 @@ mod tests {
         }
         writer.revalidate(EvaluationLimits::default()).unwrap();
         writer.finish().unwrap();
-        let conn = Connection::open(temp.data().join(DB)).unwrap();
+        let mut conn = Connection::open(temp.data().join(DB)).unwrap();
         let mut ids = [root.id().bytes, manual_root.id().bytes];
         ids.sort_unstable();
         let ids: Vec<u8> = ids.into_iter().flatten().collect();
@@ -698,7 +698,7 @@ mod tests {
             )
             .unwrap();
         }
-        seed(&conn);
+        seed(&mut conn);
         drop(conn);
         let backup = temp.root.join("backup");
         RecordStore::begin_stopped_backup(
@@ -777,6 +777,7 @@ mod tests {
                  INSERT INTO replication_validation_coverage_evidence VALUES(1,zeroblob(32),0,'old stamp');",
             )
             .unwrap();
+            source_listing::prepare_public_coverage_schema_for_test(conn).unwrap();
             conn.execute_batch(
                 "INSERT INTO replication_public_payload_steps
                  (id,source_generation,profile,knowledge,genesis,scope,mode,namespace,position,missing)
