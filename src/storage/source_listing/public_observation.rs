@@ -25,6 +25,18 @@ CREATE TABLE replication_public_scopes (
  PRIMARY KEY(knowledge,genesis,scope,profile,source_generation,mode)
 ) STRICT;";
 
+pub(super) fn history_reason(key: &ScopeKey, source_ref: &[u8; 32], allowed: bool) -> String {
+    let action = if allowed { "disclosed" } else { "withdrawn" };
+    format!(
+        "source_freshness_{action}:v1:{}:{PROFILE}:{}:{}:{}:{}",
+        key.source_generation,
+        key.selection.genesis,
+        key.scope,
+        key.mode,
+        data_encoding::BASE32_NOPAD.encode(source_ref)
+    )
+}
+
 impl ScopeKey {
     fn disclosure_scope(&self) -> &[u8] {
         match self.selection.scope {
@@ -352,17 +364,18 @@ impl RecordStore {
             )?;
         }
         advance(&tx)?;
-        let reason = if allowed {
-            "source_freshness_disclosed"
-        } else {
-            "source_freshness_withdrawn"
-        };
+        let source_ref: [u8; 32] = tx.query_row(
+            "SELECT source_ref FROM replication_public_sources WHERE source_generation=?1",
+            [key.source_generation],
+            |row| row.get(0),
+        )?;
+        let reason = history_reason(&key, &source_ref, allowed);
         audit(
             &tx,
             Some(&selection.knowledge.bytes),
             "clean",
             "clean",
-            reason,
+            &reason,
         )?;
         tx.commit()?;
         Ok(Some(true))

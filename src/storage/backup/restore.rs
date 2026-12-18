@@ -999,6 +999,38 @@ mod tests {
     }
 
     #[test]
+    fn restore_accepts_legacy_public_observation_history_before_detailed_changes() {
+        let temp = Temp::new();
+        let source = backup_with_coverage(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, legacy_history) in [
+            (
+                "legacy-only",
+                "UPDATE history SET reason=substr(reason,1,instr(reason,':')-1)
+                 WHERE reason GLOB 'source_freshness_*'",
+            ),
+            (
+                "legacy-grants",
+                "UPDATE history SET reason='source_freshness_disclosed'
+                 WHERE reason GLOB 'source_freshness_disclosed:*'",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(legacy_history).unwrap();
+            let saved = public_source_scope(&conn);
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME).unwrap();
+            assert_eq!(public_source_scope(&conn), saved);
+            assert_eq!(table_count(&conn, "replication_public_sources"), 2);
+            assert_eq!(table_count(&conn, "replication_public_scopes"), 1);
+            assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
     fn restore_rejects_inconsistent_public_observation_permissions() {
         let temp = Temp::new();
         let source = backup_with_coverage(&temp);
@@ -1020,16 +1052,48 @@ mod tests {
                  FROM replication_public_scopes",
             ),
             (
+                "mode-swap",
+                "UPDATE replication_public_scopes SET mode='metadata'",
+            ),
+            (
+                "genesis-swap",
+                "UPDATE replication_public_scopes SET genesis=zeroblob(32)",
+            ),
+            (
+                "source-swap",
+                "UPDATE replication_public_scopes SET source_generation=(
+                    SELECT generation FROM replication_sources WHERE name='second')",
+            ),
+            (
+                "withdrawn-reference",
+                "UPDATE replication_public_sources SET source_ref=zeroblob(32)
+                 WHERE source_generation=(SELECT generation FROM replication_sources WHERE name='second')",
+            ),
+            (
+                "scope-swap",
+                "UPDATE replication_public_scopes SET scope='untrusted'",
+            ),
+            (
+                "audit-repeat",
+                "UPDATE history SET reason=replace(reason,'withdrawn','disclosed')
+                 WHERE reason GLOB 'source_freshness_withdrawn:*'",
+            ),
+            (
+                "legacy-after-detail",
+                "UPDATE history SET reason='source_freshness_withdrawn'
+                 WHERE reason GLOB 'source_freshness_withdrawn:*'",
+            ),
+            (
                 "missing-grant",
-                "DELETE FROM history WHERE reason='source_freshness_disclosed'",
+                "DELETE FROM history WHERE reason GLOB 'source_freshness_disclosed:*'",
             ),
             (
                 "audit-state",
-                "UPDATE history SET old_state='running' WHERE reason='source_freshness_withdrawn'",
+                "UPDATE history SET old_state='running' WHERE reason GLOB 'source_freshness_withdrawn:*'",
             ),
             (
                 "audit-time",
-                "UPDATE history SET at='invalid' WHERE reason='source_freshness_withdrawn'",
+                "UPDATE history SET at='invalid' WHERE reason GLOB 'source_freshness_withdrawn:*'",
             ),
         ] {
             let destination = temp.root.join(name);
