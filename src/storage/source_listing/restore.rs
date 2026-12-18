@@ -342,11 +342,24 @@ fn remove_legacy_permission(
     Ok(())
 }
 
+/// 現在の保存行であり、旧監査がこの個別範囲を証明したという意味ではない。
+/// 管理者向けの復元確認にだけ用いる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyPublicObservationReview {
+    pub source_generation: i64,
+    pub source_name: String,
+    pub source_url: String,
+    pub profile: &'static str,
+    pub selection: Selection,
+    pub source_ref: [u8; 32],
+}
+
 #[derive(Default, PartialEq, Eq)]
 pub(in crate::storage) struct CheckedPublicObservations {
     pub generations: Vec<i64>,
     references: Vec<(i64, [u8; 32])>,
     scopes: Vec<PublicScope>,
+    pub legacy_reviews: Vec<LegacyPublicObservationReview>,
 }
 
 /// 旧形式はKnowledge単位の差引件数、新形式は個別範囲とsource_refを照合する。
@@ -469,8 +482,12 @@ pub(in crate::storage) fn checked_public_observations(
     drop(stmt);
 
     let mut stmt = conn.prepare(
-        "SELECT source_generation,profile,knowledge,genesis,scope,mode
-         FROM replication_public_scopes ORDER BY knowledge,genesis,scope,source_generation,mode",
+        "SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
+                r.name,r.url,s.source_ref
+         FROM replication_public_scopes a
+         LEFT JOIN replication_sources r ON r.generation=a.source_generation
+         LEFT JOIN replication_public_sources s USING(source_generation)
+         ORDER BY a.knowledge,a.genesis,a.scope,a.source_generation,a.mode",
     )?;
     let mut rows = stmt.query([])?;
     let mut per_scope = std::collections::BTreeMap::new();
@@ -488,7 +505,17 @@ pub(in crate::storage) fn checked_public_observations(
         match detailed.remove(&scope) {
             Some(true) => (),
             Some(false) => return Err(StorageError::Corrupt),
-            None => remove_legacy_permission(&mut legacy, knowledge)?,
+            None => {
+                remove_legacy_permission(&mut legacy, knowledge)?;
+                checked.legacy_reviews.push(LegacyPublicObservationReview {
+                    source_generation: key.source_generation,
+                    source_name: row.get(6)?,
+                    source_url: row.get(7)?,
+                    profile: PROFILE,
+                    selection: key.selection,
+                    source_ref: row.get(8)?,
+                });
+            }
         }
         let scoped = per_scope
             .entry((knowledge, genesis, key.scope))

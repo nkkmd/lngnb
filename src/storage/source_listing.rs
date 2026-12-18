@@ -33,6 +33,7 @@ pub(super) use public_observation::PUBLIC_OBSERVATION_SCHEMA;
 pub use public_observation::PublicRecordProgress;
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
+pub use restore::LegacyPublicObservationReview;
 pub(super) use restore::{
     checked_public_observations, checked_restore_listings, discard_restored_coverage,
     discard_restored_progress,

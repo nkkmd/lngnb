@@ -23,6 +23,8 @@ pub struct PreparedRestoreReview {
     pub namespace: [u8; 32],
     pub generation: i64,
     pub disclosure_scopes: usize,
+    /// 個別の裏付けがない現行許可。空であっても復元再開の許可ではない。
+    pub legacy_public_observations: Vec<LegacyPublicObservationReview>,
 }
 
 /// 検査・転送後に復元先の内部namespaceを更新し、手動確認待ちを記録する。
@@ -71,7 +73,7 @@ fn prepare_review(
     check_time(deadline)?;
     let mut conn = connection(&target, false)?;
     configure(&conn)?;
-    let (namespace, generation, disclosure_scopes) =
+    let (namespace, generation, disclosure_scopes, legacy_public_observations) =
         mark_restore_for_review(&mut conn, deadline, &backup.created_at)?;
     let generation = match evaluation {
         Some(limits) => rebuild_evaluation(conn, &target, limits, deadline)?,
@@ -94,6 +96,7 @@ fn prepare_review(
         namespace,
         generation,
         disclosure_scopes,
+        legacy_public_observations,
     })
 }
 
@@ -134,7 +137,7 @@ fn mark_restore_for_review(
     conn: &mut Connection,
     deadline: Instant,
     backup_created_at: &str,
-) -> Result<([u8; 32], i64, usize)> {
+) -> Result<([u8; 32], i64, usize, Vec<LegacyPublicObservationReview>)> {
     check_time(deadline)?;
     let mut namespace = [0u8; 32];
     getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
@@ -243,7 +246,12 @@ fn mark_restore_for_review(
     }
     check_time(deadline)?;
     tx.commit()?;
-    Ok((namespace, generation, disclosure_scopes))
+    Ok((
+        namespace,
+        generation,
+        disclosure_scopes,
+        inherited_observations.legacy_reviews,
+    ))
 }
 
 // 期限切れの約束・整理履歴も保持する。旧整理予定を実行可能にはしない。
@@ -965,7 +973,9 @@ mod tests {
         let source_bytes = stdfs::read(source.join(DB)).unwrap();
         let original = open_readonly_database(&source);
         let destination = temp.root.join("restore");
-        prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let report =
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert!(report.legacy_public_observations.is_empty());
         let conn = open_readonly_database(&destination);
         for table in RESTORE_COVERAGE_TABLES {
             assert_eq!(table_count(&original, table), 1, "{table}");
@@ -1020,13 +1030,125 @@ mod tests {
             let mut conn = Connection::open(destination.join(DB)).unwrap();
             conn.execute_batch(legacy_history).unwrap();
             let saved = public_source_scope(&conn);
-            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME).unwrap();
+            let (_, _, _, reviews) =
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME)
+                    .unwrap();
+            assert_eq!(reviews.len(), 1);
+            let review = &reviews[0];
+            assert_eq!(review.source_generation, saved.0);
+            assert_eq!(review.source_name, "first");
+            assert_eq!(review.source_url, "https://example.org/api");
+            assert_eq!(review.source_ref, saved.1);
+            assert_eq!(review.profile, crate::record::PROFILE);
+            assert_eq!(review.selection.knowledge.bytes, saved.2);
+            assert_eq!(review.selection.genesis.bytes, saved.3);
+            assert_eq!(review.selection.scope.as_str(), "public");
+            assert_eq!(review.selection.mode.as_str(), saved.4);
             assert_eq!(public_source_scope(&conn), saved);
             assert_eq!(table_count(&conn, "replication_public_sources"), 2);
             assert_eq!(table_count(&conn, "replication_public_scopes"), 1);
             assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
             assert!(!destination.join("lock").exists());
         }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_reports_only_active_legacy_public_observation_scopes() {
+        use crate::replication::listing::{Mode, Scope, Selection};
+        let temp = Temp::new();
+        let genesis = crate::storage::tests::fixture();
+        let selection = Selection {
+            knowledge: Id {
+                kind: Kind::Knowledge,
+                bytes: genesis.identity().knowledge,
+            },
+            genesis: genesis.id(),
+            scope: Scope::Public,
+            mode: Mode::WithPayloads,
+        };
+        let source = backup_with_fetch_progress_and(&temp, |conn| {
+            let first = SourceName::parse("first").unwrap();
+            let second = SourceName::parse("second").unwrap();
+            for name in [&first, &second] {
+                assert_eq!(
+                    RecordStore::set_source_freshness_disclosure(
+                        &temp.data(),
+                        name,
+                        selection,
+                        true,
+                    )
+                    .unwrap(),
+                    Some(true)
+                );
+            }
+            conn.execute_batch(
+                "UPDATE history SET reason='source_freshness_disclosed'
+                 WHERE reason GLOB 'source_freshness_disclosed:*'",
+            )
+            .unwrap();
+            // 同じKnowledgeの旧許可を一件取消し、別modeの詳細許可を追加する。
+            assert_eq!(
+                RecordStore::set_source_freshness_disclosure(
+                    &temp.data(),
+                    &second,
+                    selection,
+                    false,
+                )
+                .unwrap(),
+                Some(true)
+            );
+            let detailed = Selection {
+                mode: Mode::Metadata,
+                ..selection
+            };
+            assert_eq!(
+                RecordStore::set_source_freshness_disclosure(
+                    &temp.data(),
+                    &first,
+                    detailed,
+                    true,
+                )
+                .unwrap(),
+                Some(true)
+            );
+        })
+        .0;
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        let expected: (i64, [u8; 32]) = original
+            .query_row(
+                "SELECT r.generation,s.source_ref FROM replication_sources r
+                 JOIN replication_public_sources s ON s.source_generation=r.generation
+                 WHERE r.name='first'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let destination = temp.root.join("legacy-review");
+        let report =
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(
+            report.legacy_public_observations,
+            vec![LegacyPublicObservationReview {
+                source_generation: expected.0,
+                source_name: "first".into(),
+                source_url: "https://example.org/api".into(),
+                profile: crate::record::PROFILE,
+                selection,
+                source_ref: expected.1,
+            }]
+        );
+        let conn = open_readonly_database(&destination);
+        assert_eq!(table_count(&conn, "replication_public_scopes"), 2);
+        assert_eq!(table_count(&conn, "replication_public_sources"), 2);
+        assert_eq!(
+            table_count(&conn, "history"),
+            table_count(&original, "history") + 1
+        );
+        assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+        assert!(!destination.join("lock").exists());
+        assert!(RecordStore::open(&destination, Limits::default()).is_err());
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
