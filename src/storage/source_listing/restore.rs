@@ -275,7 +275,17 @@ fn detailed_observation(
         return Err(StorageError::Corrupt);
     }
     let fields: Vec<_> = reason.split(':').collect();
-    let [action, "v1", source, profile, genesis, scope, mode, reference] = fields.as_slice() else {
+    let [
+        action,
+        "v1",
+        source,
+        profile,
+        genesis,
+        scope,
+        mode,
+        reference,
+    ] = fields.as_slice()
+    else {
         return Err(StorageError::Corrupt);
     };
     let allowed = match *action {
