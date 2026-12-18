@@ -532,6 +532,85 @@ pub(in crate::storage) fn checked_public_observations(
     Ok(checked)
 }
 
+#[derive(PartialEq, Eq)]
+pub(in crate::storage) struct CheckedScheduleAttempt {
+    source_generation: i64,
+    selection: Selection,
+    last_clock: i64,
+    next_attempt: i64,
+    outcome: String,
+    record_snapshot: Option<String>,
+}
+
+/// 設定監査と確定一覧の検査後に、定期試行の時刻・結果・取得snapshotを照合する。
+/// 時計逆行で時刻を更新せず、旧schemaには存在しないsnapshotを補完しない。
+pub(in crate::storage) fn checked_schedule_attempts(
+    conn: &Connection,
+    sources: &[i64],
+    deadline: Instant,
+) -> Result<Vec<CheckedScheduleAttempt>> {
+    let version = source_registry::schema_version(conn)?;
+    if version < SOURCE_ATTEMPT_SCHEMA_VERSION {
+        return Ok(Vec::new());
+    }
+    let snapshot = if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
+        "a.record_snapshot"
+    } else {
+        "NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
+                a.last_clock,a.next_attempt,a.outcome,{snapshot},
+                unixepoch(s.configured_at),s.interval_seconds,l.snapshot,
+                unixepoch(a.last_clock,'unixepoch') IS a.last_clock
+         FROM replication_schedule_attempts a
+         LEFT JOIN replication_schedules s USING(source_generation,profile,knowledge,genesis,scope,mode)
+         LEFT JOIN replication_listings l USING(source_generation,profile,knowledge,genesis,scope,mode)
+         ORDER BY a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut checked = Vec::new();
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline || checked.len() >= MAX_LISTINGS as usize {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let key = scope_key(row, sources)?;
+        let last_clock: i64 = row.get(6)?;
+        let next_attempt: i64 = row.get(7)?;
+        let outcome: String = row.get(8)?;
+        let record_snapshot: Option<String> = row.get(9)?;
+        let configured: Option<i64> = row.get(10)?;
+        let interval: Option<u32> = row.get(11)?;
+        let listing_snapshot: Option<String> = row.get(12)?;
+        let delay = next_attempt
+            .checked_sub(last_clock)
+            .ok_or(StorageError::Corrupt)?;
+        if !row.get::<_, bool>(13)?
+            || last_clock < 0
+            || configured.is_none_or(|at| last_clock < at)
+            || interval.is_none_or(|seconds| {
+                !schedule::valid_attempt_delay(version, &outcome, delay, seconds)
+            })
+            || outcome == "failed" && record_snapshot.is_some()
+            || record_snapshot.as_ref().is_some_and(|snapshot| {
+                listing_snapshot.as_ref() != Some(snapshot)
+                    || super::super::listing::parse_token(snapshot, "st1_").is_none()
+            })
+        {
+            return Err(StorageError::Corrupt);
+        }
+        checked.push(CheckedScheduleAttempt {
+            source_generation: key.source_generation,
+            selection: key.selection,
+            last_clock,
+            next_attempt,
+            outcome,
+            record_snapshot,
+        });
+    }
+    Ok(checked)
+}
+
 /// 確定一覧は期限に関係なく検査し、未完了一覧の再利用不能な行だけを返す。
 /// 親探索・再試行の根拠と保存済み一覧観測も確認する。
 pub(in crate::storage) fn checked_restore_listings(

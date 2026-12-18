@@ -5,6 +5,9 @@ use std::{collections::BTreeMap, num::NonZeroU32, time::Instant};
 
 mod run;
 
+#[cfg(test)]
+pub(in crate::storage) use run::prepare_attempt_schema_for_test;
+pub(super) use run::valid_attempt_delay;
 pub use run::{ScheduledListingError, ScheduledListingOutcome};
 
 pub(super) const SCHEDULE_SCHEMA: &str = "
