@@ -197,6 +197,9 @@ fn mark_restore_for_review(
             deadline,
         )
     })?;
+    let schedule_attempts = sql_inspection::run(&tx, sql_budget, || {
+        source_listing::checked_schedule_attempts(&tx, &source_generations, deadline)
+    })?;
     source_listing::discard_restored_progress(&tx, &discarded_progress, deadline)?;
     source_listing::discard_restored_coverage(&tx, deadline)?;
     // 転送時の全Blob照合に加え、通常・隔離の一次Recordと不正根拠の対応を確認する。
@@ -236,6 +239,12 @@ fn mark_restore_for_review(
         source_listing::checked_schedule_generations(&tx, &inherited_sources, deadline)
     })?;
     if inherited_schedules != schedule_generations {
+        return Err(StorageError::Corrupt);
+    }
+    let inherited_attempts = sql_inspection::run(&tx, budget, || {
+        source_listing::checked_schedule_attempts(&tx, &inherited_sources, deadline)
+    })?;
+    if inherited_attempts != schedule_attempts {
         return Err(StorageError::Corrupt);
     }
     let inherited_observations = sql_inspection::run(&tx, budget, || {
@@ -1566,6 +1575,147 @@ mod tests {
                 mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
                 Err(StorageError::Corrupt)
             ));
+            assert_eq!(stored_identity(&conn), original);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    fn backup_with_schedule_attempt(temp: &Temp, version: i64) -> std::path::PathBuf {
+        use crate::replication::listing::{Mode, Scope, Selection};
+        use std::num::NonZeroU32;
+        let genesis = crate::storage::tests::fixture();
+        backup_with_fetch_progress_and(temp, |conn| {
+            let selection = Selection {
+                knowledge: Id {
+                    kind: Kind::Knowledge,
+                    bytes: genesis.identity().knowledge,
+                },
+                genesis: genesis.id(),
+                scope: Scope::Public,
+                mode: Mode::Metadata,
+            };
+            assert!(
+                RecordStore::set_source_schedule(
+                    &temp.data(),
+                    &SourceName::parse("first").unwrap(),
+                    selection,
+                    NonZeroU32::new(120),
+                )
+                .unwrap()
+                .unwrap()
+                .changed
+            );
+            source_listing::prepare_attempt_schema_for_test(conn, version).unwrap();
+            // 時計逆行を想定し、バックアップ点より後の試行時刻も元のまま保全する。
+            conn.execute_batch(
+                "INSERT INTO replication_schedule_attempts
+                 (source_generation,profile,knowledge,genesis,scope,mode,last_clock,next_attempt,outcome)
+                 SELECT source_generation,profile,knowledge,genesis,scope,mode,
+                        unixepoch(configured_at)+3600,unixepoch(configured_at)+3660,'running'
+                 FROM replication_schedules",
+            )
+            .unwrap();
+            if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
+                conn.execute_batch(
+                    "UPDATE replication_schedule_attempts
+                     SET record_snapshot=(SELECT snapshot FROM replication_listings),
+                         next_attempt=last_clock+5,outcome='complete'",
+                )
+                .unwrap();
+            }
+        })
+        .0
+    }
+
+    #[test]
+    fn restore_preserves_schedule_attempt_time_and_snapshot_across_versions() {
+        for version in [
+            SOURCE_ATTEMPT_SCHEMA_VERSION,
+            SOURCE_RECORD_PHASE_SCHEMA_VERSION,
+            SOURCE_PARENT_PHASE_SCHEMA_VERSION,
+            SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION,
+            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+        ] {
+            let temp = Temp::new();
+            let source = backup_with_schedule_attempt(&temp, version);
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let original = open_readonly_database(&source);
+            let saved = |conn: &Connection| -> (i64, i64, String) {
+                conn.query_row(
+                    "SELECT last_clock,next_attempt,outcome FROM replication_schedule_attempts",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+            };
+            let destination = temp.root.join("restore");
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            let conn = open_readonly_database(&destination);
+            assert_eq!(saved(&conn), saved(&original));
+            if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
+                let snapshot: String = conn
+                    .query_row(
+                        "SELECT record_snapshot FROM replication_schedule_attempts",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(snapshot, format!("st1_{}", "a".repeat(52)));
+            }
+            assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+            assert!(!destination.join("lock").exists());
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
+    fn restore_rejects_invalid_schedule_attempt_before_identity_change() {
+        let temp = Temp::new();
+        let source = backup_with_schedule_attempt(&temp, SOURCE_EVALUATION_PHASE_SCHEMA_VERSION);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, damage) in [
+            (
+                "zero-delay",
+                "UPDATE replication_schedule_attempts SET next_attempt=last_clock",
+            ),
+            (
+                "before-config",
+                "UPDATE replication_schedule_attempts SET last_clock=0,next_attempt=5",
+            ),
+            (
+                "bad-running-delay",
+                "UPDATE replication_schedule_attempts SET outcome='running',next_attempt=last_clock+6",
+            ),
+            (
+                "bad-failure-delay",
+                "UPDATE replication_schedule_attempts
+                 SET record_snapshot=NULL,outcome='failed',next_attempt=last_clock+5",
+            ),
+            (
+                "failed-snapshot",
+                "UPDATE replication_schedule_attempts
+                 SET outcome='failed',next_attempt=last_clock+120",
+            ),
+            (
+                "different-snapshot",
+                "UPDATE replication_schedule_attempts
+                 SET record_snapshot='st1_b'||substr(record_snapshot,6)",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(damage).unwrap();
+            let original = stored_identity(&conn);
+            assert!(
+                matches!(
+                    mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+                    Err(StorageError::Corrupt)
+                ),
+                "{name}"
+            );
             assert_eq!(stored_identity(&conn), original);
             assert!(!destination.join("lock").exists());
         }

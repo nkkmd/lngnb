@@ -101,9 +101,58 @@ CREATE TRIGGER replication_schedule_payload_removed
      WHERE payload_index IS NOT NULL;
  END;";
 
+// 復元試験は実際のschema定義を使い、過去版も通信なしに準備する。
+#[cfg(test)]
+pub(in crate::storage) fn prepare_attempt_schema_for_test(
+    conn: &mut Connection,
+    target: i64,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    for (version, schema) in [
+        (SOURCE_ATTEMPT_SCHEMA_VERSION, ATTEMPT_SCHEMA),
+        (SOURCE_RECORD_PHASE_SCHEMA_VERSION, RECORD_PHASE_SCHEMA),
+        (SOURCE_PARENT_PHASE_SCHEMA_VERSION, PARENT_PHASE_SCHEMA),
+        (SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION, PAYLOAD_PHASE_SCHEMA),
+        (SOURCE_EVALUATION_PHASE_SCHEMA_VERSION, EVALUATION_PHASE_SCHEMA),
+    ] {
+        if target >= version {
+            tx.execute_batch(schema)?;
+            tx.pragma_update(None, "user_version", version)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 const PAYLOAD_RETRY_DELAYS: [i64; 4] = [5, 30, 120, 5];
 const INTERRUPTED_DELAY: i64 = 60;
 const PARTIAL_DELAY: i64 = 5;
+
+// 実行処理が保存し得る待機だけを受け入れる。Record・親の個別再試行に
+// 由来する待機は別台帳を参照するため、この段階では正の時間だけを確認する。
+pub(in crate::storage) fn valid_attempt_delay(
+    version: i64,
+    outcome: &str,
+    delay: i64,
+    interval: u32,
+) -> bool {
+    if delay <= 0 || interval == 0 {
+        return false;
+    }
+    match outcome {
+        "running" => {
+            delay == INTERRUPTED_DELAY
+                || version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION && delay == PARTIAL_DELAY
+                || version >= SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION
+                    && PAYLOAD_RETRY_DELAYS.contains(&delay)
+        }
+        "failed" => delay == i64::from(interval),
+        "partial" if version < SOURCE_PARENT_PHASE_SCHEMA_VERSION => delay == PARTIAL_DELAY,
+        "complete" if version < SOURCE_RECORD_PHASE_SCHEMA_VERSION => delay == i64::from(interval),
+        "partial" | "complete" => true,
+        _ => false,
+    }
+}
 
 pub enum ScheduledListingOutcome {
     Disabled,
