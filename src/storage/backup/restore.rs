@@ -1047,11 +1047,9 @@ mod tests {
             conn.execute_batch(damage)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let violations: usize = conn
-                .query_row(
-                    "SELECT count(*) FROM pragma_foreign_key_check",
-                    [],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })
                 .unwrap();
             assert_eq!(violations, 0, "{name}");
             let original = stored_identity(&conn);
