@@ -977,6 +977,7 @@ pub mod management;
 mod source_listing;
 mod source_registry;
 pub use admin_config::AdminConfig;
+pub use source_listing::LegacyPublicObservationReview;
 pub use source_listing::{
     DEFAULT_FRESHNESS_SECONDS, DiscoveryStatus, ListedRecordError, ListedRecordOutcome,
     ListingOutcome, ListingRunError, MAX_RECORD_COVERAGE_STEP_IDS, MAX_RECORD_QUEUE_LIMIT,
