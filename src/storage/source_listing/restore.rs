@@ -678,10 +678,7 @@ impl CheckedScheduleAttempt {
                 || phase.payload_attempts != 0
                     && (!is_revision(index)
                         || !matches!(self.outcome.as_str(), "running" | "partial")
-                        || !schedule::valid_payload_attempt_delay(
-                            phase.payload_attempts,
-                            delay,
-                        ))
+                        || !schedule::valid_payload_attempt_delay(phase.payload_attempts, delay))
             {
                 return Err(StorageError::Corrupt);
             }

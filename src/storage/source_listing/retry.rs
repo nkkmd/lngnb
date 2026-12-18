@@ -211,10 +211,9 @@ pub(super) fn fail(
 ) -> Result<()> {
     let (reason, retryable) = match error {
         remote_record::Error::Remote(info::Error::Transport(_)) => ("transport".to_owned(), true),
-        remote_record::Error::Remote(info::Error::HttpStatus(status)) => (
-            format!("http_{status}"),
-            retryable_http(*status),
-        ),
+        remote_record::Error::Remote(info::Error::HttpStatus(status)) => {
+            (format!("http_{status}"), retryable_http(*status))
+        }
         remote_record::Error::Remote(info::Error::PolicyLimit) => {
             ("policy_limit".to_owned(), false)
         }

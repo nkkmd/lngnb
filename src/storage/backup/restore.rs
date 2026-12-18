@@ -1452,10 +1452,7 @@ mod tests {
             ("blocked-with-wait", "reason='http_403'"),
             ("retry-without-wait", "next_at=NULL"),
             ("bad-interruption", "reason='in_progress'"),
-            (
-                "unknown-clock",
-                "last_at=253402300800,next_at=253402300830",
-            ),
+            ("unknown-clock", "last_at=253402300800,next_at=253402300830"),
             ("unreachable-clock", "next_at=9223372036854775807"),
         ] {
             let destination = temp.root.join(name);
