@@ -7,7 +7,7 @@ mod large_record;
 
 pub use large_record::PublicRecordProgress;
 
-const MAX_DISCLOSED_PER_SCOPE: usize = 32;
+pub(super) const MAX_DISCLOSED_PER_SCOPE: usize = 32;
 const MAX_COVERAGE_RECORDS: usize = listing::MAX_IDS;
 const COVERAGE_BATCH_SIZE: usize = 128;
 pub(in crate::storage) const PUBLIC_OBSERVATION_SCHEMA: &str = "
