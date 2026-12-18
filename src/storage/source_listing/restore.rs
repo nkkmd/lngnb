@@ -249,6 +249,99 @@ fn checked_observations(conn: &Connection, sources: &[i64], deadline: Instant) -
 
 type PublicScope = (i64, [u8; 32], [u8; 32], String, String);
 
+fn public_scope(key: &ScopeKey) -> PublicScope {
+    (
+        key.source_generation,
+        key.selection.knowledge.bytes,
+        key.selection.genesis.bytes,
+        key.scope.to_string(),
+        key.mode.to_string(),
+    )
+}
+
+struct DetailedObservation {
+    scope: PublicScope,
+    source_ref: [u8; 32],
+    allowed: bool,
+}
+
+fn detailed_observation(
+    reason: &str,
+    knowledge: [u8; 32],
+    generation: i64,
+    sources: &[i64],
+) -> Result<DetailedObservation> {
+    if reason.len() > 256 {
+        return Err(StorageError::Corrupt);
+    }
+    let fields: Vec<_> = reason.split(':').collect();
+    let [
+        action,
+        "v1",
+        source,
+        profile,
+        genesis,
+        scope,
+        mode,
+        reference,
+    ] = fields.as_slice()
+    else {
+        return Err(StorageError::Corrupt);
+    };
+    let allowed = match *action {
+        "source_freshness_disclosed" => true,
+        "source_freshness_withdrawn" => false,
+        _ => return Err(StorageError::Corrupt),
+    };
+    let source_generation: i64 = source.parse().map_err(|_| StorageError::Corrupt)?;
+    if !sources.contains(&source_generation)
+        || source_generation >= generation
+        || *profile != PROFILE
+    {
+        return Err(StorageError::Corrupt);
+    }
+    let selection = Selection {
+        knowledge: Id {
+            kind: Kind::Knowledge,
+            bytes: knowledge,
+        },
+        genesis: Id::parse(Kind::Record, genesis).map_err(|_| StorageError::Corrupt)?,
+        scope: listing::Scope::parse(scope).ok_or(StorageError::Corrupt)?,
+        mode: listing::Mode::parse(mode).ok_or(StorageError::Corrupt)?,
+    };
+    let key = ScopeKey {
+        source_generation,
+        selection,
+        scope: selection.scope.as_str(),
+        mode: selection.mode.as_str(),
+    };
+    let source_ref: [u8; 32] = data_encoding::BASE32_NOPAD
+        .decode(reference.as_bytes())
+        .map_err(|_| StorageError::Corrupt)?
+        .try_into()
+        .map_err(|_| StorageError::Corrupt)?;
+    if reason != public_observation::history_reason(&key, &source_ref, allowed) {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(DetailedObservation {
+        scope: public_scope(&key),
+        source_ref,
+        allowed,
+    })
+}
+
+fn remove_legacy_permission(
+    legacy: &mut std::collections::BTreeMap<[u8; 32], usize>,
+    knowledge: [u8; 32],
+) -> Result<()> {
+    let count = legacy.get_mut(&knowledge).ok_or(StorageError::Corrupt)?;
+    *count -= 1;
+    if *count == 0 {
+        legacy.remove(&knowledge);
+    }
+    Ok(())
+}
+
 #[derive(Default, PartialEq, Eq)]
 pub(in crate::storage) struct CheckedPublicObservations {
     pub generations: Vec<i64>,
@@ -256,8 +349,8 @@ pub(in crate::storage) struct CheckedPublicObservations {
     scopes: Vec<PublicScope>,
 }
 
-/// 旧監査形式はKnowledge単位の許可・取消しだけを記録する。
-/// 個々のscopeやsource_refの真正性ではなく、保存形式と履歴の件数を照合する。
+/// 旧形式はKnowledge単位の差引件数、新形式は個別範囲とsource_refを照合する。
+/// 旧許可を詳細監査済みとみなさない。
 pub(in crate::storage) fn checked_public_observations(
     conn: &Connection,
     sources: &[i64],
@@ -277,9 +370,11 @@ pub(in crate::storage) fn checked_public_observations(
          WHERE h.reason GLOB 'source_freshness_*' ORDER BY h.generation"
     ))?;
     let mut rows = stmt.query([])?;
-    let mut active = std::collections::BTreeMap::<[u8; 32], usize>::new();
+    let mut legacy = std::collections::BTreeMap::<[u8; 32], usize>::new();
+    let mut detailed = std::collections::BTreeMap::<PublicScope, bool>::new();
+    let mut detailed_refs = std::collections::BTreeMap::<i64, [u8; 32]>::new();
     let mut grants = 0;
-    let mut total = 0;
+    let mut total = 0usize;
     let mut last_grant = 0;
     while let Some(row) = rows.next()? {
         if Instant::now() >= deadline
@@ -293,25 +388,46 @@ pub(in crate::storage) fn checked_public_observations(
         if !row.get::<_, bool>(3)? || generation <= 0 {
             return Err(StorageError::Corrupt);
         }
-        match reason.as_str() {
-            "source_freshness_disclosed" => {
-                *active.entry(knowledge).or_default() += 1;
-                grants += 1;
-                total += 1;
-                last_grant = generation;
-                if total > MAX_LISTINGS as usize {
+        let allowed = match reason.as_str() {
+            "source_freshness_disclosed" if detailed.is_empty() => {
+                *legacy.entry(knowledge).or_default() += 1;
+                true
+            }
+            "source_freshness_withdrawn" if detailed.is_empty() => {
+                remove_legacy_permission(&mut legacy, knowledge)?;
+                false
+            }
+            _ => {
+                let change = detailed_observation(&reason, knowledge, generation, sources)?;
+                let source = change.scope.0;
+                if detailed_refs
+                    .insert(source, change.source_ref)
+                    .is_some_and(|previous| previous != change.source_ref)
+                {
                     return Err(StorageError::Corrupt);
                 }
-            }
-            "source_freshness_withdrawn" => {
-                let count = active.get_mut(&knowledge).ok_or(StorageError::Corrupt)?;
-                *count -= 1;
-                total -= 1;
-                if *count == 0 {
-                    active.remove(&knowledge);
+                match detailed.insert(change.scope, change.allowed) {
+                    Some(previous) if previous == change.allowed => {
+                        return Err(StorageError::Corrupt);
+                    }
+                    None if !change.allowed => {
+                        // 詳細監査以前の許可を取消す場合だけ、旧形式の件数を消費する。
+                        remove_legacy_permission(&mut legacy, knowledge)?;
+                    }
+                    _ => (),
                 }
+                change.allowed
             }
-            _ => return Err(StorageError::Corrupt),
+        };
+        if allowed {
+            grants += 1;
+            total += 1;
+            last_grant = generation;
+            if total > MAX_LISTINGS as usize {
+                return Err(StorageError::Corrupt);
+            }
+        } else {
+            total = total.checked_sub(1).ok_or(StorageError::Corrupt)?;
         }
         checked.generations.push(generation);
     }
@@ -338,7 +454,16 @@ pub(in crate::storage) fn checked_public_observations(
         {
             return Err(StorageError::Corrupt);
         }
+        if detailed_refs
+            .remove(&source)
+            .is_some_and(|expected| source_ref != expected)
+        {
+            return Err(StorageError::Corrupt);
+        }
         checked.references.push((source, source_ref));
+    }
+    if !detailed_refs.is_empty() {
+        return Err(StorageError::Corrupt);
     }
     drop(rows);
     drop(stmt);
@@ -359,10 +484,11 @@ pub(in crate::storage) fn checked_public_observations(
         }
         let knowledge = key.selection.knowledge.bytes;
         let genesis = key.selection.genesis.bytes;
-        let count = active.get_mut(&knowledge).ok_or(StorageError::Corrupt)?;
-        *count -= 1;
-        if *count == 0 {
-            active.remove(&knowledge);
+        let scope = public_scope(&key);
+        match detailed.remove(&scope) {
+            Some(true) => (),
+            Some(false) => return Err(StorageError::Corrupt),
+            None => remove_legacy_permission(&mut legacy, knowledge)?,
         }
         let scoped = per_scope
             .entry((knowledge, genesis, key.scope))
@@ -371,15 +497,9 @@ pub(in crate::storage) fn checked_public_observations(
         if *scoped > public_observation::MAX_DISCLOSED_PER_SCOPE {
             return Err(StorageError::Corrupt);
         }
-        checked.scopes.push((
-            key.source_generation,
-            knowledge,
-            genesis,
-            key.scope.to_string(),
-            key.mode.to_string(),
-        ));
+        checked.scopes.push(scope);
     }
-    if !active.is_empty() {
+    if !legacy.is_empty() || detailed.values().any(|allowed| *allowed) {
         return Err(StorageError::Corrupt);
     }
     Ok(checked)
