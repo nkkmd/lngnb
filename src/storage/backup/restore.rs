@@ -197,6 +197,9 @@ fn mark_restore_for_review(
             deadline,
         )
     })?;
+    let record_attempts = sql_inspection::run(&tx, sql_budget, || {
+        source_listing::checked_record_attempts(&tx, &source_generations, deadline)
+    })?;
     let schedule_attempts = sql_inspection::run(&tx, sql_budget, || {
         source_listing::checked_schedule_attempts(&tx, &source_generations, deadline)
     })?;
@@ -239,6 +242,12 @@ fn mark_restore_for_review(
         source_listing::checked_schedule_generations(&tx, &inherited_sources, deadline)
     })?;
     if inherited_schedules != schedule_generations {
+        return Err(StorageError::Corrupt);
+    }
+    let inherited_record_attempts = sql_inspection::run(&tx, budget, || {
+        source_listing::checked_record_attempts(&tx, &inherited_sources, deadline)
+    })?;
+    if inherited_record_attempts != record_attempts {
         return Err(StorageError::Corrupt);
     }
     let inherited_attempts = sql_inspection::run(&tx, budget, || {
@@ -1379,6 +1388,99 @@ mod tests {
     }
 
     #[test]
+    fn restore_preserves_record_attempt_outcomes_and_waits() {
+        let temp = Temp::new();
+        let (source, parent, manual_parent) = backup_with_fetch_progress(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, saved) in [
+            (
+                "interrupted",
+                "attempts=1,last_at=100,next_at=280,reason='in_progress'",
+            ),
+            (
+                "exhausted",
+                "attempts=4,last_at=100,next_at=NULL,reason='in_progress'",
+            ),
+            (
+                "clock-reversed",
+                "attempts=2,last_at=100,next_at=100,reason='transport'",
+            ),
+            (
+                "http-retry",
+                "attempts=3,last_at=100,next_at=250,reason='http_429'",
+            ),
+            (
+                "http-blocked",
+                "attempts=2,last_at=100,next_at=NULL,reason='http_403'",
+            ),
+            (
+                "storage-blocked",
+                "attempts=1,last_at=100,next_at=NULL,reason='storage_capacity'",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(&format!("UPDATE replication_record_attempts SET {saved}"))
+                .unwrap();
+            let read = |conn: &Connection, id: Id| -> (u32, i64, Option<i64>, String) {
+                conn.query_row(
+                    "SELECT attempts,last_at,next_at,reason FROM replication_record_attempts WHERE record_id=?1",
+                    [id.bytes],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+            };
+            let before = [read(&conn, parent), read(&conn, manual_parent)];
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME).unwrap();
+            assert_eq!([read(&conn, parent), read(&conn, manual_parent)], before);
+            assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_rejects_invalid_record_attempt_state_before_identity_change() {
+        let temp = Temp::new();
+        let (source, _, _) = backup_with_fetch_progress(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, damage) in [
+            ("unknown", "reason='unknown'"),
+            ("noncanonical-http", "reason='http_0429'"),
+            ("successful-http", "reason='http_200'"),
+            ("blocked-with-wait", "reason='http_403'"),
+            ("retry-without-wait", "next_at=NULL"),
+            ("bad-interruption", "reason='in_progress'"),
+            ("unknown-clock", "last_at=253402300800,next_at=253402300830"),
+            ("unreachable-clock", "next_at=9223372036854775807"),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(&format!("UPDATE replication_record_attempts SET {damage}"))
+                .unwrap();
+            let violations = conn
+                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get::<_, u32>(0)
+                })
+                .unwrap();
+            assert_eq!(violations, 0, "{name}");
+            let original = stored_identity(&conn);
+            assert!(
+                matches!(
+                    mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+                    Err(StorageError::Corrupt)
+                ),
+                "{name}"
+            );
+            assert_eq!(stored_identity(&conn), original);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
     fn restored_source_registrations_keep_endpoint_permissions_and_generation() {
         let temp = Temp::new();
         let (source, expected) = backup_with_sources(&temp);
@@ -1759,6 +1861,11 @@ mod tests {
                 "parent_index=2,parent_blocked=1,outcome='partial'",
             ),
             (
+                SOURCE_PARENT_PHASE_SCHEMA_VERSION,
+                Mode::Metadata,
+                "parent_index=0,parent_owned=1,outcome='partial',next_attempt=last_clock+42",
+            ),
+            (
                 SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION,
                 Mode::WithPayloads,
                 "payload_index=0,payload_attempts=2,outcome='partial',next_attempt=last_clock+30",
@@ -1838,6 +1945,26 @@ mod tests {
                 "parent_index=2,parent_owned=1,outcome='running'",
             ),
             (Mode::Metadata, "metadata-payload", "payload_index=0"),
+            (
+                Mode::Metadata,
+                "record-interruption-wait",
+                "outcome='running',next_attempt=last_clock+60",
+            ),
+            (
+                Mode::Metadata,
+                "parent-start-wait",
+                "parent_index=0,next_attempt=last_clock+60",
+            ),
+            (
+                Mode::Metadata,
+                "parent-partial-wait",
+                "parent_index=1,outcome='partial',next_attempt=last_clock+30",
+            ),
+            (
+                Mode::Metadata,
+                "evaluation-wait",
+                "evaluation=1,next_attempt=last_clock+30",
+            ),
             (
                 Mode::WithPayloads,
                 "overlapping",

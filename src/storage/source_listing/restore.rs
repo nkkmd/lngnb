@@ -214,6 +214,69 @@ fn checked_attempt_targets(
     Err(StorageError::Corrupt)
 }
 
+#[derive(PartialEq, Eq)]
+pub(in crate::storage) struct CheckedRecordAttempt {
+    source_generation: i64,
+    selection: Selection,
+    record: [u8; 32],
+    attempts: u32,
+    last: i64,
+    next: Option<i64>,
+    reason: String,
+}
+
+/// 署名参照との照合済みの再試行行を、理由・回数・時刻まで保全する。
+pub(in crate::storage) fn checked_record_attempts(
+    conn: &Connection,
+    sources: &[i64],
+    deadline: Instant,
+) -> Result<Vec<CheckedRecordAttempt>> {
+    if source_registry::schema_version(conn)? < RECORD_RETRY_SCHEMA_VERSION {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
+                a.record_id,a.attempts,a.last_at,a.next_at,a.reason,
+                unixepoch(a.last_at,'unixepoch') IS a.last_at,
+                l.source_generation IS NOT NULL,
+                a.next_at IS NULL OR a.next_at<=unixepoch('9999-12-31T23:59:59Z')+?1
+         FROM replication_record_attempts a
+         LEFT JOIN replication_listings l USING(source_generation,profile,knowledge,genesis,scope,mode)
+         ORDER BY a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,a.record_id",
+    )?;
+    let mut rows = stmt.query([retry::ABANDONED_ATTEMPT_SECONDS])?;
+    let mut checked = Vec::new();
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline || checked.len() >= MAX_RETAINED_IDS {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let key = scope_key(row, sources)?;
+        let attempt = CheckedRecordAttempt {
+            source_generation: key.source_generation,
+            selection: key.selection,
+            record: row.get(6)?,
+            attempts: row.get(7)?,
+            last: row.get(8)?,
+            next: row.get(9)?,
+            reason: row.get(10)?,
+        };
+        if !row.get::<_, bool>(11)?
+            || !row.get::<_, bool>(12)?
+            || !row.get::<_, bool>(13)?
+            || !retry::valid_saved_attempt(
+                attempt.attempts,
+                attempt.last,
+                attempt.next,
+                &attempt.reason,
+            )
+        {
+            return Err(StorageError::Corrupt);
+        }
+        checked.push(attempt);
+    }
+    Ok(checked)
+}
+
 // 時計逆行だけでは過去の照合結果を不正としない。保存形式と成功の根拠を確認する。
 fn checked_observations(conn: &Connection, sources: &[i64], deadline: Instant) -> Result<()> {
     let mut stmt = conn.prepare(
@@ -565,6 +628,7 @@ impl CheckedScheduleAttempt {
         remaining: &mut usize,
     ) -> Result<()> {
         let phase = &self.phase;
+        let delay = self.next_attempt - self.last_clock;
         if phase.parent_index.is_none() && (phase.parent_blocked || phase.parent_owned.is_some())
             || phase.payload_index.is_none()
                 && (phase.payload_blocked || phase.payload_attempts != 0)
@@ -574,6 +638,12 @@ impl CheckedScheduleAttempt {
             return Err(StorageError::Corrupt);
         }
         if phase.parent_index.is_none() && phase.payload_index.is_none() && !phase.evaluation {
+            if self.record_snapshot.is_some()
+                && self.outcome == "running"
+                && !schedule::valid_step_delay(delay)
+            {
+                return Err(StorageError::Corrupt);
+            }
             return Ok(());
         }
         if self.record_snapshot.is_none() {
@@ -595,6 +665,8 @@ impl CheckedScheduleAttempt {
                 || self.outcome == "complete"
                     && (index != 0 || phase.parent_blocked || phase.parent_owned.is_some())
                 || self.outcome == "running" && phase.parent_owned.is_none()
+                || (self.outcome != "partial" || phase.parent_owned.is_none())
+                    && !schedule::valid_step_delay(delay)
             {
                 return Err(StorageError::Corrupt);
             }
@@ -606,15 +678,15 @@ impl CheckedScheduleAttempt {
                 || phase.payload_attempts != 0
                     && (!is_revision(index)
                         || !matches!(self.outcome.as_str(), "running" | "partial")
-                        || !schedule::valid_payload_attempt_delay(
-                            phase.payload_attempts,
-                            self.next_attempt - self.last_clock,
-                        ))
+                        || !schedule::valid_payload_attempt_delay(phase.payload_attempts, delay))
             {
                 return Err(StorageError::Corrupt);
             }
         }
-        if phase.evaluation && !matches!(self.outcome.as_str(), "running" | "complete") {
+        if phase.evaluation
+            && (!matches!(self.outcome.as_str(), "running" | "complete")
+                || !schedule::valid_step_delay(delay))
+        {
             return Err(StorageError::Corrupt);
         }
         // 実行側は全掲載Recordを保持してから親探索へ移る。一次データの
