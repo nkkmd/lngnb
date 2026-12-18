@@ -566,7 +566,8 @@ impl CheckedScheduleAttempt {
     ) -> Result<()> {
         let phase = &self.phase;
         if phase.parent_index.is_none() && (phase.parent_blocked || phase.parent_owned.is_some())
-            || phase.payload_index.is_none() && (phase.payload_blocked || phase.payload_attempts != 0)
+            || phase.payload_index.is_none()
+                && (phase.payload_blocked || phase.payload_attempts != 0)
             || phase.parent_index.is_some() && (phase.payload_index.is_some() || phase.evaluation)
             || phase.payload_index.is_some() && key.selection.mode != listing::Mode::WithPayloads
         {

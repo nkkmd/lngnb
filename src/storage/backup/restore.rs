@@ -1785,8 +1785,10 @@ mod tests {
             let destination = temp.root.join("restore");
             prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             let mut conn = Connection::open(destination.join(DB)).unwrap();
-            conn.execute_batch(&format!("UPDATE replication_schedule_attempts SET {position}"))
-                .unwrap();
+            conn.execute_batch(&format!(
+                "UPDATE replication_schedule_attempts SET {position}"
+            ))
+            .unwrap();
             let sources: Vec<i64> = conn
                 .prepare("SELECT generation FROM replication_sources")
                 .unwrap()
@@ -1820,17 +1822,37 @@ mod tests {
         for (mode, name, damage) in [
             (Mode::Metadata, "orphan-parent", "parent_blocked=1"),
             (Mode::Metadata, "orphan-payload", "payload_attempts=1"),
-            (Mode::Metadata, "no-snapshot", "parent_index=0,record_snapshot=NULL"),
-            (Mode::Metadata, "parent-overrun", "parent_index=3,outcome='partial'"),
-            (Mode::Metadata, "owned-at-end", "parent_index=2,parent_owned=1,outcome='running'"),
+            (
+                Mode::Metadata,
+                "no-snapshot",
+                "parent_index=0,record_snapshot=NULL",
+            ),
+            (
+                Mode::Metadata,
+                "parent-overrun",
+                "parent_index=3,outcome='partial'",
+            ),
+            (
+                Mode::Metadata,
+                "owned-at-end",
+                "parent_index=2,parent_owned=1,outcome='running'",
+            ),
             (Mode::Metadata, "metadata-payload", "payload_index=0"),
-            (Mode::WithPayloads, "overlapping", "parent_index=0,payload_index=0"),
+            (
+                Mode::WithPayloads,
+                "overlapping",
+                "parent_index=0,payload_index=0",
+            ),
             (
                 Mode::WithPayloads,
                 "retry-delay",
                 "payload_index=0,payload_attempts=2,outcome='partial'",
             ),
-            (Mode::WithPayloads, "early-evaluation", "payload_index=1,evaluation=1"),
+            (
+                Mode::WithPayloads,
+                "early-evaluation",
+                "payload_index=1,evaluation=1",
+            ),
             (
                 Mode::WithPayloads,
                 "retry-at-end",
@@ -1856,8 +1878,10 @@ mod tests {
                 )
                 .unwrap();
             }
-            conn.execute_batch(&format!("UPDATE replication_schedule_attempts SET {damage}"))
-                .unwrap();
+            conn.execute_batch(&format!(
+                "UPDATE replication_schedule_attempts SET {damage}"
+            ))
+            .unwrap();
             let original = stored_identity(&conn);
             assert!(
                 matches!(
