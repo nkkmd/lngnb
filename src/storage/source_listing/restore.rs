@@ -247,6 +247,144 @@ fn checked_observations(conn: &Connection, sources: &[i64], deadline: Instant) -
     Ok(())
 }
 
+type PublicScope = (i64, [u8; 32], [u8; 32], String, String);
+
+#[derive(Default, PartialEq, Eq)]
+pub(in crate::storage) struct CheckedPublicObservations {
+    pub generations: Vec<i64>,
+    references: Vec<(i64, [u8; 32])>,
+    scopes: Vec<PublicScope>,
+}
+
+/// 旧監査形式はKnowledge単位の許可・取消しだけを記録する。
+/// 個々のscopeやsource_refの真正性ではなく、保存形式と履歴の件数を照合する。
+pub(in crate::storage) fn checked_public_observations(
+    conn: &Connection,
+    sources: &[i64],
+    deadline: Instant,
+) -> Result<CheckedPublicObservations> {
+    let mut checked = CheckedPublicObservations::default();
+    if source_registry::schema_version(conn)? < SCHEMA_VERSION {
+        return Ok(checked);
+    }
+    let namespace = publication_history::namespace_condition(conn)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT h.generation,h.target,h.reason,
+                ({namespace}) AND h.old_state='clean' AND h.new_state='clean'
+                AND h.rules='lngnb-validation-1'
+                AND strftime('%Y-%m-%dT%H:%M:%fZ',h.at,'+0 seconds') IS h.at
+         FROM history h JOIN storage_state s ON s.singleton=1
+         WHERE h.reason GLOB 'source_freshness_*' ORDER BY h.generation"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut active = std::collections::BTreeMap::<[u8; 32], usize>::new();
+    let mut grants = 0;
+    let mut total = 0;
+    let mut last_grant = 0;
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline
+            || checked.generations.len() as u64 >= Limits::default().scan_records
+        {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let generation: i64 = row.get(0)?;
+        let knowledge: [u8; 32] = row.get(1)?;
+        let reason: String = row.get(2)?;
+        if !row.get::<_, bool>(3)? || generation <= 0 {
+            return Err(StorageError::Corrupt);
+        }
+        match reason.as_str() {
+            "source_freshness_disclosed" => {
+                *active.entry(knowledge).or_default() += 1;
+                grants += 1;
+                total += 1;
+                last_grant = generation;
+                if total > MAX_LISTINGS as usize {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+            "source_freshness_withdrawn" => {
+                let count = active.get_mut(&knowledge).ok_or(StorageError::Corrupt)?;
+                *count -= 1;
+                total -= 1;
+                if *count == 0 {
+                    active.remove(&knowledge);
+                }
+            }
+            _ => return Err(StorageError::Corrupt),
+        }
+        checked.generations.push(generation);
+    }
+    drop(rows);
+    drop(stmt);
+
+    let mut stmt = conn.prepare(
+        "SELECT source_generation,source_ref FROM replication_public_sources ORDER BY source_generation",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut references = HashSet::new();
+    let mut ids = HashSet::new();
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let source: i64 = row.get(0)?;
+        let source_ref: [u8; 32] = row.get(1)?;
+        if !sources.contains(&source)
+            || source >= last_grant
+            || checked.references.len() >= grants
+            || !references.insert(source)
+            || !ids.insert(source_ref)
+        {
+            return Err(StorageError::Corrupt);
+        }
+        checked.references.push((source, source_ref));
+    }
+    drop(rows);
+    drop(stmt);
+
+    let mut stmt = conn.prepare(
+        "SELECT source_generation,profile,knowledge,genesis,scope,mode
+         FROM replication_public_scopes ORDER BY knowledge,genesis,scope,source_generation,mode",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut per_scope = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline || checked.scopes.len() >= MAX_LISTINGS as usize {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let key = scope_key(row, sources)?;
+        if !references.contains(&key.source_generation) {
+            return Err(StorageError::Corrupt);
+        }
+        let knowledge = key.selection.knowledge.bytes;
+        let genesis = key.selection.genesis.bytes;
+        let count = active.get_mut(&knowledge).ok_or(StorageError::Corrupt)?;
+        *count -= 1;
+        if *count == 0 {
+            active.remove(&knowledge);
+        }
+        let scoped = per_scope
+            .entry((knowledge, genesis, key.scope))
+            .or_insert(0);
+        *scoped += 1;
+        if *scoped > public_observation::MAX_DISCLOSED_PER_SCOPE {
+            return Err(StorageError::Corrupt);
+        }
+        checked.scopes.push((
+            key.source_generation,
+            knowledge,
+            genesis,
+            key.scope.to_string(),
+            key.mode.to_string(),
+        ));
+    }
+    if !active.is_empty() {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(checked)
+}
+
 /// 確定一覧は期限に関係なく検査し、未完了一覧の再利用不能な行だけを返す。
 /// 親探索・再試行の根拠と保存済み一覧観測も確認する。
 pub(in crate::storage) fn checked_restore_listings(

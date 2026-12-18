@@ -182,6 +182,10 @@ fn mark_restore_for_review(
         source_listing::checked_schedule_generations(&tx, &source_generations, deadline)
     })?;
     policies.extend_from_slice(&schedule_generations);
+    let public_observations = sql_inspection::run(&tx, sql_budget, || {
+        source_listing::checked_public_observations(&tx, &source_generations, deadline)
+    })?;
+    policies.extend_from_slice(&public_observations.generations);
     let discarded_progress = sql_inspection::run(&tx, sql_budget, || {
         source_listing::checked_restore_listings(
             &tx,
@@ -229,6 +233,12 @@ fn mark_restore_for_review(
         source_listing::checked_schedule_generations(&tx, &inherited_sources, deadline)
     })?;
     if inherited_schedules != schedule_generations {
+        return Err(StorageError::Corrupt);
+    }
+    let inherited_observations = sql_inspection::run(&tx, budget, || {
+        source_listing::checked_public_observations(&tx, &inherited_sources, deadline)
+    })?;
+    if inherited_observations != public_observations {
         return Err(StorageError::Corrupt);
     }
     check_time(deadline)?;
@@ -874,6 +884,20 @@ mod tests {
                 .unwrap(),
                 Some(true)
             );
+            // 取消し後も同期元の不透明IDと許可・取消し履歴は残る。
+            let second = SourceName::parse("second").unwrap();
+            for allowed in [true, false] {
+                assert_eq!(
+                    RecordStore::set_source_freshness_disclosure(
+                        &temp.data(),
+                        &second,
+                        selection,
+                        allowed,
+                    )
+                    .unwrap(),
+                    Some(true)
+                );
+            }
             conn.execute_batch(
                 "INSERT INTO replication_listings
                  SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
@@ -947,10 +971,20 @@ mod tests {
             assert_eq!(table_count(&original, table), 1, "{table}");
             assert_eq!(table_count(&conn, table), 0, "{table}");
         }
-        assert_eq!(table_count(&conn, "replication_public_sources"), 1);
+        assert_eq!(table_count(&conn, "replication_public_sources"), 2);
         assert_eq!(table_count(&conn, "replication_public_scopes"), 1);
         assert_eq!(public_source_scope(&conn), public_source_scope(&original));
         assert_eq!(public_source_scope(&conn).4, "with_payloads");
+        let inherited: usize = conn
+            .query_row(
+                "SELECT count(*) FROM restored_publication_history p
+                 JOIN history h ON h.generation=p.policy_generation
+                 WHERE h.reason GLOB 'source_freshness_*'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(inherited, 3);
         for (table, count) in [
             ("replication_listings", 2),
             ("replication_parent_frontier", 3),
@@ -961,6 +995,71 @@ mod tests {
         }
         assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
         assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_rejects_inconsistent_public_observation_permissions() {
+        let temp = Temp::new();
+        let source = backup_with_coverage(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, damage) in [
+            (
+                "profile",
+                "UPDATE replication_public_scopes SET profile='other'",
+            ),
+            (
+                "knowledge",
+                "UPDATE replication_public_scopes SET knowledge=zeroblob(32)",
+            ),
+            ("missing-scope", "DELETE FROM replication_public_scopes"),
+            (
+                "extra-scope",
+                "INSERT INTO replication_public_scopes
+                 SELECT source_generation,profile,knowledge,genesis,scope,'metadata'
+                 FROM replication_public_scopes",
+            ),
+            (
+                "missing-grant",
+                "DELETE FROM history WHERE reason='source_freshness_disclosed'",
+            ),
+            (
+                "audit-state",
+                "UPDATE history SET old_state='running' WHERE reason='source_freshness_withdrawn'",
+            ),
+            (
+                "audit-time",
+                "UPDATE history SET at='invalid' WHERE reason='source_freshness_withdrawn'",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            // 外部キーを無効化せず、派生集計を先に試験用コピーから除く。
+            // 許可と監査の不一致そのものを復元検査に渡す。
+            conn.execute_batch(
+                "DELETE FROM replication_public_payload_missing;
+                 DELETE FROM replication_public_record_queue;
+                 DELETE FROM replication_public_payload_steps;
+                 DELETE FROM replication_public_record_steps;",
+            )
+            .unwrap();
+            conn.execute_batch(damage)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let violations: usize = conn
+                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(violations, 0, "{name}");
+            let original = stored_identity(&conn);
+            let result =
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME);
+            assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+            assert_eq!(stored_identity(&conn), original);
+            assert_eq!(table_count(&conn, "replication_record_attempts"), 2);
+            assert!(!destination.join("lock").exists());
+        }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
