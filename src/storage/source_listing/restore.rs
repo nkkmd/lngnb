@@ -540,9 +540,98 @@ pub(in crate::storage) struct CheckedScheduleAttempt {
     next_attempt: i64,
     outcome: String,
     record_snapshot: Option<String>,
+    phase: CheckedSchedulePhase,
 }
 
-/// 設定監査と確定一覧の検査後に、定期試行の時刻・結果・取得snapshotを照合する。
+#[derive(PartialEq, Eq)]
+struct CheckedSchedulePhase {
+    parent_index: Option<usize>,
+    parent_blocked: bool,
+    parent_owned: Option<bool>,
+    payload_index: Option<usize>,
+    payload_blocked: bool,
+    payload_attempts: usize,
+    evaluation: bool,
+}
+
+impl CheckedScheduleAttempt {
+    // 進行位置を裏付ける構造と現在の掲載Recordの保持だけを確認する。
+    // 回収済みの親探索台帳や過去の本文取得成功を推測で補完しない。
+    fn check_phase(
+        &self,
+        conn: &Connection,
+        key: &ScopeKey,
+        deadline: Instant,
+        remaining: &mut usize,
+    ) -> Result<()> {
+        let phase = &self.phase;
+        if phase.parent_index.is_none() && (phase.parent_blocked || phase.parent_owned.is_some())
+            || phase.payload_index.is_none() && (phase.payload_blocked || phase.payload_attempts != 0)
+            || phase.parent_index.is_some() && (phase.payload_index.is_some() || phase.evaluation)
+            || phase.payload_index.is_some() && key.selection.mode != listing::Mode::WithPayloads
+        {
+            return Err(StorageError::Corrupt);
+        }
+        if phase.parent_index.is_none() && phase.payload_index.is_none() && !phase.evaluation {
+            return Ok(());
+        }
+        if self.record_snapshot.is_none() {
+            return Err(StorageError::Corrupt);
+        }
+        let ids = complete_listing_ids(conn, key)?.ok_or(StorageError::Corrupt)?;
+        *remaining = remaining
+            .checked_sub(ids.len())
+            .ok_or(StorageError::BudgetExceeded)?;
+        let len = ids.len();
+        let is_revision = |index: usize| {
+            ids.get(index)
+                .is_some_and(|id| *id != key.selection.genesis.bytes)
+        };
+        if let Some(index) = phase.parent_index {
+            if index > len
+                || phase.parent_blocked && index == 0
+                || phase.parent_owned.is_some() && !is_revision(index)
+                || self.outcome == "complete"
+                    && (index != 0 || phase.parent_blocked || phase.parent_owned.is_some())
+                || self.outcome == "running" && phase.parent_owned.is_none()
+            {
+                return Err(StorageError::Corrupt);
+            }
+        }
+        if let Some(index) = phase.payload_index {
+            if index > len
+                || phase.payload_blocked && index == 0
+                || phase.evaluation && (index != len || phase.payload_attempts != 0)
+                || phase.payload_attempts != 0
+                    && (!is_revision(index)
+                        || !matches!(self.outcome.as_str(), "running" | "partial")
+                        || !schedule::valid_payload_attempt_delay(
+                            phase.payload_attempts,
+                            self.next_attempt - self.last_clock,
+                        ))
+            {
+                return Err(StorageError::Corrupt);
+            }
+        }
+        if phase.evaluation && !matches!(self.outcome.as_str(), "running" | "complete") {
+            return Err(StorageError::Corrupt);
+        }
+        // 実行側は全掲載Recordを保持してから親探索へ移る。一次データの
+        // 正規性は復元の既存保護検査で確認し、ここでは存在だけを確認する。
+        let mut present = conn.prepare("SELECT EXISTS(SELECT 1 FROM records WHERE id=?1)")?;
+        for id in ids {
+            if Instant::now() >= deadline {
+                return Err(StorageError::BudgetExceeded);
+            }
+            if !present.query_row([&id], |row| row.get::<_, bool>(0))? {
+                return Err(StorageError::Corrupt);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 設定監査と確定一覧の検査後に、定期試行の時刻・結果・取得snapshot・段階を照合する。
 /// 時計逆行で時刻を更新せず、旧schemaには存在しないsnapshotを補完しない。
 pub(in crate::storage) fn checked_schedule_attempts(
     conn: &Connection,
@@ -558,11 +647,27 @@ pub(in crate::storage) fn checked_schedule_attempts(
     } else {
         "NULL"
     };
+    let parent = if version >= SOURCE_PARENT_PHASE_SCHEMA_VERSION {
+        "a.parent_index,a.parent_blocked,a.parent_owned"
+    } else {
+        "NULL,0,NULL"
+    };
+    let payload = if version >= SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION {
+        "a.payload_index,a.payload_blocked,a.payload_attempts"
+    } else {
+        "NULL,0,0"
+    };
+    let evaluation = if version >= SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+        "a.evaluation"
+    } else {
+        "0"
+    };
     let mut stmt = conn.prepare(&format!(
         "SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
                 a.last_clock,a.next_attempt,a.outcome,{snapshot},
                 unixepoch(s.configured_at),s.interval_seconds,l.snapshot,
-                unixepoch(a.last_clock,'unixepoch') IS a.last_clock
+                unixepoch(a.last_clock,'unixepoch') IS a.last_clock,
+                {parent},{payload},{evaluation}
          FROM replication_schedule_attempts a
          LEFT JOIN replication_schedules s USING(source_generation,profile,knowledge,genesis,scope,mode)
          LEFT JOIN replication_listings l USING(source_generation,profile,knowledge,genesis,scope,mode)
@@ -570,6 +675,7 @@ pub(in crate::storage) fn checked_schedule_attempts(
     ))?;
     let mut rows = stmt.query([])?;
     let mut checked = Vec::new();
+    let mut remaining = MAX_RETAINED_IDS;
     while let Some(row) = rows.next()? {
         if Instant::now() >= deadline || checked.len() >= MAX_LISTINGS as usize {
             return Err(StorageError::BudgetExceeded);
@@ -599,14 +705,25 @@ pub(in crate::storage) fn checked_schedule_attempts(
         {
             return Err(StorageError::Corrupt);
         }
-        checked.push(CheckedScheduleAttempt {
+        let attempt = CheckedScheduleAttempt {
             source_generation: key.source_generation,
             selection: key.selection,
             last_clock,
             next_attempt,
             outcome,
             record_snapshot,
-        });
+            phase: CheckedSchedulePhase {
+                parent_index: row.get(14)?,
+                parent_blocked: row.get(15)?,
+                parent_owned: row.get(16)?,
+                payload_index: row.get(17)?,
+                payload_blocked: row.get(18)?,
+                payload_attempts: row.get(19)?,
+                evaluation: row.get(20)?,
+            },
+        };
+        attempt.check_phase(conn, &key, deadline, &mut remaining)?;
+        checked.push(attempt);
     }
     Ok(checked)
 }

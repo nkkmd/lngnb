@@ -157,6 +157,14 @@ pub(in crate::storage) fn valid_attempt_delay(
     }
 }
 
+// 保存済みの試行回数は通信開始時に増やすため、対応する待機を照合する。
+pub(in crate::storage) fn valid_payload_attempt_delay(attempts: usize, delay: i64) -> bool {
+    attempts
+        .checked_sub(1)
+        .and_then(|index| PAYLOAD_RETRY_DELAYS.get(index))
+        .is_some_and(|expected| *expected == delay)
+}
+
 pub enum ScheduledListingOutcome {
     Disabled,
     NotDue { next_attempt: i64 },

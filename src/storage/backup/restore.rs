@@ -1582,10 +1582,31 @@ mod tests {
     }
 
     fn backup_with_schedule_attempt(temp: &Temp, version: i64) -> std::path::PathBuf {
+        backup_with_schedule_attempt_mode(
+            temp,
+            version,
+            crate::replication::listing::Mode::Metadata,
+        )
+    }
+
+    fn backup_with_schedule_attempt_mode(
+        temp: &Temp,
+        version: i64,
+        mode: crate::replication::listing::Mode,
+    ) -> std::path::PathBuf {
         use crate::replication::listing::{Mode, Scope, Selection};
         use std::num::NonZeroU32;
         let genesis = crate::storage::tests::fixture();
         backup_with_fetch_progress_and(temp, |conn| {
+            if mode == Mode::WithPayloads {
+                conn.execute_batch(
+                    "INSERT INTO replication_listings
+                     SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                            snapshot,expires_at,observed_at,record_ids FROM replication_listings
+                     WHERE mode='metadata'",
+                )
+                .unwrap();
+            }
             let selection = Selection {
                 knowledge: Id {
                     kind: Kind::Knowledge,
@@ -1593,7 +1614,7 @@ mod tests {
                 },
                 genesis: genesis.id(),
                 scope: Scope::Public,
-                mode: Mode::Metadata,
+                mode,
             };
             assert!(
                 RecordStore::set_source_schedule(
@@ -1619,7 +1640,8 @@ mod tests {
             if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
                 conn.execute_batch(
                     "UPDATE replication_schedule_attempts
-                     SET record_snapshot=(SELECT snapshot FROM replication_listings),
+                     SET record_snapshot=(SELECT snapshot FROM replication_listings
+                                          WHERE mode=replication_schedule_attempts.mode),
                          next_attempt=last_clock+5,outcome='complete'",
                 )
                 .unwrap();
@@ -1720,6 +1742,134 @@ mod tests {
             assert!(!destination.join("lock").exists());
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_preserves_schedule_phase_positions() {
+        use crate::replication::listing::Mode;
+        for (version, mode, position) in [
+            (
+                SOURCE_PARENT_PHASE_SCHEMA_VERSION,
+                Mode::Metadata,
+                "parent_index=0,parent_owned=1,outcome='running'",
+            ),
+            (
+                SOURCE_PARENT_PHASE_SCHEMA_VERSION,
+                Mode::Metadata,
+                "parent_index=2,parent_blocked=1,outcome='partial'",
+            ),
+            (
+                SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION,
+                Mode::WithPayloads,
+                "payload_index=0,payload_attempts=2,outcome='partial',next_attempt=last_clock+30",
+            ),
+            (
+                SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+                Mode::WithPayloads,
+                "payload_index=0,outcome='running',next_attempt=last_clock+120",
+            ),
+            (
+                SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+                Mode::Metadata,
+                "evaluation=1",
+            ),
+            (
+                SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+                Mode::WithPayloads,
+                "payload_index=2,evaluation=1",
+            ),
+        ] {
+            let temp = Temp::new();
+            let source = backup_with_schedule_attempt_mode(&temp, version, mode);
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let destination = temp.root.join("restore");
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(&format!("UPDATE replication_schedule_attempts SET {position}"))
+                .unwrap();
+            let sources: Vec<i64> = conn
+                .prepare("SELECT generation FROM replication_sources")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let before = source_listing::checked_schedule_attempts(
+                &conn,
+                &sources,
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap();
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME).unwrap();
+            let after = source_listing::checked_schedule_attempts(
+                &conn,
+                &sources,
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap();
+            assert!(before == after, "{position}");
+            assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+            assert!(!destination.join("lock").exists());
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
+    fn restore_rejects_invalid_schedule_phase_before_identity_change() {
+        use crate::replication::listing::Mode;
+        for (mode, name, damage) in [
+            (Mode::Metadata, "orphan-parent", "parent_blocked=1"),
+            (Mode::Metadata, "orphan-payload", "payload_attempts=1"),
+            (Mode::Metadata, "no-snapshot", "parent_index=0,record_snapshot=NULL"),
+            (Mode::Metadata, "parent-overrun", "parent_index=3,outcome='partial'"),
+            (Mode::Metadata, "owned-at-end", "parent_index=2,parent_owned=1,outcome='running'"),
+            (Mode::Metadata, "metadata-payload", "payload_index=0"),
+            (Mode::WithPayloads, "overlapping", "parent_index=0,payload_index=0"),
+            (
+                Mode::WithPayloads,
+                "retry-delay",
+                "payload_index=0,payload_attempts=2,outcome='partial'",
+            ),
+            (Mode::WithPayloads, "early-evaluation", "payload_index=1,evaluation=1"),
+            (
+                Mode::WithPayloads,
+                "retry-at-end",
+                "payload_index=2,payload_attempts=1,outcome='running'",
+            ),
+            (Mode::WithPayloads, "missing-record", "payload_index=0"),
+        ] {
+            let temp = Temp::new();
+            let source = backup_with_schedule_attempt_mode(
+                &temp,
+                SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+                mode,
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            if name == "missing-record" {
+                conn.execute_batch(
+                    "UPDATE replication_listings SET record_ids=zeroblob(32) WHERE mode='with_payloads';
+                     UPDATE replication_schedule_attempts SET record_snapshot=(SELECT snapshot
+                         FROM replication_listings WHERE mode='with_payloads')",
+                )
+                .unwrap();
+            }
+            conn.execute_batch(&format!("UPDATE replication_schedule_attempts SET {damage}"))
+                .unwrap();
+            let original = stored_identity(&conn);
+            assert!(
+                matches!(
+                    mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+                    Err(StorageError::Corrupt)
+                ),
+                "{name}"
+            );
+            assert_eq!(stored_identity(&conn), original);
+            assert!(!destination.join("lock").exists());
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
     }
 
     fn backup_with_admin_config(temp: &Temp) -> (std::path::PathBuf, AdminConfig, i64) {
