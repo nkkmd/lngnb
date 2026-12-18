@@ -364,7 +364,9 @@ pub(in crate::storage) fn checked_public_observations(
         if *count == 0 {
             active.remove(&knowledge);
         }
-        let scoped = per_scope.entry((knowledge, genesis, key.scope)).or_insert(0);
+        let scoped = per_scope
+            .entry((knowledge, genesis, key.scope))
+            .or_insert(0);
         *scoped += 1;
         if *scoped > public_observation::MAX_DISCLOSED_PER_SCOPE {
             return Err(StorageError::Corrupt);
