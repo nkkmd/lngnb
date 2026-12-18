@@ -214,8 +214,41 @@ fn checked_attempt_targets(
     Err(StorageError::Corrupt)
 }
 
+// 時計逆行だけでは過去の照合結果を不正としない。保存形式と成功の根拠を確認する。
+fn checked_observations(conn: &Connection, sources: &[i64], deadline: Instant) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT o.source_generation,o.profile,o.knowledge,o.genesis,o.scope,o.mode,
+                o.last_attempt_at,o.clock_floor,o.result,o.reason,l.source_generation IS NOT NULL
+         FROM replication_listing_observations o
+         LEFT JOIN replication_listings l USING(source_generation,profile,knowledge,genesis,scope,mode)",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline || count >= MAX_LISTINGS {
+            return Err(StorageError::BudgetExceeded);
+        }
+        count += 1;
+        scope_key(row, sources)?;
+        let attempted: String = row.get(6)?;
+        let floor: String = row.get(7)?;
+        let result: String = row.get(8)?;
+        let reason: Option<String> = row.get(9)?;
+        let has_listing: bool = row.get(10)?;
+        if !listing::valid_expiry(&attempted)
+            || !listing::valid_expiry(&floor)
+            || floor < attempted
+            || !observation::valid_saved_result(&result, reason.as_deref())
+            || result == "success" && !has_listing
+        {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    Ok(())
+}
+
 /// 確定一覧は期限に関係なく検査し、未完了一覧の再利用不能な行だけを返す。
-/// 親探索・再試行の根拠も確認する。集計・観測の全体照合は別段階で行う。
+/// 親探索・再試行の根拠と保存済み一覧観測も確認する。
 pub(in crate::storage) fn checked_restore_listings(
     conn: &Connection,
     sources: &[i64],
@@ -260,6 +293,9 @@ pub(in crate::storage) fn checked_restore_listings(
         if version >= RECORD_RETRY_SCHEMA_VERSION {
             checked_attempt_targets(conn, &key, &ids, &mut budget)?;
         }
+    }
+    if version >= LISTING_OBSERVATION_SCHEMA_VERSION {
+        checked_observations(conn, sources, deadline)?;
     }
     if version < LISTING_PROGRESS_SCHEMA_VERSION {
         return Ok(Vec::new());
@@ -306,11 +342,24 @@ pub(in crate::storage) fn checked_restore_listings(
         } else {
             None
         };
-        let clock_uncertain = floor.is_some_and(|t| !listing::valid_expiry(&t) || now < t);
+        let observed: Option<String> = conn
+            .query_row(
+                "SELECT observed_at FROM replication_listings
+                 WHERE source_generation=?1 AND profile=?2 AND knowledge=?3
+                   AND genesis=?4 AND scope=?5 AND mode=?6",
+                key.params(),
+                |row| row.get(0),
+            )
+            .optional()?;
+        let clock_uncertain = [floor, observed]
+            .into_iter()
+            .flatten()
+            .any(|t| !listing::valid_expiry(&t) || now < t || backup_created_at < t.as_str());
         if !listing::valid_expiry(&now)
             || !listing::valid_expiry(backup_created_at)
             || now.as_str() < backup_created_at
             || now < saved.started_at
+            || backup_created_at < saved.started_at.as_str()
             || now >= saved.position.expiry
             || clock_uncertain
             || saved.ids.len() >= MAX_RETAINED_IDS
