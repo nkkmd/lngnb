@@ -974,7 +974,8 @@ mod tests {
         let original = open_readonly_database(&source);
         let destination = temp.root.join("restore");
         let report =
-            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
         assert!(report.legacy_public_observations.is_empty());
         let conn = open_readonly_database(&destination);
         for table in RESTORE_COVERAGE_TABLES {
@@ -1103,13 +1104,8 @@ mod tests {
                 ..selection
             };
             assert_eq!(
-                RecordStore::set_source_freshness_disclosure(
-                    &temp.data(),
-                    &first,
-                    detailed,
-                    true,
-                )
-                .unwrap(),
+                RecordStore::set_source_freshness_disclosure(&temp.data(), &first, detailed, true,)
+                    .unwrap(),
                 Some(true)
             );
         })
@@ -1127,7 +1123,8 @@ mod tests {
             .unwrap();
         let destination = temp.root.join("legacy-review");
         let report =
-            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
         assert_eq!(
             report.legacy_public_observations,
             vec![LegacyPublicObservationReview {
