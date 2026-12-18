@@ -113,7 +113,10 @@ pub(in crate::storage) fn prepare_attempt_schema_for_test(
         (SOURCE_RECORD_PHASE_SCHEMA_VERSION, RECORD_PHASE_SCHEMA),
         (SOURCE_PARENT_PHASE_SCHEMA_VERSION, PARENT_PHASE_SCHEMA),
         (SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION, PAYLOAD_PHASE_SCHEMA),
-        (SOURCE_EVALUATION_PHASE_SCHEMA_VERSION, EVALUATION_PHASE_SCHEMA),
+        (
+            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+            EVALUATION_PHASE_SCHEMA,
+        ),
     ] {
         if target >= version {
             tx.execute_batch(schema)?;
