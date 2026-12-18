@@ -4,7 +4,7 @@ use super::*;
 use std::collections::HashMap;
 
 const MAX_ATTEMPTS: u32 = 4;
-const ABANDONED_ATTEMPT_SECONDS: i64 = 180;
+pub(super) const ABANDONED_ATTEMPT_SECONDS: i64 = 180;
 
 pub(in crate::storage) const RETRY_SCHEMA: &str = "
 CREATE TABLE replication_record_attempts (
@@ -154,6 +154,54 @@ pub(super) fn start(
     Ok(attempts)
 }
 
+fn retryable_http(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+// 完了時の時計は保存していない。逆行時にはlastへ丸めるため、通信失敗の
+// 待機を開始時刻との差から再現しない。中断待機と理由ごとの再試行可否は照合できる。
+pub(super) fn valid_saved_attempt(count: u32, last: i64, next: Option<i64>, reason: &str) -> bool {
+    if !(1..=MAX_ATTEMPTS).contains(&count)
+        || last < 0
+        || next.is_some_and(|at| at < last || count == MAX_ATTEMPTS)
+    {
+        return false;
+    }
+    if reason == "in_progress" {
+        return next
+            == (count < MAX_ATTEMPTS).then(|| last.saturating_add(ABANDONED_ATTEMPT_SECONDS));
+    }
+    let retryable = if let Some(code) = reason.strip_prefix("http_") {
+        let Ok(status) = code.parse::<u16>() else {
+            return false;
+        };
+        if status > 999 || status == 200 || code != status.to_string() {
+            return false;
+        }
+        retryable_http(status)
+    } else {
+        match reason {
+            "transport" => true,
+            "policy_limit"
+            | "incompatible"
+            | "malformed_response"
+            | "scope_mismatch"
+            | "storage_budget"
+            | "storage_capacity"
+            | "invalid_format"
+            | "invalid_id"
+            | "record_id_mismatch"
+            | "invalid_signature"
+            | "unsupported_profile"
+            | "unsupported_kind"
+            | "genesis_mismatch"
+            | "wrong_publisher" => false,
+            _ => return false,
+        }
+    };
+    next.is_some() == (retryable && count < MAX_ATTEMPTS)
+}
+
 pub(super) fn fail(
     conn: &Connection,
     key: &ScopeKey,
@@ -165,7 +213,7 @@ pub(super) fn fail(
         remote_record::Error::Remote(info::Error::Transport(_)) => ("transport".to_owned(), true),
         remote_record::Error::Remote(info::Error::HttpStatus(status)) => (
             format!("http_{status}"),
-            matches!(*status, 408 | 429 | 500..=599),
+            retryable_http(*status),
         ),
         remote_record::Error::Remote(info::Error::PolicyLimit) => {
             ("policy_limit".to_owned(), false)
