@@ -1035,12 +1035,29 @@ mod tests {
             let destination = temp.root.join(name);
             prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             let mut conn = Connection::open(destination.join(DB)).unwrap();
-            conn.execute_batch(damage).unwrap();
+            // 外部キーを無効化せず、派生集計を先に試験用コピーから除く。
+            // 許可と監査の不一致そのものを復元検査に渡す。
+            conn.execute_batch(
+                "DELETE FROM replication_public_payload_missing;
+                 DELETE FROM replication_public_record_queue;
+                 DELETE FROM replication_public_payload_steps;
+                 DELETE FROM replication_public_record_steps;",
+            )
+            .unwrap();
+            conn.execute_batch(damage)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let violations: usize = conn
+                .query_row(
+                    "SELECT count(*) FROM pragma_foreign_key_check",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(violations, 0, "{name}");
             let original = stored_identity(&conn);
-            assert!(matches!(
-                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
-                Err(StorageError::Corrupt)
-            ));
+            let result =
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME);
+            assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
             assert_eq!(stored_identity(&conn), original);
             assert_eq!(table_count(&conn, "replication_record_attempts"), 2);
             assert!(!destination.join("lock").exists());
