@@ -219,6 +219,14 @@ fn mark_restore_for_review(
     let record_attempts = sql_inspection::run(&tx, sql_budget, || {
         source_listing::checked_record_attempts(&tx, &source_generations, deadline)
     })?;
+    let schedule_attempts = sql_inspection::run(&tx, sql_budget, || {
+        source_listing::checked_schedule_attempts(
+            &tx,
+            &source_generations,
+            &listings.unconfirmed,
+            deadline,
+        )
+    })?;
     // 候補だけを保存する。未照合の関連台帳を含むため復元成功にはしない。
     if !listings.unconfirmed.is_empty() {
         tx.execute_batch("ROLLBACK TO restore_relist_checks; RELEASE restore_relist_checks;")?;
@@ -231,9 +239,6 @@ fn mark_restore_for_review(
         return Err(StorageError::RestoreRelistPending);
     }
     tx.execute_batch("RELEASE restore_relist_checks")?;
-    let schedule_attempts = sql_inspection::run(&tx, sql_budget, || {
-        source_listing::checked_schedule_attempts(&tx, &source_generations, deadline)
-    })?;
     source_listing::discard_restored_progress(&tx, &listings.discard_progress, deadline)?;
     source_listing::discard_restored_coverage(&tx, deadline)?;
     // 転送時の全Blob照合に加え、通常・隔離の一次Recordと不正根拠の対応を確認する。
@@ -282,7 +287,7 @@ fn mark_restore_for_review(
         return Err(StorageError::Corrupt);
     }
     let inherited_attempts = sql_inspection::run(&tx, budget, || {
-        source_listing::checked_schedule_attempts(&tx, &inherited_sources, deadline)
+        source_listing::checked_schedule_attempts(&tx, &inherited_sources, &[], deadline)
     })?;
     if inherited_attempts != schedule_attempts {
         return Err(StorageError::Corrupt);
@@ -2287,6 +2292,7 @@ mod tests {
             let before = source_listing::checked_schedule_attempts(
                 &conn,
                 &sources,
+                &[],
                 Instant::now() + TIMEOUT,
             )
             .unwrap();
@@ -2294,6 +2300,7 @@ mod tests {
             let after = source_listing::checked_schedule_attempts(
                 &conn,
                 &sources,
+                &[],
                 Instant::now() + TIMEOUT,
             )
             .unwrap();
@@ -2302,6 +2309,147 @@ mod tests {
             assert!(!destination.join("lock").exists());
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         }
+    }
+
+    #[test]
+    fn restore_relist_checks_schedule_state_before_staging() {
+        use crate::replication::listing::Mode;
+        let temp = Temp::new();
+        let source = backup_with_schedule_attempt_mode(
+            &temp,
+            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+            Mode::WithPayloads,
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, listing_damage, attempt_damage, pending) in [
+            ("valid-ledger", "record_ids=zeroblob(64)", "", true),
+            (
+                "unknown-listing-snapshot",
+                "snapshot=printf('%056d',0)",
+                "",
+                true,
+            ),
+            (
+                "invalid-attempt-snapshot",
+                "record_ids=zeroblob(64)",
+                "record_snapshot=printf('%056d',0)",
+                false,
+            ),
+            (
+                "different-valid-snapshot",
+                "record_ids=zeroblob(64)",
+                "record_snapshot='st1_b'||substr(record_snapshot,6)",
+                false,
+            ),
+            (
+                "before-config",
+                "record_ids=zeroblob(64)",
+                "last_clock=0,next_attempt=30",
+                false,
+            ),
+            (
+                "invalid-payload-wait",
+                "record_ids=zeroblob(64)",
+                "next_attempt=last_clock+31",
+                false,
+            ),
+            (
+                "overlapping",
+                "record_ids=zeroblob(64)",
+                "parent_index=0",
+                false,
+            ),
+            (
+                "other-scope",
+                "record_ids=zeroblob(64)",
+                "payload_index=3",
+                false,
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let snapshot: String = conn
+                .query_row(
+                    "SELECT record_snapshot FROM replication_schedule_attempts",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mode = if name == "other-scope" {
+                "metadata"
+            } else {
+                "with_payloads"
+            };
+            conn.execute_batch(&format!(
+                "UPDATE replication_listings SET {listing_damage} WHERE mode='{mode}'"
+            ))
+            .unwrap();
+            // 正常操作は一覧変更triggerが段階を初期化する。ここでは破損した
+            // バックアップに旧台帳が残った状態を明示して検査する。
+            conn.execute(
+                "UPDATE replication_schedule_attempts SET record_snapshot=?1,
+                 payload_index=0,payload_attempts=2,outcome='partial',next_attempt=last_clock+30",
+                [&snapshot],
+            )
+            .unwrap();
+            if !attempt_damage.is_empty() {
+                conn.execute_batch(&format!(
+                    "UPDATE replication_schedule_attempts SET {attempt_damage}"
+                ))
+                .unwrap();
+            }
+            let violations: u32 = conn
+                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(violations, 0, "{name}");
+            let saved = |db: &Connection| -> (i64, i64, String, String, usize, usize) {
+                db.query_row(
+                    "SELECT last_clock,next_attempt,outcome,record_snapshot,payload_index,payload_attempts
+                     FROM replication_schedule_attempts",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .unwrap()
+            };
+            let original = saved(&conn);
+            let identity = stored_identity(&conn);
+            let version = source_registry::schema_version(&conn).unwrap();
+            let result =
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME);
+            assert_eq!(stored_identity(&conn), identity);
+            assert!(!destination.join("lock").exists());
+            if pending {
+                assert!(
+                    matches!(result, Err(StorageError::RestoreRelistPending)),
+                    "{name}"
+                );
+                drop(conn);
+                let conn = open_readonly_database(&destination);
+                assert_eq!(saved(&conn), original);
+                assert_eq!(table_count(&conn, "restore_relist_candidates"), 1);
+                assert_eq!(
+                    source_registry::schema_version(&conn).unwrap(),
+                    RELIST_STAGING_VERSION
+                );
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+                assert_eq!(saved(&conn), original);
+                assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+            }
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
     #[test]
