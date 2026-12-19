@@ -37,6 +37,7 @@ cargo test --locked --offline --lib storage::filesystem_tests:: -- --ignored --t
 # SQL拒否/FULLとprocess killはENOSPCと分けて、同じ隔離ext4上で再実行する。
 cargo test --locked --offline --lib storage::tests:: -- --test-threads=1
 cargo test --locked --offline --lib -- storage::backup:: backup_point_blocks_cleanup_of_its_blobs_only restore_rebuilds_public_catalog_and_citations_without_reviving_stopped_sources --test-threads=1
+cargo test --locked --offline --lib storage::source_listing::tests::inconsistent_complete_listing_is_not_reused_or_overwritten -- --exact --test-threads=1
 cargo test --locked --offline --test data_cli data_backup_cli_ -- --test-threads=1
 cargo test --locked --offline --test record_cli live_backup_cli_ -- --test-threads=1
 cargo test --locked --offline --lib storage::cleanup::execution::tests::outstanding_plan_cannot_remove_a_preexisting_quarantine_reference -- --exact --test-threads=1

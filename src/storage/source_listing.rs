@@ -457,13 +457,30 @@ fn load_progress(conn: &Connection, key: i64) -> Result<Progress> {
     })
 }
 
-fn complete_listing_ids(conn: &Connection, key: &ScopeKey) -> Result<Option<Vec<[u8; 32]>>> {
+// 確定一覧の期限は形式だけを確認する。期限経過は取得対象の失効ではない。
+fn check_listing_header(snapshot: &str, expiry: &str, observed: &str) -> Result<()> {
+    if super::listing::parse_token(snapshot, "st1_").is_none()
+        || !listing::valid_expiry(expiry)
+        || !listing::valid_expiry(observed)
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
+struct CompleteListing {
+    snapshot: String,
+    ids: Vec<[u8; 32]>,
+}
+
+fn checked_complete_listing(conn: &Connection, key: &ScopeKey) -> Result<Option<CompleteListing>> {
     if source_registry::schema_version(conn)? < COMPLETE_LISTING_SCHEMA_VERSION {
         return Ok(None);
     }
-    let bytes: Option<Option<Vec<u8>>> = conn
+    let saved = conn
         .query_row(
-            "SELECT CASE WHEN length(record_ids)<=?7 THEN record_ids END
+            "SELECT snapshot,expires_at,observed_at,
+                    CASE WHEN length(record_ids)<=?7 THEN record_ids END
              FROM replication_listings WHERE source_generation=?1 AND profile=?2
              AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6",
             params![
@@ -475,12 +492,20 @@ fn complete_listing_ids(conn: &Connection, key: &ScopeKey) -> Result<Option<Vec<
                 key.mode,
                 32 * MAX_RETAINED_IDS,
             ],
-            |row| row.get(0),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            },
         )
         .optional()?;
-    let Some(bytes) = bytes else {
+    let Some((snapshot, expiry, observed, bytes)) = saved else {
         return Ok(None);
     };
+    check_listing_header(&snapshot, &expiry, &observed)?;
     let bytes = bytes.ok_or(StorageError::Corrupt)?;
     let chunks = bytes.chunks_exact(32);
     if !chunks.remainder().is_empty() {
@@ -492,7 +517,11 @@ fn complete_listing_ids(conn: &Connection, key: &ScopeKey) -> Result<Option<Vec<
     if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(StorageError::Corrupt);
     }
-    Ok(Some(ids))
+    Ok(Some(CompleteListing { snapshot, ids }))
+}
+
+fn complete_listing_ids(conn: &Connection, key: &ScopeKey) -> Result<Option<Vec<[u8; 32]>>> {
+    Ok(checked_complete_listing(conn, key)?.map(|saved| saved.ids))
 }
 
 fn record_queue(conn: &Connection, key: &ScopeKey, limit: usize) -> Result<Option<RecordQueue>> {
@@ -939,6 +968,9 @@ impl RecordStore {
     ) -> std::result::Result<ListingOutcome, ListingRunError> {
         let key = self.source_scope(source, selection)?;
         let version = source_registry::schema_version(&self.conn)?;
+        // 再照合前の保全処理が接続されるまでは、旧一覧の不整合を
+        // 部分ページの再開や新一覧による上書きで消さない。
+        let _ = checked_complete_listing(&self.conn, &key)?;
         self.listing_write_capacity(version, 0)?;
         observation::start(&mut self.conn, &key, version)?;
         let result = self.continue_source_listing(source, ca, &key, page_size);
@@ -1223,5 +1255,180 @@ fn partial(progress: Option<&Progress>) -> std::result::Result<ListingOutcome, L
             expires_at: saved.position.expiry.clone(),
         }),
         None => Err(info::Error::PolicyLimit.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::tests::Temp;
+
+    #[test]
+    fn inconsistent_complete_listing_is_not_reused_or_overwritten() {
+        let temp = Temp::new();
+        drop(temp.store());
+        let path = temp.data();
+        let name = SourceName::parse("test-source").unwrap();
+        let source =
+            SourceRegistration::check(name.clone(), "https://example.org", &[], &[]).unwrap();
+        source.register_stopped(&path).unwrap();
+        let selection = Selection {
+            knowledge: Id {
+                kind: Kind::Knowledge,
+                bytes: [0; 32],
+            },
+            genesis: Id {
+                kind: Kind::Record,
+                bytes: [0; 32],
+            },
+            scope: listing::Scope::Public,
+            mode: listing::Mode::Metadata,
+        };
+        RecordStore::set_source_schedule(&path, &name, selection, std::num::NonZeroU32::new(60))
+            .unwrap()
+            .unwrap();
+        // 通常の起動検査を完了した保存領域で一覧検査そのものを確認する。
+        let open_checked = || {
+            let store = RecordStore::open(&path, Limits::default()).unwrap();
+            assert_eq!(store.startup_state().unwrap(), StartupState::Clean);
+            assert_eq!(
+                store.source_for_listing(&name).unwrap().as_ref(),
+                Some(&source)
+            );
+            store
+        };
+        let mut store = open_checked();
+        let key = ScopeKey::load(&store.conn, &name, selection).unwrap();
+        let other = ScopeKey::load(
+            &store.conn,
+            &name,
+            Selection {
+                mode: listing::Mode::WithPayloads,
+                ..selection
+            },
+        )
+        .unwrap();
+        let snapshot = format!("st1_{}", "a".repeat(52));
+        for item in [&key, &other] {
+            let [source, profile, knowledge, genesis, scope, mode] = item.params();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO replication_listings
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,'2000-01-01T00:10:00.000Z',
+                            '2000-01-01T00:01:00.000Z',zeroblob(32))",
+                    params![source, profile, knowledge, genesis, scope, mode, snapshot],
+                )
+                .unwrap();
+        }
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO replication_listing_progress
+                 SELECT 1,source_generation,profile,knowledge,genesis,scope,mode,
+                        snapshot,'9999-01-01T00:00:00.000Z',observed_at,2
+                 FROM replication_listings WHERE mode='metadata';
+                 INSERT INTO replication_listing_observations
+                 SELECT source_generation,profile,knowledge,genesis,scope,mode,
+                        observed_at,observed_at,'success',NULL
+                 FROM replication_listings WHERE mode='metadata';",
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE replication_listing_progress SET snapshot=?1",
+                [format!("st1_b{}", "a".repeat(51))],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO replication_listing_pages VALUES(1,0,?1,zeroblob(32))",
+                [format!("cu1_{}", "a".repeat(52))],
+            )
+            .unwrap();
+        let version = source_registry::schema_version(&store.conn).unwrap();
+        assert_eq!(
+            complete_listing_ids(&store.conn, &key).unwrap(),
+            Some(vec![[0; 32]])
+        );
+        for damage in [
+            "snapshot=printf('%056d',0)",
+            "expires_at=printf('%024d',0)",
+            "record_ids=zeroblob(64)",
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE replication_listings SET snapshot=?1,
+                     expires_at='2000-01-01T00:10:00.000Z',record_ids=zeroblob(32)
+                     WHERE mode='metadata'",
+                    [&snapshot],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute_batch(&format!(
+                    "UPDATE replication_listings SET {damage} WHERE mode='metadata'"
+                ))
+                .unwrap();
+            assert!(matches!(
+                record_queue(&store.conn, &key, 1),
+                Err(StorageError::Corrupt)
+            ));
+            assert!(matches!(
+                store.run_source_listing(&source, None, selection, 1),
+                Err(ListingRunError::Storage(StorageError::Corrupt))
+            ));
+            if !damage.starts_with("record_ids") {
+                assert!(matches!(
+                    observation::read_listing(&store.conn, &key, version, 86400, None),
+                    Err(StorageError::Corrupt)
+                ));
+            }
+            assert_eq!(
+                complete_listing_ids(&store.conn, &other).unwrap(),
+                Some(vec![[0; 32]])
+            );
+            assert_eq!(
+                store
+                    .conn
+                    .query_row(
+                        "SELECT result FROM replication_listing_observations",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap(),
+                "success"
+            );
+            assert!(matches!(
+                store.run_scheduled_listing(&name, None, selection, 1),
+                Err(ScheduledListingError::Listing(ListingRunError::Storage(
+                    StorageError::Corrupt
+                )))
+            ));
+            store = open_checked();
+            assert_eq!(
+                source_registry::schema_version(&store.conn).unwrap(),
+                version
+            );
+            assert!(matches!(
+                checked_complete_listing(&store.conn, &key),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(
+                store
+                    .conn
+                    .query_row(
+                        "SELECT count(*) FROM replication_listing_progress p
+                         JOIN replication_listing_pages g ON p.id=g.progress",
+                        [],
+                        |row| row.get::<_, u32>(0),
+                    )
+                    .unwrap(),
+                1
+            );
+        }
     }
 }
