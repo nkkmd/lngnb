@@ -189,7 +189,7 @@ fn mark_restore_for_review(
         source_listing::checked_public_observations(&tx, &source_generations, deadline)
     })?;
     policies.extend_from_slice(&public_observations.generations);
-    let discarded_progress = sql_inspection::run(&tx, sql_budget, || {
+    let listings = sql_inspection::run(&tx, sql_budget, || {
         source_listing::checked_restore_listings(
             &tx,
             &source_generations,
@@ -197,13 +197,17 @@ fn mark_restore_for_review(
             deadline,
         )
     })?;
+    // 確定一覧の再照合候補は、隔離と観測保全・公開抑止が接続されるまで拒否する。
+    if !listings.unconfirmed.is_empty() {
+        return Err(StorageError::Corrupt);
+    }
     let record_attempts = sql_inspection::run(&tx, sql_budget, || {
         source_listing::checked_record_attempts(&tx, &source_generations, deadline)
     })?;
     let schedule_attempts = sql_inspection::run(&tx, sql_budget, || {
         source_listing::checked_schedule_attempts(&tx, &source_generations, deadline)
     })?;
-    source_listing::discard_restored_progress(&tx, &discarded_progress, deadline)?;
+    source_listing::discard_restored_progress(&tx, &listings.discard_progress, deadline)?;
     source_listing::discard_restored_coverage(&tx, deadline)?;
     // 転送時の全Blob照合に加え、通常・隔離の一次Recordと不正根拠の対応を確認する。
     let start = Instant::now();
@@ -784,6 +788,138 @@ mod tests {
             assert_eq!(count, 0);
             assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
             assert!(!destination.join("lock").exists());
+        }
+    }
+
+    #[test]
+    fn restore_classifies_unconfirmed_listing_without_reusing_same_scope_pages() {
+        use crate::replication::listing::{Mode, Scope};
+        let temp = Temp::new();
+        let source = backup_with_listings(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let backup_time = "2000-01-01T00:03:00.000Z";
+        for (name, damage) in [
+            ("duplicate", "record_ids=zeroblob(64)"),
+            (
+                "unsorted",
+                "record_ids=X'02020202020202020202020202020202020202020202020202020202020202020101010101010101010101010101010101010101010101010101010101010101'",
+            ),
+            ("snapshot", "snapshot=printf('%056d',0)"),
+            ("expiry", "expires_at=printf('%024d',0)"),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let generation: i64 = conn
+                .query_row(
+                    "SELECT generation FROM replication_sources WHERE name='first'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let sources: Vec<i64> = conn
+                .prepare("SELECT generation FROM replication_sources")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            conn.execute_batch(
+                "INSERT INTO replication_listings
+                 SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                        snapshot,expires_at,observed_at,record_ids FROM replication_listings
+                 WHERE mode='metadata';
+                 UPDATE replication_listing_progress SET expires_at='9999-01-01T00:00:00.000Z'
+                 WHERE id=2",
+            )
+            .unwrap();
+            let before = source_listing::checked_restore_listings(
+                &conn,
+                &sources,
+                backup_time,
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap();
+            assert!(before.unconfirmed.is_empty());
+            assert!(before.discard_progress.is_empty());
+            conn.execute_batch(&format!(
+                "UPDATE replication_listings SET {damage} WHERE mode='metadata'"
+            ))
+            .unwrap();
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get::<_, u32>(0)
+                })
+                .unwrap(),
+                0,
+                "{name}"
+            );
+            let report = source_listing::checked_restore_listings(
+                &conn,
+                &sources,
+                backup_time,
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap();
+            assert_eq!(report.unconfirmed.len(), 1, "{name}");
+            assert_eq!(report.unconfirmed[0].source_generation, generation);
+            assert_eq!(report.unconfirmed[0].selection.mode, Mode::Metadata);
+            assert_eq!(report.unconfirmed[0].selection.scope, Scope::Public);
+            assert_eq!(report.unconfirmed[0].selection.knowledge.bytes, [0; 32]);
+            assert_eq!(report.unconfirmed[0].selection.genesis.bytes, [0; 32]);
+            assert_eq!(report.discard_progress, vec![1], "{name}");
+            let original = stored_identity(&conn);
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, backup_time),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), original);
+            assert_eq!(table_count(&conn, "replication_listings"), 2);
+            assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_does_not_classify_unconfirmed_scope_or_observation_as_relistable() {
+        let temp = Temp::new();
+        let source = backup_with_listings(&temp);
+        for (name, damage) in [
+            ("profile", "profile='unconfirmed'"),
+            ("observed", "observed_at=printf('%024d',0)"),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let sources = conn
+                .prepare("SELECT generation FROM replication_sources")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<i64>>>()
+                .unwrap();
+            assert!(matches!(
+                source_listing::checked_restore_listings(
+                    &conn,
+                    &sources,
+                    TEST_BACKUP_TIME,
+                    Instant::now(),
+                ),
+                Err(StorageError::BudgetExceeded)
+            ));
+            conn.execute_batch(&format!("UPDATE replication_listings SET {damage}"))
+                .unwrap();
+            assert!(matches!(
+                source_listing::checked_restore_listings(
+                    &conn,
+                    &sources,
+                    TEST_BACKUP_TIME,
+                    Instant::now() + TIMEOUT,
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(table_count(&conn, "replication_listings"), 1);
         }
     }
 
@@ -1376,6 +1512,22 @@ mod tests {
             prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             let mut conn = Connection::open(destination.join(DB)).unwrap();
             conn.execute_batch(damage).unwrap();
+            let sources: Vec<i64> = conn
+                .prepare("SELECT generation FROM replication_sources")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(matches!(
+                source_listing::checked_restore_listings(
+                    &conn,
+                    &sources,
+                    TEST_BACKUP_TIME,
+                    Instant::now() + TIMEOUT,
+                ),
+                Err(StorageError::Corrupt)
+            ));
             let original = stored_identity(&conn);
             assert!(matches!(
                 mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
