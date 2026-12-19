@@ -277,6 +277,7 @@ pub(super) fn read_listing(
     threshold_seconds: u64,
     running_clock: Option<&FreshnessClock>,
 ) -> Result<ListingObservation> {
+    require_relist_ready(conn, key)?;
     let now = clock(conn)?;
     let running_clock = running_clock.map(|clock| (clock, clock.start.elapsed()));
     let attempt =
