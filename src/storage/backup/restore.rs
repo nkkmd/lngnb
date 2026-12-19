@@ -984,6 +984,20 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(original_observation, observation);
+            assert_eq!(table_count(&conn, "restore_relist_observation_evidence"), 1);
+            let observation_matches: u32 = conn
+                .query_row(
+                    "SELECT count(*) FROM restore_relist_observation_evidence e
+                     JOIN replication_listing_observations o
+                     USING(source_generation,profile,knowledge,genesis,scope,mode)
+                     WHERE e.mode='metadata' AND e.last_attempt_at=o.last_attempt_at
+                       AND e.clock_floor=o.clock_floor AND e.result=o.result
+                       AND e.reason IS o.reason AND e.original_schema_version=?1",
+                    [original_version],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(observation_matches, 1, "{name}");
             assert!(
                 !conn
                     .prepare(
@@ -1056,7 +1070,8 @@ mod tests {
                 Instant::now() + TIMEOUT,
                 TEST_BACKUP_TIME,
                 |bytes| {
-                    assert!(bytes >= 64);
+                    // 一覧168bytes、観測68bytesとそれぞれの行/index余裕。
+                    assert_eq!(bytes, 4 * (168 + 68) + 2 * 4096);
                     Err(StorageError::Capacity)
                 },
             ),
@@ -1067,6 +1082,7 @@ mod tests {
         for table in [
             "restore_relist_candidates",
             "restore_relist_listing_evidence",
+            "restore_relist_observation_evidence",
         ] {
             assert!(
                 !conn
@@ -1100,6 +1116,131 @@ mod tests {
             check_format(&conn, SqlInspectionBudget::default()),
             Err(StorageError::UnsupportedFormat)
         ));
+        // 観測の保全表だけでも拒否し、旧観測を書き換えても保全行を保持する。
+        conn.execute_batch(
+            "DROP TABLE restore_relist_listing_evidence;
+             UPDATE replication_listing_observations SET result='failure',reason='transport',
+                 last_attempt_at='2000-01-01T00:03:00.000Z',
+                 clock_floor='2000-01-01T00:04:00.000Z';",
+        )
+        .unwrap();
+        let saved: (String, String, String, String, i64) = conn
+            .query_row(
+                "SELECT last_attempt_at,clock_floor,result,reason,original_schema_version
+                 FROM restore_relist_observation_evidence",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            saved,
+            (
+                "2000-01-01T00:01:00.000Z".into(),
+                "2000-01-01T00:02:00.000Z".into(),
+                "incomplete".into(),
+                "job_budget".into(),
+                version
+            )
+        );
+        assert!(matches!(
+            check_format(&conn, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_observation_evidence_preserves_null_and_absence_by_scope() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        for (name, change, expected) in [
+            (
+                "success",
+                "UPDATE replication_listing_observations SET result='success',reason=NULL",
+                1,
+            ),
+            ("absent", "DELETE FROM replication_listing_observations", 0),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(change).unwrap();
+            conn.execute_batch(
+                "INSERT INTO replication_listing_observations
+                 SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                        '2000-01-01T00:01:00.000Z','2000-01-01T00:02:00.000Z',
+                        'failure','transport' FROM replication_listings;",
+            )
+            .unwrap();
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+                Err(StorageError::RestoreRelistPending)
+            ));
+            assert_eq!(
+                table_count(&conn, "restore_relist_observation_evidence"),
+                expected
+            );
+            let copied: u32 = conn
+                .query_row(
+                    "SELECT count(*) FROM restore_relist_observation_evidence
+                     WHERE mode='metadata' AND result='success' AND reason IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(copied, expected as u32);
+            assert_eq!(
+                table_count(&conn, "replication_listing_observations"),
+                expected + 1
+            );
+        }
+    }
+
+    #[test]
+    fn restore_relist_before_observation_schema_does_not_invent_history() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        // 観測導入前のschema 44を破棄用fixtureで再現する。
+        conn.execute_batch(
+            "DROP TABLE replication_public_scopes;
+             DROP TABLE replication_public_sources;
+             DROP TABLE replication_validation_coverage_evidence;
+             DROP TABLE replication_validation_coverage_queue;
+             DROP TABLE replication_validation_coverage;
+             DROP TABLE replication_payload_coverage_facts;
+             DROP TABLE replication_payload_coverage;
+             DROP TABLE replication_record_coverage_queue;
+             DROP TABLE replication_record_coverage;
+             DROP TABLE replication_listing_observations;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", PARENT_FRONTIER_SCHEMA_VERSION)
+            .unwrap();
+        check_format(&conn, SqlInspectionBudget::default()).unwrap();
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        assert_eq!(table_count(&conn, "restore_relist_observation_evidence"), 0);
+        assert_eq!(table_count(&conn, "restore_relist_listing_evidence"), 1);
+        assert_eq!(
+            conn.query_row(
+                "SELECT original_schema_version FROM restore_relist_listing_evidence",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            PARENT_FRONTIER_SCHEMA_VERSION
+        );
         assert!(!destination.join("lock").exists());
     }
 
@@ -1124,6 +1265,30 @@ mod tests {
         assert_eq!(stored_identity(&conn), original);
         assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
         assert_eq!(table_count(&conn, "restore_relist_candidates"), 0);
+        conn.execute_batch(
+            "DROP TABLE restore_relist_candidates;
+             CREATE TABLE restore_relist_observation_evidence (unexpected INTEGER);",
+        )
+        .unwrap();
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+            Err(StorageError::Sql(_))
+        ));
+        assert_eq!(stored_identity(&conn), original);
+        assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+        for table in [
+            "restore_relist_candidates",
+            "restore_relist_listing_evidence",
+        ] {
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name=?1")
+                    .unwrap()
+                    .exists([table])
+                    .unwrap()
+            );
+        }
+        assert_eq!(table_count(&conn, "restore_relist_observation_evidence"), 0);
         assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
         assert!(!destination.join("lock").exists());
     }

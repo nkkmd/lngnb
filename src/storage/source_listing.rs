@@ -105,7 +105,8 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
     // 通常schemaへ接続するまでは、形式印だけの変更でも起動を許可しない。
     let staging: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-         WHERE lower(name) IN ('restore_relist_candidates','restore_relist_listing_evidence'))",
+         WHERE lower(name) IN ('restore_relist_candidates','restore_relist_listing_evidence',
+                               'restore_relist_observation_evidence'))",
         [],
         |row| row.get(0),
     )?;
