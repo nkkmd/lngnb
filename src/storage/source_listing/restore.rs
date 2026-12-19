@@ -938,8 +938,8 @@ pub(in crate::storage) fn checked_restore_listings(
         let ids = if check_listing_header(&snapshot, &expiry, &observed).is_err() {
             None
         } else {
-            match complete_listing_ids(conn, &key) {
-                Ok(Some(ids)) => Some(ids),
+            match load_complete_listing(conn, &key) {
+                Ok(Some(saved)) => Some(saved.ids),
                 Ok(None) => return Err(StorageError::Corrupt),
                 Err(StorageError::Corrupt) => None,
                 Err(error) => return Err(error),
