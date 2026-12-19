@@ -1284,14 +1284,9 @@ mod tests {
             scope: listing::Scope::Public,
             mode: listing::Mode::Metadata,
         };
-        RecordStore::set_source_schedule(
-            &path,
-            &name,
-            selection,
-            std::num::NonZeroU32::new(60),
-        )
-        .unwrap()
-        .unwrap();
+        RecordStore::set_source_schedule(&path, &name, selection, std::num::NonZeroU32::new(60))
+            .unwrap()
+            .unwrap();
         let mut store = RecordStore::open_locked(&path, Limits::default()).unwrap();
         let key = ScopeKey::load(&store.conn, &name, selection).unwrap();
         let other = ScopeKey::load(
