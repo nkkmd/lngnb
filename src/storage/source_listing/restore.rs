@@ -801,17 +801,31 @@ pub(in crate::storage) fn checked_schedule_attempts(
     Ok(checked)
 }
 
-/// 確定一覧は期限に関係なく検査し、未完了一覧の再利用不能な行だけを返す。
-/// 親探索・再試行の根拠と保存済み一覧観測も確認する。
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::storage) struct UnconfirmedListing {
+    pub source_generation: i64,
+    pub selection: Selection,
+}
+
+#[derive(Default)]
+pub(in crate::storage) struct CheckedRestoreListings {
+    pub unconfirmed: Vec<UnconfirmedListing>,
+    pub discard_progress: Vec<i64>,
+}
+
+/// 確定一覧を期限に関係なく検査する。一覧自身の形式不整合だけを
+/// 新一覧への照合候補として分離し、範囲・観測時刻の不明な行は拒否する。
+/// 候補の親・再試行台帳は未照合であり、この結果だけで復元を許可しない。
 pub(in crate::storage) fn checked_restore_listings(
     conn: &Connection,
     sources: &[i64],
     backup_created_at: &str,
     deadline: Instant,
-) -> Result<Vec<i64>> {
+) -> Result<CheckedRestoreListings> {
     let version = source_registry::schema_version(conn)?;
+    let mut report = CheckedRestoreListings::default();
     if version < COMPLETE_LISTING_SCHEMA_VERSION {
-        return Ok(Vec::new());
+        return Ok(report);
     }
     let limits = Limits::default();
     let mut budget = FetchBudget {
@@ -821,7 +835,8 @@ pub(in crate::storage) fn checked_restore_listings(
     };
     let mut stmt = conn.prepare(
         "SELECT source_generation,profile,knowledge,genesis,scope,mode,
-                snapshot,expires_at,observed_at FROM replication_listings",
+                snapshot,expires_at,observed_at FROM replication_listings
+         ORDER BY source_generation,profile,knowledge,genesis,scope,mode",
     )?;
     let mut rows = stmt.query([])?;
     let mut count = 0;
@@ -834,13 +849,28 @@ pub(in crate::storage) fn checked_restore_listings(
         let snapshot: String = row.get(6)?;
         let expiry: String = row.get(7)?;
         let observed: String = row.get(8)?;
-        if super::super::listing::parse_token(&snapshot, "st1_").is_none()
-            || !listing::valid_expiry(&expiry)
-            || !listing::valid_expiry(&observed)
-        {
+        if !listing::valid_expiry(&observed) {
             return Err(StorageError::Corrupt);
         }
-        let ids = complete_listing_ids(conn, &key)?.ok_or(StorageError::Corrupt)?;
+        let ids = if super::super::listing::parse_token(&snapshot, "st1_").is_none()
+            || !listing::valid_expiry(&expiry)
+        {
+            None
+        } else {
+            match complete_listing_ids(conn, &key) {
+                Ok(Some(ids)) => Some(ids),
+                Ok(None) => return Err(StorageError::Corrupt),
+                Err(StorageError::Corrupt) => None,
+                Err(error) => return Err(error),
+            }
+        };
+        let Some(ids) = ids else {
+            report.unconfirmed.push(UnconfirmedListing {
+                source_generation: key.source_generation,
+                selection: key.selection,
+            });
+            continue;
+        };
         if version >= PARENT_FRONTIER_SCHEMA_VERSION {
             checked_frontier(conn, &key, &ids, &mut budget)?;
         }
@@ -852,15 +882,14 @@ pub(in crate::storage) fn checked_restore_listings(
         checked_observations(conn, sources, deadline)?;
     }
     if version < LISTING_PROGRESS_SCHEMA_VERSION {
-        return Ok(Vec::new());
+        return Ok(report);
     }
     let now = clock(conn)?;
     let mut stmt = conn.prepare(
         "SELECT source_generation,profile,knowledge,genesis,scope,mode,id
-         FROM replication_listing_progress",
+         FROM replication_listing_progress ORDER BY id",
     )?;
     let mut rows = stmt.query([])?;
-    let mut discard = Vec::new();
     let mut count = 0;
     while let Some(row) = rows.next()? {
         if Instant::now() >= deadline || count >= MAX_LISTINGS {
@@ -871,15 +900,22 @@ pub(in crate::storage) fn checked_restore_listings(
         let key = match scope_key(row, sources) {
             Ok(key) => key,
             Err(StorageError::Corrupt) => {
-                discard.push(id);
+                report.discard_progress.push(id);
                 continue;
             }
             Err(error) => return Err(error),
         };
+        if report.unconfirmed.iter().any(|item| {
+            item.source_generation == key.source_generation && item.selection == key.selection
+        }) {
+            // 新しいtokenから開始する。旧確定一覧と同じ範囲の部分ページを混ぜない。
+            report.discard_progress.push(id);
+            continue;
+        }
         let saved = match load_progress(conn, id) {
             Ok(saved) => saved,
             Err(StorageError::Corrupt) => {
-                discard.push(id);
+                report.discard_progress.push(id);
                 continue;
             }
             Err(error) => return Err(error),
@@ -918,10 +954,10 @@ pub(in crate::storage) fn checked_restore_listings(
             || clock_uncertain
             || saved.ids.len() >= MAX_RETAINED_IDS
         {
-            discard.push(id);
+            report.discard_progress.push(id);
         }
     }
-    Ok(discard)
+    Ok(report)
 }
 
 /// 復元用トランザクションの中だけで未完了ページを除く。
