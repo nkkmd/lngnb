@@ -813,6 +813,62 @@ pub(in crate::storage) struct CheckedRestoreListings {
     pub discard_progress: Vec<i64>,
 }
 
+// 呼出側で通常利用を拒否する形式印と同一transactionで確定する。
+pub(in crate::storage) fn stage_restore_relist_candidates(
+    tx: &Transaction<'_>,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+) -> Result<()> {
+    let version = source_registry::schema_version(tx)?;
+    if report.unconfirmed.is_empty()
+        || !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+            .contains(&version)
+    {
+        return Err(StorageError::Corrupt);
+    }
+    tx.execute_batch(
+        "CREATE TABLE restore_relist_candidates (
+            source_generation INTEGER NOT NULL,
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            observed_at TEXT NOT NULL CHECK(length(observed_at)=24),
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode),
+            FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
+                REFERENCES replication_listings(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;",
+    )?;
+    for item in &report.unconfirmed {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let selection = &item.selection;
+        if tx.execute(
+            "INSERT INTO restore_relist_candidates
+             SELECT source_generation,profile,knowledge,genesis,scope,mode,observed_at,?7
+             FROM replication_listings
+             WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+               AND scope=?5 AND mode=?6",
+            params![
+                item.source_generation,
+                PROFILE,
+                selection.knowledge.bytes,
+                selection.genesis.bytes,
+                selection.scope.as_str(),
+                selection.mode.as_str(),
+                version,
+            ],
+        )? != 1
+        {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    Ok(())
+}
+
 /// 確定一覧を期限に関係なく検査する。一覧自身の形式不整合だけを
 /// 新一覧への照合候補として分離し、範囲・観測時刻の不明な行は拒否する。
 /// 候補の親・再試行台帳は未照合であり、この結果だけで復元を許可しない。

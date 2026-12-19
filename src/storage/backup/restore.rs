@@ -3,6 +3,9 @@ use super::{verify::CheckedBackup, *};
 
 mod disclosures;
 
+// 通常schemaの連番ではない。旧版を含む通常起動・バックアップ照合は拒否する。
+const RELIST_STAGING_VERSION: i64 = -1;
+
 /// 復元準備用のDBとBlobを新規領域へコピーし、転送先を再照合する。
 /// lockを作成せず、起動状態やnamespaceの更新は後続の復元処理に委ねる。
 pub fn prepare_backup_restore(
@@ -74,7 +77,16 @@ fn prepare_review(
     let mut conn = connection(&target, false)?;
     configure(&conn)?;
     let (namespace, generation, disclosure_scopes, legacy_public_observations) =
-        mark_restore_for_review(&mut conn, deadline, &backup.created_at)?;
+        match mark_restore_for_review(&mut conn, deadline, &backup.created_at) {
+            Ok(review) => review,
+            Err(StorageError::RestoreRelistPending) => {
+                conn.close()
+                    .map_err(|(_, error)| StorageError::Sql(error))?;
+                sync_restore_target(&target, destination, deadline)?;
+                return Err(StorageError::RestoreRelistPending);
+            }
+            Err(error) => return Err(error),
+        };
     let generation = match evaluation {
         Some(limits) => rebuild_evaluation(conn, &target, limits, deadline)?,
         None => {
@@ -83,14 +95,7 @@ fn prepare_review(
             generation
         }
     };
-    blobs::checked_file(&target, DB)?.sync_all()?;
-    fs::fsync(&target)?;
-    let held = fs::fstat(&target)?;
-    let present = fs::fstat(directory(destination)?)?;
-    if (held.st_dev, held.st_ino) != (present.st_dev, present.st_ino) {
-        return Err(StorageError::UnsafePath);
-    }
-    check_time(deadline)?;
+    sync_restore_target(&target, destination, deadline)?;
     Ok(PreparedRestoreReview {
         backup,
         namespace,
@@ -98,6 +103,17 @@ fn prepare_review(
         disclosure_scopes,
         legacy_public_observations,
     })
+}
+
+fn sync_restore_target(target: &OwnedFd, destination: &Path, deadline: Instant) -> Result<()> {
+    blobs::checked_file(target, DB)?.sync_all()?;
+    fs::fsync(target)?;
+    let held = fs::fstat(target)?;
+    let present = fs::fstat(directory(destination)?)?;
+    if (held.st_dev, held.st_ino) != (present.st_dev, present.st_ino) {
+        return Err(StorageError::UnsafePath);
+    }
+    check_time(deadline)
 }
 
 fn rebuild_evaluation(
@@ -172,6 +188,8 @@ fn mark_restore_for_review(
     })?;
     let saved_config =
         sql_inspection::run(&tx, sql_budget, || admin_config::load_with_generation(&tx))?;
+    // 候補保存だけで終わる場合は開示namespaceの予約も引き継がない。
+    tx.execute_batch("SAVEPOINT restore_relist_checks")?;
     let (disclosure_scopes, mut policies) = disclosures::prepare(&tx, deadline)?;
     if let Some((_, config_generation)) = saved_config {
         policies.push(config_generation);
@@ -197,10 +215,18 @@ fn mark_restore_for_review(
             deadline,
         )
     })?;
-    // 確定一覧の再照合候補は、隔離と観測保全・公開抑止が接続されるまで拒否する。
+    // 候補だけを保存する。未照合の関連台帳を含むため復元成功にはしない。
     if !listings.unconfirmed.is_empty() {
-        return Err(StorageError::Corrupt);
+        tx.execute_batch("ROLLBACK TO restore_relist_checks; RELEASE restore_relist_checks;")?;
+        sql_inspection::run(&tx, sql_budget, || {
+            source_listing::stage_restore_relist_candidates(&tx, &listings, deadline)
+        })?;
+        tx.pragma_update(None, "user_version", RELIST_STAGING_VERSION)?;
+        check_time(deadline)?;
+        tx.commit()?;
+        return Err(StorageError::RestoreRelistPending);
     }
+    tx.execute_batch("RELEASE restore_relist_checks")?;
     let record_attempts = sql_inspection::run(&tx, sql_budget, || {
         source_listing::checked_record_attempts(&tx, &source_generations, deadline)
     })?;
@@ -489,6 +515,10 @@ mod tests {
     }
 
     fn backup_with_listings(temp: &Temp) -> std::path::PathBuf {
+        backup_with_listing_damage(temp, "")
+    }
+
+    fn backup_with_listing_damage(temp: &Temp, damage: &str) -> std::path::PathBuf {
         register_sources(temp);
         let conn = Connection::open(temp.data().join(DB)).unwrap();
         let snapshot = format!("st1_{}", "a".repeat(52));
@@ -529,6 +559,7 @@ mod tests {
             [crate::record::PROFILE],
         )
         .unwrap();
+        conn.execute_batch(damage).unwrap();
         drop(conn);
         let backup = temp.root.join("backup");
         RecordStore::begin_stopped_backup(
@@ -750,7 +781,7 @@ mod tests {
         let original = stored_identity(&conn);
         assert!(matches!(
             mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
-            Err(StorageError::Corrupt)
+            Err(StorageError::RestoreRelistPending)
         ));
         assert_eq!(stored_identity(&conn), original);
         assert!(!destination.join("lock").exists());
@@ -869,16 +900,129 @@ mod tests {
             assert_eq!(report.unconfirmed[0].selection.genesis.bytes, [0; 32]);
             assert_eq!(report.discard_progress, vec![1], "{name}");
             let original = stored_identity(&conn);
+            let original_version = source_registry::schema_version(&conn).unwrap();
+            let original_observation: (String, String, String, String) = conn
+                .query_row(
+                    "SELECT last_attempt_at,clock_floor,result,reason
+                     FROM replication_listing_observations",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
             assert!(matches!(
                 mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, backup_time),
-                Err(StorageError::Corrupt)
+                Err(StorageError::RestoreRelistPending)
             ));
+            drop(conn);
+            let conn = open_readonly_database(&destination);
             assert_eq!(stored_identity(&conn), original);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_STAGING_VERSION
+            );
+            assert!(matches!(
+                check_format(&conn, SqlInspectionBudget::default()),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(table_count(&conn, "restore_relist_candidates"), 1);
+            let staged: (i64, String, String, String, i64) = conn
+                .query_row(
+                    "SELECT source_generation,scope,mode,observed_at,original_schema_version
+                     FROM restore_relist_candidates",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                staged,
+                (
+                    generation,
+                    "public".into(),
+                    "metadata".into(),
+                    "2000-01-01T00:01:00.000Z".into(),
+                    original_version
+                )
+            );
+            let observation: (String, String, String, String) = conn
+                .query_row(
+                    "SELECT last_attempt_at,clock_floor,result,reason
+                     FROM replication_listing_observations",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(original_observation, observation);
+            assert!(
+                !conn
+                    .prepare(
+                        "SELECT 1 FROM sqlite_schema WHERE name='restore_disclosure_namespaces'"
+                    )
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
             assert_eq!(table_count(&conn, "replication_listings"), 2);
             assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
             assert!(!destination.join("lock").exists());
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_relist_pending_is_durable_without_a_successful_restore() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        let conn = open_readonly_database(&destination);
+        assert_eq!(table_count(&conn, "restore_relist_candidates"), 1);
+        assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
+        assert!(matches!(
+            check_format(&conn, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_relist_staging_failure_does_not_change_identity_or_format() {
+        let temp = Temp::new();
+        let source = backup_with_listings(&temp);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute_batch(
+            "UPDATE replication_listings SET record_ids=zeroblob(64);
+             CREATE TABLE restore_relist_candidates (unexpected INTEGER);",
+        )
+        .unwrap();
+        let original = stored_identity(&conn);
+        let version = source_registry::schema_version(&conn).unwrap();
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+            Err(StorageError::Sql(_))
+        ));
+        assert_eq!(stored_identity(&conn), original);
+        assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+        assert_eq!(table_count(&conn, "restore_relist_candidates"), 0);
+        assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]

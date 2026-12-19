@@ -37,6 +37,7 @@ pub use restore::LegacyPublicObservationReview;
 pub(super) use restore::{
     checked_public_observations, checked_record_attempts, checked_restore_listings,
     checked_schedule_attempts, discard_restored_coverage, discard_restored_progress,
+    stage_restore_relist_candidates,
 };
 pub(super) use retry::RETRY_SCHEMA;
 pub(super) use schedule::checked_schedule_generations;
