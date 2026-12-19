@@ -1287,7 +1287,17 @@ mod tests {
         RecordStore::set_source_schedule(&path, &name, selection, std::num::NonZeroU32::new(60))
             .unwrap()
             .unwrap();
-        let mut store = RecordStore::open_locked(&path, Limits::default()).unwrap();
+        // 通常の起動検査を完了した保存領域で一覧検査そのものを確認する。
+        let open_checked = || {
+            let store = RecordStore::open(&path, Limits::default()).unwrap();
+            assert_eq!(store.startup_state().unwrap(), StartupState::Clean);
+            assert_eq!(
+                store.source_for_listing(&name).unwrap().as_ref(),
+                Some(&source)
+            );
+            store
+        };
+        let mut store = open_checked();
         let key = ScopeKey::load(&store.conn, &name, selection).unwrap();
         let other = ScopeKey::load(
             &store.conn,
@@ -1398,7 +1408,7 @@ mod tests {
                     StorageError::Corrupt
                 )))
             ));
-            store = RecordStore::open_locked(&path, Limits::default()).unwrap();
+            store = open_checked();
             assert_eq!(
                 source_registry::schema_version(&store.conn).unwrap(),
                 version
