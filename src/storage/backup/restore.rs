@@ -215,6 +215,10 @@ fn mark_restore_for_review(
             deadline,
         )
     })?;
+    // 候補でも再試行行の範囲・理由・回数・時刻は検査できる。
+    let record_attempts = sql_inspection::run(&tx, sql_budget, || {
+        source_listing::checked_record_attempts(&tx, &source_generations, deadline)
+    })?;
     // 候補だけを保存する。未照合の関連台帳を含むため復元成功にはしない。
     if !listings.unconfirmed.is_empty() {
         tx.execute_batch("ROLLBACK TO restore_relist_checks; RELEASE restore_relist_checks;")?;
@@ -227,9 +231,6 @@ fn mark_restore_for_review(
         return Err(StorageError::RestoreRelistPending);
     }
     tx.execute_batch("RELEASE restore_relist_checks")?;
-    let record_attempts = sql_inspection::run(&tx, sql_budget, || {
-        source_listing::checked_record_attempts(&tx, &source_generations, deadline)
-    })?;
     let schedule_attempts = sql_inspection::run(&tx, sql_budget, || {
         source_listing::checked_schedule_attempts(&tx, &source_generations, deadline)
     })?;
@@ -1679,6 +1680,90 @@ mod tests {
             ));
             assert_eq!(stored_identity(&conn), original);
             assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_relist_checks_parent_edges_and_attempt_state_before_staging() {
+        let temp = Temp::new();
+        let (source, parent, manual_parent) = backup_with_fetch_progress(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        for (name, damage) in [
+            ("valid-ledgers", ""),
+            (
+                "bad-depth",
+                "UPDATE replication_parent_frontier SET depth=2 WHERE state=0",
+            ),
+            (
+                "bad-edge",
+                "UPDATE replication_parent_frontier SET record_id=zeroblob(32) WHERE state=0",
+            ),
+            (
+                "missing-parent",
+                "DELETE FROM replication_parent_frontier WHERE state=0",
+            ),
+            (
+                "invalid-attempt",
+                "UPDATE replication_record_attempts SET reason='http_403'",
+            ),
+            (
+                "invalid-time",
+                "UPDATE replication_record_attempts SET next_at=9223372036854775807",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch("UPDATE replication_listings SET record_ids=zeroblob(64)")
+                .unwrap();
+            conn.execute_batch(damage).unwrap();
+            let violations: u32 = conn
+                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(violations, 0, "{name}");
+            let identity = stored_identity(&conn);
+            let version = source_registry::schema_version(&conn).unwrap();
+            let result =
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME);
+            assert_eq!(stored_identity(&conn), identity);
+            assert!(!destination.join("lock").exists());
+            if name == "valid-ledgers" {
+                assert!(matches!(result, Err(StorageError::RestoreRelistPending)));
+                drop(conn);
+                let conn = open_readonly_database(&destination);
+                assert_eq!(table_count(&conn, "restore_relist_candidates"), 1);
+                assert_eq!(table_count(&conn, "replication_parent_frontier"), 3);
+                for id in [parent, manual_parent] {
+                    let saved: (u32, i64, i64, String) = conn
+                        .query_row(
+                            "SELECT attempts,last_at,next_at,reason FROM replication_record_attempts
+                             WHERE record_id=?1",
+                            [id.bytes],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )
+                        .unwrap();
+                    assert_eq!(saved, (2, 100, 130, "transport".into()));
+                }
+                assert_eq!(
+                    source_registry::schema_version(&conn).unwrap(),
+                    RELIST_STAGING_VERSION
+                );
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+                assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+                assert!(
+                    !conn
+                        .prepare(
+                            "SELECT 1 FROM sqlite_schema WHERE name='restore_relist_candidates'"
+                        )
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+            }
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }

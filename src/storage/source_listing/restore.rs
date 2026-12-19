@@ -79,7 +79,7 @@ fn signed_parents(record: &LocalRecord, key: &ScopeKey) -> Result<Vec<[u8; 32]>>
 fn checked_frontier(
     conn: &Connection,
     key: &ScopeKey,
-    listed: &[[u8; 32]],
+    listed: Option<&[[u8; 32]]>,
     budget: &mut FetchBudget,
 ) -> Result<()> {
     let mut stmt = conn.prepare(
@@ -114,7 +114,7 @@ fn checked_frontier(
         }
         if root != Some(current) {
             if !required.is_subset(&seen)
-                || listed.binary_search(&current).is_err()
+                || listed.is_some_and(|ids| ids.binary_search(&current).is_err())
                 || current != id
                 || depth != 0
                 || expected != RecordKind::Revision
@@ -871,7 +871,8 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
 
 /// 確定一覧を期限に関係なく検査する。一覧自身の形式不整合だけを
 /// 新一覧への照合候補として分離し、範囲・観測時刻の不明な行は拒否する。
-/// 候補の親・再試行台帳は未照合であり、この結果だけで復元を許可しない。
+/// 候補も親探索の署名済み参照を検査するが、旧一覧への根・取得先の所属は
+/// 証明できないため、この結果だけで復元を許可しない。
 pub(in crate::storage) fn checked_restore_listings(
     conn: &Connection,
     sources: &[i64],
@@ -918,6 +919,11 @@ pub(in crate::storage) fn checked_restore_listings(
                 Err(error) => return Err(error),
             }
         };
+        // 再照合候補でも保存済みの親探索の構造と署名済み参照は検査する。
+        // 根の一覧所属を検査できない場合は、後続の取得再開を許可しない。
+        if version >= PARENT_FRONTIER_SCHEMA_VERSION {
+            checked_frontier(conn, &key, ids.as_deref(), &mut budget)?;
+        }
         let Some(ids) = ids else {
             report.unconfirmed.push(UnconfirmedListing {
                 source_generation: key.source_generation,
@@ -925,9 +931,6 @@ pub(in crate::storage) fn checked_restore_listings(
             });
             continue;
         };
-        if version >= PARENT_FRONTIER_SCHEMA_VERSION {
-            checked_frontier(conn, &key, &ids, &mut budget)?;
-        }
         if version >= RECORD_RETRY_SCHEMA_VERSION {
             checked_attempt_targets(conn, &key, &ids, &mut budget)?;
         }
