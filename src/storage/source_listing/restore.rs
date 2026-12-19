@@ -844,14 +844,46 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
     tx: &Transaction<'_>,
     report: &CheckedRestoreListings,
     deadline: Instant,
+    check_capacity: impl FnOnce(u64) -> Result<()>,
 ) -> Result<()> {
     let version = source_registry::schema_version(tx)?;
     if report.unconfirmed.is_empty()
+        || report.unconfirmed.len() > MAX_LISTINGS as usize
         || !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
             .contains(&version)
     {
         return Err(StorageError::Corrupt);
     }
+    // 旧一覧のbytesを保全する書込みも有界にし、通常の容量余裕を確保する。
+    let mut bytes = 0u64;
+    for item in &report.unconfirmed {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let key = ScopeKey {
+            source_generation: item.source_generation,
+            selection: item.selection,
+            scope: item.selection.scope.as_str(),
+            mode: item.selection.mode.as_str(),
+        };
+        let length: u64 = tx.query_row(
+            "SELECT length(record_ids)+length(CAST(snapshot AS BLOB))
+                    +length(CAST(expires_at AS BLOB))+length(CAST(observed_at AS BLOB))
+             FROM replication_listings
+             WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+               AND scope=?5 AND mode=?6",
+            key.params(),
+            |row| row.get(0),
+        )?;
+        bytes = bytes
+            .checked_add(length)
+            .ok_or(StorageError::BudgetExceeded)?;
+        if bytes > Limits::default().scan_bytes {
+            return Err(StorageError::BudgetExceeded);
+        }
+    }
+    // DBとjournalの増加・行/indexの余裕を見込む。
+    check_capacity(4 * bytes + 4096 * report.unconfirmed.len() as u64)?;
     tx.execute_batch(
         "CREATE TABLE restore_relist_candidates (
             source_generation INTEGER NOT NULL,
@@ -865,6 +897,20 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
             PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode),
             FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
                 REFERENCES replication_listings(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;
+        CREATE TABLE restore_relist_listing_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            snapshot TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            observed_at TEXT NOT NULL CHECK(length(observed_at)=24),
+            record_ids BLOB NOT NULL,
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
         ) STRICT;",
     )?;
     for item in &report.unconfirmed {
@@ -891,6 +937,21 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
         {
             return Err(StorageError::Corrupt);
         }
+    }
+    // 候補表とは独立した保全記録。元の不正値も修正せずそのまま保存する。
+    let copied = tx.execute(
+        "INSERT INTO restore_relist_listing_evidence
+         SELECT l.source_generation,l.profile,l.knowledge,l.genesis,l.scope,l.mode,
+                l.snapshot,l.expires_at,l.observed_at,l.record_ids,c.original_schema_version
+         FROM replication_listings l JOIN restore_relist_candidates c
+              USING(source_generation,profile,knowledge,genesis,scope,mode)",
+        [],
+    )?;
+    if copied != report.unconfirmed.len() {
+        return Err(StorageError::Corrupt);
+    }
+    if Instant::now() >= deadline {
+        return Err(StorageError::BudgetExceeded);
     }
     Ok(())
 }

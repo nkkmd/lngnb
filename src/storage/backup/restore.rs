@@ -76,17 +76,20 @@ fn prepare_review(
     check_time(deadline)?;
     let mut conn = connection(&target, false)?;
     configure(&conn)?;
-    let (namespace, generation, disclosure_scopes, legacy_public_observations) =
-        match mark_restore_for_review(&mut conn, deadline, &backup.created_at) {
-            Ok(review) => review,
-            Err(StorageError::RestoreRelistPending) => {
-                conn.close()
-                    .map_err(|(_, error)| StorageError::Sql(error))?;
-                sync_restore_target(&target, destination, deadline)?;
-                return Err(StorageError::RestoreRelistPending);
-            }
-            Err(error) => return Err(error),
-        };
+    let review =
+        mark_restore_for_review_with_capacity(&mut conn, deadline, &backup.created_at, |bytes| {
+            check_capacity(&target, Limits::default(), bytes)
+        });
+    let (namespace, generation, disclosure_scopes, legacy_public_observations) = match review {
+        Ok(review) => review,
+        Err(StorageError::RestoreRelistPending) => {
+            conn.close()
+                .map_err(|(_, error)| StorageError::Sql(error))?;
+            sync_restore_target(&target, destination, deadline)?;
+            return Err(StorageError::RestoreRelistPending);
+        }
+        Err(error) => return Err(error),
+    };
     let generation = match evaluation {
         Some(limits) => rebuild_evaluation(conn, &target, limits, deadline)?,
         None => {
@@ -149,10 +152,20 @@ fn rebuild_evaluation(
     Ok(result.generation)
 }
 
+#[cfg(test)]
 fn mark_restore_for_review(
     conn: &mut Connection,
     deadline: Instant,
     backup_created_at: &str,
+) -> Result<([u8; 32], i64, usize, Vec<LegacyPublicObservationReview>)> {
+    mark_restore_for_review_with_capacity(conn, deadline, backup_created_at, |_| Ok(()))
+}
+
+fn mark_restore_for_review_with_capacity(
+    conn: &mut Connection,
+    deadline: Instant,
+    backup_created_at: &str,
+    check_evidence_capacity: impl FnOnce(u64) -> Result<()>,
 ) -> Result<([u8; 32], i64, usize, Vec<LegacyPublicObservationReview>)> {
     check_time(deadline)?;
     let mut namespace = [0u8; 32];
@@ -231,7 +244,12 @@ fn mark_restore_for_review(
     if !listings.unconfirmed.is_empty() {
         tx.execute_batch("ROLLBACK TO restore_relist_checks; RELEASE restore_relist_checks;")?;
         sql_inspection::run(&tx, sql_budget, || {
-            source_listing::stage_restore_relist_candidates(&tx, &listings, deadline)
+            source_listing::stage_restore_relist_candidates(
+                &tx,
+                &listings,
+                deadline,
+                check_evidence_capacity,
+            )
         })?;
         tx.pragma_update(None, "user_version", RELIST_STAGING_VERSION)?;
         check_time(deadline)?;
@@ -976,6 +994,20 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(table_count(&conn, "replication_listings"), 2);
+            assert_eq!(table_count(&conn, "restore_relist_listing_evidence"), 1);
+            let matches: u32 = conn
+                .query_row(
+                    "SELECT count(*) FROM restore_relist_listing_evidence e
+                     JOIN replication_listings l
+                     USING(source_generation,profile,knowledge,genesis,scope,mode)
+                     WHERE e.mode='metadata' AND e.snapshot=l.snapshot
+                       AND e.expires_at=l.expires_at AND e.observed_at=l.observed_at
+                       AND e.record_ids=l.record_ids AND e.original_schema_version=?1",
+                    [original_version],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(matches, 1, "{name}");
             assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
             assert!(!destination.join("lock").exists());
         }
@@ -1004,6 +1036,71 @@ mod tests {
         ));
         assert!(!destination.join("lock").exists());
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_relist_evidence_is_independent_and_capacity_failure_rolls_back() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let original = stored_identity(&conn);
+        let version = source_registry::schema_version(&conn).unwrap();
+        assert!(matches!(
+            mark_restore_for_review_with_capacity(
+                &mut conn,
+                Instant::now() + TIMEOUT,
+                TEST_BACKUP_TIME,
+                |bytes| {
+                    assert!(bytes >= 64);
+                    Err(StorageError::Capacity)
+                },
+            ),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(stored_identity(&conn), original);
+        assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+        for table in [
+            "restore_relist_candidates",
+            "restore_relist_listing_evidence",
+        ] {
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name=?1")
+                    .unwrap()
+                    .exists([table])
+                    .unwrap()
+            );
+        }
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        // 破棄用領域でのみ、将来の一覧置換を模した更新を行う。
+        conn.execute_batch(
+            "DROP TABLE restore_relist_candidates;
+             UPDATE replication_listings SET record_ids=zeroblob(32);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT record_ids FROM restore_relist_listing_evidence",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap(),
+            vec![0u8; 64]
+        );
+        assert!(matches!(
+            check_format(&conn, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
