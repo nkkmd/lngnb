@@ -557,6 +557,7 @@ mod tests {
                 discard_progress: Vec::new(),
             },
             std::time::Instant::now() + std::time::Duration::from_secs(10),
+            |_| Ok(()),
         )
         .unwrap();
         tx.commit().unwrap();

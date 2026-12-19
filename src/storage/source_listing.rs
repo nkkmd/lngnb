@@ -103,7 +103,13 @@ CREATE TABLE replication_listing_pages (
 
 pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
     // 通常schemaへ接続するまでは、形式印だけの変更でも起動を許可しない。
-    if relist_candidates_present(conn)? {
+    let staging: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+         WHERE lower(name) IN ('restore_relist_candidates','restore_relist_listing_evidence'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if staging {
         return Err(StorageError::UnsupportedFormat);
     }
     for (table, supported_since) in [
@@ -1492,6 +1498,7 @@ mod tests {
                 discard_progress: vec![1],
             },
             std::time::Instant::now() + std::time::Duration::from_secs(10),
+            |_| Ok(()),
         )
         .unwrap();
         tx.commit().unwrap();
