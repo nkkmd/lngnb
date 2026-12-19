@@ -102,6 +102,10 @@ CREATE TABLE replication_listing_pages (
 ) STRICT;";
 
 pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
+    // 通常schemaへ接続するまでは、形式印だけの変更でも起動を許可しない。
+    if relist_candidates_present(conn)? {
+        return Err(StorageError::UnsupportedFormat);
+    }
     for (table, supported_since) in [
         ("replication_listings", COMPLETE_LISTING_SCHEMA_VERSION),
         (
@@ -474,7 +478,44 @@ struct CompleteListing {
     ids: Vec<[u8; 32]>,
 }
 
+// 旧schemaでは表自体が存在しない。新しい通常schemaへ接続するまで
+// 起動検査はこの表のある領域を拒否する。
+fn relist_candidates_present(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+         WHERE lower(name)='restore_relist_candidates')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn relist_pending(conn: &Connection, key: &ScopeKey) -> Result<bool> {
+    if !relist_candidates_present(conn)? {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.restore_relist_candidates
+         WHERE source_generation=?1 AND profile=?2 AND knowledge=?3
+           AND genesis=?4 AND scope=?5 AND mode=?6)",
+        key.params(),
+        |row| row.get(0),
+    )?)
+}
+
+fn require_relist_ready(conn: &Connection, key: &ScopeKey) -> Result<()> {
+    if relist_pending(conn, key)? {
+        return Err(StorageError::RestoreRelistPending);
+    }
+    Ok(())
+}
+
 fn checked_complete_listing(conn: &Connection, key: &ScopeKey) -> Result<Option<CompleteListing>> {
+    require_relist_ready(conn, key)?;
+    load_complete_listing(conn, key)
+}
+
+// 復元準備の分類だけは保存済み候補から独立に旧一覧を検査する。
+fn load_complete_listing(conn: &Connection, key: &ScopeKey) -> Result<Option<CompleteListing>> {
     if source_registry::schema_version(conn)? < COMPLETE_LISTING_SCHEMA_VERSION {
         return Ok(None);
     }
@@ -1196,6 +1237,7 @@ impl RecordStore {
         let version = source_registry::schema_version(&self.conn)?;
         self.listing_write_capacity(version, bytes.len())?;
         let tx = self.conn.transaction()?;
+        require_relist_ready(&tx, key)?;
         upgrade(&tx, version)?;
         let count: u32 = tx.query_row(
             "SELECT count(*) FROM (SELECT 1 FROM replication_listings LIMIT ?1)",
@@ -1431,5 +1473,73 @@ mod tests {
                 1
             );
         }
+        // 形式上正規の旧一覧でも、再照合候補の目印があれば再利用しない。
+        store
+            .conn
+            .execute(
+                "UPDATE replication_listings SET record_ids=zeroblob(32) WHERE mode='metadata'",
+                [],
+            )
+            .unwrap();
+        let tx = store.conn.transaction().unwrap();
+        stage_restore_relist_candidates(
+            &tx,
+            &restore::CheckedRestoreListings {
+                unconfirmed: vec![restore::UnconfirmedListing {
+                    source_generation: key.source_generation,
+                    selection,
+                }],
+                discard_progress: vec![1],
+            },
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(matches!(
+            record_queue(&store.conn, &key, 1),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        assert!(matches!(
+            observation::read_listing(&store.conn, &key, version, 86400, None),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        assert_eq!(
+            complete_listing_ids(&store.conn, &other).unwrap(),
+            Some(vec![[0; 32]])
+        );
+        assert!(matches!(
+            store.run_source_listing(&source, None, selection, 1),
+            Err(ListingRunError::Storage(StorageError::RestoreRelistPending))
+        ));
+        assert!(matches!(
+            store.run_scheduled_listing(&name, None, selection, 1),
+            Err(ScheduledListingError::Listing(ListingRunError::Storage(
+                StorageError::RestoreRelistPending
+            )))
+        ));
+        // 専用形式印がなくても起動できない。通常schemaへの接続は後続。
+        assert!(matches!(
+            RecordStore::open(&path, Limits::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        let conn = Connection::open(path.join(DB)).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM replication_listing_pages",
+                [],
+                |row| row.get::<_, u32>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT result FROM replication_listing_observations",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "success"
+        );
     }
 }

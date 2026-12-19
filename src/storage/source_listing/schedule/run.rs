@@ -377,6 +377,7 @@ impl RecordStore {
             return Ok(None);
         };
         let key = ScopeKey::load(&self.conn, name, selection)?;
+        require_relist_ready(&self.conn, &key)?;
         let version = source_registry::schema_version(&self.conn)?;
         let Some(schedule) = read(&self.conn, &key, version)? else {
             return Ok(Some(ScheduledListingOutcome::Disabled));

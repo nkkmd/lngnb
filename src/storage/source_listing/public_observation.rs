@@ -230,6 +230,15 @@ pub(super) fn facts(conn: &Connection, key: &ScopeKey) -> Result<Option<Facts>> 
     ).optional()? else {
         return Ok(None);
     };
+    // 許可行の存在は維持し、候補の観測・件数・派生集計を公開の根拠にしない。
+    if relist_pending(conn, key)? {
+        return Ok(Some(Facts {
+            last_success: None,
+            last_attempt: None,
+            result: None,
+            coverage: Coverage::default(),
+        }));
+    }
     Ok(Some(Facts {
         last_success,
         last_attempt,
@@ -416,10 +425,12 @@ impl RecordWriter {
             MAX_DISCLOSED_PER_SCOPE + 1,
         ])?;
         let mut results = DisclosedObservations::default();
+        let mut seen = 0;
         while let Some(row) = rows.next()? {
-            if results.sources.len() >= MAX_DISCLOSED_PER_SCOPE {
+            if seen >= MAX_DISCLOSED_PER_SCOPE {
                 return Err(StorageError::Corrupt);
             }
+            seen += 1;
             let mode =
                 listing::Mode::parse(&row.get::<_, String>(1)?).ok_or(StorageError::Corrupt)?;
             let source_ref: [u8; 32] = row.get(2)?;
@@ -434,6 +445,9 @@ impl RecordWriter {
                 scope: scope.as_str(),
                 mode: mode.as_str(),
             };
+            if relist_pending(tx, &key)? {
+                continue;
+            }
             let observed = observation::read_listing(
                 tx,
                 &key,
@@ -487,6 +501,87 @@ mod tests {
         evaluation::tests::{bytes, rev},
         tests::{Temp, fixture},
     };
+
+    #[test]
+    fn relist_pending_suppresses_only_affected_public_observation() {
+        let temp = Temp::new();
+        drop(temp.store());
+        let path = temp.data();
+        let name = SourceName::parse("pending-source").unwrap();
+        SourceRegistration::check(name.clone(), "https://example.org", &[], &[])
+            .unwrap()
+            .register_stopped(&path)
+            .unwrap();
+        let genesis = fixture();
+        let selection = Selection {
+            knowledge: Id {
+                kind: Kind::Knowledge,
+                bytes: genesis.identity().knowledge,
+            },
+            genesis: genesis.id(),
+            scope: listing::Scope::Public,
+            mode: listing::Mode::Metadata,
+        };
+        let other = Selection {
+            mode: listing::Mode::WithPayloads,
+            ..selection
+        };
+        for item in [selection, other] {
+            assert!(
+                RecordStore::set_source_freshness_disclosure(&path, &name, item, true)
+                    .unwrap()
+                    .unwrap()
+            );
+        }
+        let mut writer = RecordStore::open(&path, Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let key = ScopeKey::load(&writer.store.conn, &name, selection).unwrap();
+        let tx = writer.store.conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO replication_listings
+             SELECT source_generation,profile,knowledge,genesis,scope,mode,
+                    ?1,'2000-01-01T00:10:00.000Z','2000-01-01T00:01:00.000Z',zeroblob(0)
+             FROM replication_public_scopes",
+            [format!("st1_{}", "a".repeat(52))],
+        )
+        .unwrap();
+        stage_restore_relist_candidates(
+            &tx,
+            &restore::CheckedRestoreListings {
+                unconfirmed: vec![restore::UnconfirmedListing {
+                    source_generation: key.source_generation,
+                    selection,
+                }],
+                discard_progress: Vec::new(),
+            },
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let tx = writer.store.conn.unchecked_transaction().unwrap();
+        let saved = facts(&tx, &key).unwrap().unwrap();
+        assert!(saved.last_success.is_none());
+        assert!(saved.coverage.records_complete.is_none());
+        let public = writer
+            .disclosed_source_observations(&tx, selection.knowledge, selection.genesis, "public")
+            .unwrap();
+        assert_eq!(public.sources.len(), 1);
+        assert_eq!(public.sources[0]["mode"], "with_payloads");
+        assert_eq!(public.scopes.len(), 1);
+        assert_eq!(public.scopes[0]["listing_complete"], true);
+        let count: u32 = tx
+            .query_row(
+                "SELECT count(*) FROM replication_public_scopes",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        tx.rollback().unwrap();
+        // 起動禁止のmarkerを持つテスト領域は正常終了・再開せず破棄する。
+    }
 
     #[test]
     fn only_authorized_source_scopes_change_public_freshness_and_generation() {
