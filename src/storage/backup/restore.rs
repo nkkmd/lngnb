@@ -962,7 +962,9 @@ mod tests {
             assert_eq!(original_observation, observation);
             assert!(
                 !conn
-                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='restore_disclosure_namespaces'")
+                    .prepare(
+                        "SELECT 1 FROM sqlite_schema WHERE name='restore_disclosure_namespaces'"
+                    )
                     .unwrap()
                     .exists([])
                     .unwrap()
