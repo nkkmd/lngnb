@@ -76,12 +76,10 @@ fn prepare_review(
     check_time(deadline)?;
     let mut conn = connection(&target, false)?;
     configure(&conn)?;
-    let review = mark_restore_for_review_with_capacity(
-        &mut conn,
-        deadline,
-        &backup.created_at,
-        |bytes| check_capacity(&target, Limits::default(), bytes),
-    );
+    let review =
+        mark_restore_for_review_with_capacity(&mut conn, deadline, &backup.created_at, |bytes| {
+            check_capacity(&target, Limits::default(), bytes)
+        });
     let (namespace, generation, disclosure_scopes, legacy_public_observations) = match review {
         Ok(review) => review,
         Err(StorageError::RestoreRelistPending) => {
