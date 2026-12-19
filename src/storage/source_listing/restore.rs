@@ -854,8 +854,9 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
     {
         return Err(StorageError::Corrupt);
     }
-    // 旧一覧のbytesを保全する書込みも有界にし、通常の容量余裕を確保する。
+    // 旧一覧・観測のbytesを保全する書込みも有界にし、通常の容量余裕を確保する。
     let mut bytes = 0u64;
+    let mut observations = 0usize;
     for item in &report.unconfirmed {
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
@@ -878,12 +879,31 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
         bytes = bytes
             .checked_add(length)
             .ok_or(StorageError::BudgetExceeded)?;
+        if version >= LISTING_OBSERVATION_SCHEMA_VERSION {
+            let observation_length: Option<u64> = tx
+                .query_row(
+                    "SELECT length(CAST(last_attempt_at AS BLOB))+length(CAST(clock_floor AS BLOB))
+                            +length(CAST(result AS BLOB))+coalesce(length(CAST(reason AS BLOB)),0)
+                     FROM replication_listing_observations
+                     WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+                       AND scope=?5 AND mode=?6",
+                    key.params(),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(length) = observation_length {
+                observations += 1;
+                bytes = bytes
+                    .checked_add(length)
+                    .ok_or(StorageError::BudgetExceeded)?;
+            }
+        }
         if bytes > Limits::default().scan_bytes {
             return Err(StorageError::BudgetExceeded);
         }
     }
     // DBとjournalの増加・行/indexの余裕を見込む。
-    check_capacity(4 * bytes + 4096 * report.unconfirmed.len() as u64)?;
+    check_capacity(4 * bytes + 4096 * (report.unconfirmed.len() + observations) as u64)?;
     tx.execute_batch(
         "CREATE TABLE restore_relist_candidates (
             source_generation INTEGER NOT NULL,
@@ -909,6 +929,20 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
             expires_at TEXT NOT NULL,
             observed_at TEXT NOT NULL CHECK(length(observed_at)=24),
             record_ids BLOB NOT NULL,
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;
+        CREATE TABLE restore_relist_observation_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            last_attempt_at TEXT NOT NULL,
+            clock_floor TEXT NOT NULL CHECK(clock_floor>=last_attempt_at),
+            result TEXT NOT NULL CHECK(result IN ('success','failure','incomplete')),
+            reason TEXT CHECK(reason IS NULL OR length(reason) BETWEEN 1 AND 32),
             original_schema_version INTEGER NOT NULL,
             PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
         ) STRICT;",
@@ -949,6 +983,24 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
     )?;
     if copied != report.unconfirmed.len() {
         return Err(StorageError::Corrupt);
+    }
+    // 観測行がない範囲・観測schema以前の領域に観測を捏造しない。
+    // last_successの元の値は旧一覧の保全表にあり、ここでは試行の元の値を保存する。
+    if version >= LISTING_OBSERVATION_SCHEMA_VERSION {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let copied = tx.execute(
+            "INSERT INTO restore_relist_observation_evidence
+             SELECT o.source_generation,o.profile,o.knowledge,o.genesis,o.scope,o.mode,
+                    o.last_attempt_at,o.clock_floor,o.result,o.reason,c.original_schema_version
+             FROM replication_listing_observations o JOIN restore_relist_candidates c
+                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            [],
+        )?;
+        if copied != observations {
+            return Err(StorageError::Corrupt);
+        }
     }
     if Instant::now() >= deadline {
         return Err(StorageError::BudgetExceeded);
