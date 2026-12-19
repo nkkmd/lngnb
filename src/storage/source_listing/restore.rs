@@ -695,13 +695,15 @@ impl CheckedScheduleAttempt {
             ids.get(index)
                 .is_some_and(|id| *id != key.selection.genesis.bytes)
         };
-        if phase.parent_index.is_some_and(|index| {
-            index > len || phase.parent_owned.is_some() && !is_revision(index)
-        }) || phase.payload_index.is_some_and(|index| {
-            index > len
-                || phase.evaluation && index != len
-                || phase.payload_attempts != 0 && !is_revision(index)
-        }) {
+        if phase
+            .parent_index
+            .is_some_and(|index| index > len || phase.parent_owned.is_some() && !is_revision(index))
+            || phase.payload_index.is_some_and(|index| {
+                index > len
+                    || phase.evaluation && index != len
+                    || phase.payload_attempts != 0 && !is_revision(index)
+            })
+        {
             return Err(StorageError::Corrupt);
         }
         // 実行側は全掲載Recordを保持してから親探索へ移る。一次データの
