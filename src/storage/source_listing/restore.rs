@@ -624,6 +624,7 @@ impl CheckedScheduleAttempt {
         &self,
         conn: &Connection,
         key: &ScopeKey,
+        relist_pending: bool,
         deadline: Instant,
         remaining: &mut usize,
     ) -> Result<()> {
@@ -649,19 +650,11 @@ impl CheckedScheduleAttempt {
         if self.record_snapshot.is_none() {
             return Err(StorageError::Corrupt);
         }
-        let ids = complete_listing_ids(conn, key)?.ok_or(StorageError::Corrupt)?;
-        *remaining = remaining
-            .checked_sub(ids.len())
-            .ok_or(StorageError::BudgetExceeded)?;
-        let len = ids.len();
-        let is_revision = |index: usize| {
-            ids.get(index)
-                .is_some_and(|id| *id != key.selection.genesis.bytes)
-        };
+        // 一覧の件数・掲載IDに依存しない段階条件は候補でも検査する。
         if let Some(index) = phase.parent_index {
-            if index > len
+            if index > MAX_RETAINED_IDS
                 || phase.parent_blocked && index == 0
-                || phase.parent_owned.is_some() && !is_revision(index)
+                || phase.parent_owned.is_some() && index == MAX_RETAINED_IDS
                 || self.outcome == "complete"
                     && (index != 0 || phase.parent_blocked || phase.parent_owned.is_some())
                 || self.outcome == "running" && phase.parent_owned.is_none()
@@ -672,11 +665,11 @@ impl CheckedScheduleAttempt {
             }
         }
         if let Some(index) = phase.payload_index {
-            if index > len
+            if index > MAX_RETAINED_IDS
                 || phase.payload_blocked && index == 0
-                || phase.evaluation && (index != len || phase.payload_attempts != 0)
+                || phase.evaluation && phase.payload_attempts != 0
                 || phase.payload_attempts != 0
-                    && (!is_revision(index)
+                    && (index == MAX_RETAINED_IDS
                         || !matches!(self.outcome.as_str(), "running" | "partial")
                         || !schedule::valid_payload_attempt_delay(phase.payload_attempts, delay))
             {
@@ -686,6 +679,30 @@ impl CheckedScheduleAttempt {
         if phase.evaluation
             && (!matches!(self.outcome.as_str(), "running" | "complete")
                 || !schedule::valid_step_delay(delay))
+        {
+            return Err(StorageError::Corrupt);
+        }
+        // 候補の位置は旧一覧との対応を証明できず、取得再開には使用しない。
+        if relist_pending {
+            return Ok(());
+        }
+        let ids = complete_listing_ids(conn, key)?.ok_or(StorageError::Corrupt)?;
+        *remaining = remaining
+            .checked_sub(ids.len())
+            .ok_or(StorageError::BudgetExceeded)?;
+        let len = ids.len();
+        let is_revision = |index: usize| {
+            ids.get(index)
+                .is_some_and(|id| *id != key.selection.genesis.bytes)
+        };
+        if phase
+            .parent_index
+            .is_some_and(|index| index > len || phase.parent_owned.is_some() && !is_revision(index))
+            || phase.payload_index.is_some_and(|index| {
+                index > len
+                    || phase.evaluation && index != len
+                    || phase.payload_attempts != 0 && !is_revision(index)
+            })
         {
             return Err(StorageError::Corrupt);
         }
@@ -706,9 +723,11 @@ impl CheckedScheduleAttempt {
 
 /// 設定監査と確定一覧の検査後に、定期試行の時刻・結果・取得snapshot・段階を照合する。
 /// 時計逆行で時刻を更新せず、旧schemaには存在しないsnapshotを補完しない。
+/// 再照合候補では一覧に依存しない条件に限り検査し、元の位置は再利用しない。
 pub(in crate::storage) fn checked_schedule_attempts(
     conn: &Connection,
     sources: &[i64],
+    unconfirmed: &[UnconfirmedListing],
     deadline: Instant,
 ) -> Result<Vec<CheckedScheduleAttempt>> {
     let version = source_registry::schema_version(conn)?;
@@ -754,6 +773,9 @@ pub(in crate::storage) fn checked_schedule_attempts(
             return Err(StorageError::BudgetExceeded);
         }
         let key = scope_key(row, sources)?;
+        let relist_pending = unconfirmed.iter().any(|item| {
+            item.source_generation == key.source_generation && item.selection == key.selection
+        });
         let last_clock: i64 = row.get(6)?;
         let next_attempt: i64 = row.get(7)?;
         let outcome: String = row.get(8)?;
@@ -772,8 +794,12 @@ pub(in crate::storage) fn checked_schedule_attempts(
             })
             || outcome == "failed" && record_snapshot.is_some()
             || record_snapshot.as_ref().is_some_and(|snapshot| {
-                listing_snapshot.as_ref() != Some(snapshot)
-                    || super::super::listing::parse_token(snapshot, "st1_").is_none()
+                let unknown_listing_snapshot = relist_pending
+                    && listing_snapshot.as_ref().is_some_and(|saved| {
+                        super::super::listing::parse_token(saved, "st1_").is_none()
+                    });
+                super::super::listing::parse_token(snapshot, "st1_").is_none()
+                    || !unknown_listing_snapshot && listing_snapshot.as_ref() != Some(snapshot)
             })
         {
             return Err(StorageError::Corrupt);
@@ -795,7 +821,7 @@ pub(in crate::storage) fn checked_schedule_attempts(
                 evaluation: row.get(20)?,
             },
         };
-        attempt.check_phase(conn, &key, deadline, &mut remaining)?;
+        attempt.check_phase(conn, &key, relist_pending, deadline, &mut remaining)?;
         checked.push(attempt);
     }
     Ok(checked)
