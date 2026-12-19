@@ -572,9 +572,11 @@ mod tests {
         assert_eq!(public.scopes.len(), 1);
         assert_eq!(public.scopes[0]["listing_complete"], true);
         let count: u32 = tx
-            .query_row("SELECT count(*) FROM replication_public_scopes", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM replication_public_scopes",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(count, 2);
         tx.rollback().unwrap();
