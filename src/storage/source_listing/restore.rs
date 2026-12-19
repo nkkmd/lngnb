@@ -852,9 +852,7 @@ pub(in crate::storage) fn checked_restore_listings(
         if !listing::valid_expiry(&observed) {
             return Err(StorageError::Corrupt);
         }
-        let ids = if super::super::listing::parse_token(&snapshot, "st1_").is_none()
-            || !listing::valid_expiry(&expiry)
-        {
+        let ids = if check_listing_header(&snapshot, &expiry, &observed).is_err() {
             None
         } else {
             match complete_listing_ids(conn, &key) {

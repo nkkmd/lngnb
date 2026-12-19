@@ -303,14 +303,8 @@ fn observation(conn: &Connection, key: &ScopeKey, version: i64) -> Result<Option
 }
 
 fn listing_snapshot(conn: &Connection, key: &ScopeKey) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT snapshot FROM replication_listings WHERE source_generation=?1
-             AND profile=?2 AND knowledge=?3 AND genesis=?4 AND scope=?5 AND mode=?6",
-            key.params(),
-            |row| row.get(0),
-        )
-        .optional()?)
+    // 評価段階も含め、保存済みsnapshotだけの一致で再開しない。
+    Ok(checked_complete_listing(conn, key)?.map(|saved| saved.snapshot))
 }
 
 fn now(conn: &Connection) -> Result<i64> {
@@ -429,6 +423,8 @@ impl RecordStore {
                 }
             }
         }
+        // 旧一覧の不整合で停止する場合は、定期試行の元の位置・時刻も残す。
+        let _ = checked_complete_listing(&self.conn, &key)?;
         self.prepare_schedule_phase(version)?;
         let tx = self.conn.transaction().map_err(StorageError::from)?;
         save(&tx, &key, started, INTERRUPTED_DELAY, "running", None)?;

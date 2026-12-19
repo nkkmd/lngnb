@@ -301,7 +301,8 @@ pub(super) fn read_listing(
     } else {
         let [source, profile, knowledge, genesis, scope, mode] = key.params();
         conn.query_row(
-            "SELECT observed_at,length(record_ids),unixepoch(?7),unixepoch(observed_at)
+            "SELECT observed_at,length(record_ids),unixepoch(?7),unixepoch(observed_at),
+                    snapshot,expires_at
              FROM replication_listings
              WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
              AND scope=?5 AND mode=?6",
@@ -312,6 +313,8 @@ pub(super) fn read_listing(
                     row.get::<_, usize>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             },
         )
@@ -319,7 +322,8 @@ pub(super) fn read_listing(
     };
     let (last_success_at, listed_count, age_seconds, assessment) = match complete {
         None => (None, None, None, "unobserved"),
-        Some((time, len, wall, observed)) => {
+        Some((time, len, wall, observed, snapshot, expiry)) => {
+            check_listing_header(&snapshot, &expiry, &time)?;
             if len % 32 != 0 || len > 32 * MAX_RETAINED_IDS {
                 return Err(StorageError::Corrupt);
             }
