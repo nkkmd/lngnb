@@ -2375,9 +2375,7 @@ mod tests {
                 assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
                 assert!(
                     !conn
-                        .prepare(
-                            "SELECT 1 FROM sqlite_schema WHERE name GLOB 'restore_relist_*'"
-                        )
+                        .prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'restore_relist_*'")
                         .unwrap()
                         .exists([])
                         .unwrap()
