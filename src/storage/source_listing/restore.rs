@@ -1408,18 +1408,15 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
         }
     }
     // 確認済み範囲の全保全表を元の値のまま保存する。
-    for ((table, since, select), expected) in relist_evidence_selects(version)
-        .into_iter()
-        .zip([
-            report.unconfirmed.len(),
-            observations,
-            progresses,
-            pages,
-            frontier,
-            attempts,
-            schedule_attempts,
-        ])
-    {
+    for ((table, since, select), expected) in relist_evidence_selects(version).into_iter().zip([
+        report.unconfirmed.len(),
+        observations,
+        progresses,
+        pages,
+        frontier,
+        attempts,
+        schedule_attempts,
+    ]) {
         if version < since {
             continue;
         }

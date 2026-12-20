@@ -1068,7 +1068,8 @@ mod tests {
         prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         let mut conn = Connection::open(destination.join(DB)).unwrap();
         let version = source_registry::schema_version(&conn).unwrap();
-        let sources = source_registry::checked_generations(&conn, Instant::now() + TIMEOUT).unwrap();
+        let sources =
+            source_registry::checked_generations(&conn, Instant::now() + TIMEOUT).unwrap();
         let report = source_listing::checked_restore_listings(
             &conn,
             &sources,
@@ -2297,7 +2298,8 @@ mod tests {
             [manual_parent.bytes],
         )
         .unwrap();
-        let sources = source_registry::checked_generations(&conn, Instant::now() + TIMEOUT).unwrap();
+        let sources =
+            source_registry::checked_generations(&conn, Instant::now() + TIMEOUT).unwrap();
         let report = source_listing::checked_restore_listings(
             &conn,
             &sources,
