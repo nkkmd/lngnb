@@ -839,6 +839,366 @@ pub(in crate::storage) struct CheckedRestoreListings {
     pub discard_progress: Vec<i64>,
 }
 
+const RELIST_STAGING_SCHEMA: &str = "CREATE TABLE restore_relist_candidates (
+            source_generation INTEGER NOT NULL,
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            observed_at TEXT NOT NULL CHECK(length(observed_at)=24),
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode),
+            FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
+                REFERENCES replication_listings(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;
+        CREATE TABLE restore_relist_listing_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            snapshot TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            observed_at TEXT NOT NULL CHECK(length(observed_at)=24),
+            record_ids BLOB NOT NULL,
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;
+        CREATE TABLE restore_relist_observation_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            last_attempt_at TEXT NOT NULL,
+            clock_floor TEXT NOT NULL CHECK(clock_floor>=last_attempt_at),
+            result TEXT NOT NULL CHECK(result IN ('success','failure','incomplete')),
+            reason TEXT CHECK(reason IS NULL OR length(reason) BETWEEN 1 AND 32),
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;
+        CREATE TABLE restore_relist_progress_evidence (
+            id INTEGER PRIMARY KEY,
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            snapshot TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            page_size INTEGER NOT NULL,
+            original_schema_version INTEGER NOT NULL,
+            UNIQUE(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;
+        CREATE TABLE restore_relist_page_evidence (
+            progress INTEGER NOT NULL REFERENCES restore_relist_progress_evidence(id),
+            offset INTEGER NOT NULL,
+            cursor TEXT NOT NULL,
+            ids BLOB NOT NULL,
+            PRIMARY KEY(progress,offset)
+        ) STRICT;
+        CREATE TABLE restore_relist_frontier_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            root_id BLOB NOT NULL CHECK(length(root_id)=32),
+            record_id BLOB NOT NULL CHECK(length(record_id)=32),
+            depth INTEGER NOT NULL CHECK(depth BETWEEN 0 AND 100000),
+            kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+            state INTEGER NOT NULL CHECK(state IN (0,1,2,3)),
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode,root_id,record_id)
+        ) STRICT;
+        CREATE TABLE restore_relist_attempt_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            record_id BLOB NOT NULL CHECK(length(record_id)=32),
+            attempts INTEGER NOT NULL CHECK(attempts BETWEEN 1 AND 4),
+            last_at INTEGER NOT NULL CHECK(last_at>=0),
+            next_at INTEGER CHECK(next_at IS NULL OR (next_at>=last_at AND attempts<4)),
+            reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 32),
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode,record_id)
+        ) STRICT;
+        CREATE TABLE restore_relist_schedule_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            last_clock INTEGER NOT NULL CHECK(last_clock>=0),
+            next_attempt INTEGER NOT NULL CHECK(next_attempt>=last_clock),
+            outcome TEXT NOT NULL CHECK(outcome IN ('running','partial','complete','failed')),
+            record_snapshot TEXT CHECK(record_snapshot IS NULL OR length(record_snapshot)=56),
+            parent_index INTEGER CHECK(parent_index IS NULL OR parent_index BETWEEN 0 AND 100000),
+            parent_blocked INTEGER CHECK(parent_blocked IN (0,1)),
+            parent_owned INTEGER CHECK(parent_owned IN (0,1)),
+            payload_index INTEGER CHECK(payload_index IS NULL OR payload_index BETWEEN 0 AND 100000),
+            payload_blocked INTEGER CHECK(payload_blocked IN (0,1)),
+            payload_attempts INTEGER CHECK(payload_attempts BETWEEN 0 AND 4),
+            evaluation INTEGER CHECK(evaluation IN (0,1)),
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;";
+
+// 元の運用台帳からの射影を保存処理と移行前の再照合で共用する。
+fn relist_evidence_selects(version: i64) -> [(&'static str, i64, String); 7] {
+    let schedule_snapshot = if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
+        "a.record_snapshot"
+    } else {
+        "NULL"
+    };
+    let parent = if version >= SOURCE_PARENT_PHASE_SCHEMA_VERSION {
+        "a.parent_index,a.parent_blocked,a.parent_owned"
+    } else {
+        "NULL,NULL,NULL"
+    };
+    let payload = if version >= SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION {
+        "a.payload_index,a.payload_blocked,a.payload_attempts"
+    } else {
+        "NULL,NULL,NULL"
+    };
+    let evaluation = if version >= SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+        "a.evaluation"
+    } else {
+        "NULL"
+    };
+    [
+        (
+            "restore_relist_listing_evidence",
+            COMPLETE_LISTING_SCHEMA_VERSION,
+            String::from(
+                "SELECT l.source_generation,l.profile,l.knowledge,l.genesis,l.scope,l.mode,
+                l.snapshot,l.expires_at,l.observed_at,l.record_ids,c.original_schema_version
+         FROM replication_listings l JOIN restore_relist_candidates c
+              USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            ),
+        ),
+        (
+            "restore_relist_observation_evidence",
+            LISTING_OBSERVATION_SCHEMA_VERSION,
+            String::from(
+                "SELECT o.source_generation,o.profile,o.knowledge,o.genesis,o.scope,o.mode,
+                    o.last_attempt_at,o.clock_floor,o.result,o.reason,c.original_schema_version
+             FROM replication_listing_observations o JOIN restore_relist_candidates c
+                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            ),
+        ),
+        (
+            "restore_relist_progress_evidence",
+            LISTING_PROGRESS_SCHEMA_VERSION,
+            String::from(
+                "SELECT p.id,p.source_generation,p.profile,p.knowledge,p.genesis,p.scope,p.mode,
+                    p.snapshot,p.expires_at,p.started_at,p.page_size,c.original_schema_version
+             FROM replication_listing_progress p JOIN restore_relist_candidates c
+                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            ),
+        ),
+        (
+            "restore_relist_page_evidence",
+            LISTING_PROGRESS_SCHEMA_VERSION,
+            String::from(
+                "SELECT p.progress,p.offset,p.cursor,p.ids
+                 FROM replication_listing_pages p JOIN replication_listing_progress g ON g.id=p.progress
+                 JOIN restore_relist_candidates c USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            ),
+        ),
+        (
+            "restore_relist_frontier_evidence",
+            PARENT_FRONTIER_SCHEMA_VERSION,
+            String::from(
+                "SELECT f.source_generation,f.profile,f.knowledge,f.genesis,f.scope,f.mode,
+                    f.root_id,f.record_id,f.depth,f.kind,f.state,c.original_schema_version
+             FROM replication_parent_frontier f JOIN restore_relist_candidates c
+                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            ),
+        ),
+        (
+            "restore_relist_attempt_evidence",
+            RECORD_RETRY_SCHEMA_VERSION,
+            String::from(
+                "SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
+                    a.record_id,a.attempts,a.last_at,a.next_at,a.reason,c.original_schema_version
+             FROM replication_record_attempts a JOIN restore_relist_candidates c
+                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            ),
+        ),
+        (
+            "restore_relist_schedule_evidence",
+            SOURCE_ATTEMPT_SCHEMA_VERSION,
+            format!(
+                "SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
+                        a.last_clock,a.next_attempt,a.outcome,{schedule_snapshot} AS record_snapshot,
+                        {parent},{payload},{evaluation},c.original_schema_version
+                 FROM replication_schedule_attempts a JOIN restore_relist_candidates c
+                      USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            ),
+        ),
+    ]
+}
+
+// 移行前にも同じ検査を使う。候補の分類と元schemaは別途検査済みのものを渡す。
+/// これは保全表との一致検査であり、旧一覧の正当性や復元成功を証明しない。
+pub(in crate::storage) fn check_relist_staging_evidence(
+    conn: &Connection,
+    version: i64,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+) -> Result<()> {
+    if report.unconfirmed.is_empty()
+        || report.unconfirmed.len() > MAX_LISTINGS as usize
+        || !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+            .contains(&version)
+    {
+        return Err(StorageError::Corrupt);
+    }
+    // 現形式の全表・制約を要求する。旧準備形式は専用移行ができるまで拒否する。
+    let mut tables = 0;
+    for definition in RELIST_STAGING_SCHEMA.split(';').map(str::trim) {
+        if definition.is_empty() {
+            continue;
+        }
+        let name = definition
+            .strip_prefix("CREATE TABLE ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .ok_or(StorageError::Corrupt)?;
+        let saved: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if saved.as_deref() != Some(definition) {
+            return Err(StorageError::UnsupportedFormat);
+        }
+        tables += 1;
+    }
+    let (objects, triggers): (usize, bool) = conn.query_row(
+        "SELECT count(*), EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
+             AND lower(tbl_name) GLOB 'restore_relist_*')
+         FROM main.sqlite_schema WHERE lower(name) GLOB 'restore_relist_*'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if objects != tables || triggers {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    let count: usize = conn.query_row(
+        "SELECT count(*) FROM restore_relist_candidates",
+        [],
+        |row| row.get(0),
+    )?;
+    if count != report.unconfirmed.len() {
+        return Err(StorageError::Corrupt);
+    }
+    for item in &report.unconfirmed {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let key = ScopeKey {
+            source_generation: item.source_generation,
+            selection: item.selection,
+            scope: item.selection.scope.as_str(),
+            mode: item.selection.mode.as_str(),
+        };
+        let matched: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM restore_relist_candidates c
+             JOIN replication_listings l USING(source_generation,profile,knowledge,genesis,scope,mode)
+             WHERE c.source_generation=?1 AND c.profile=?2 AND c.knowledge=?3 AND c.genesis=?4
+               AND c.scope=?5 AND c.mode=?6 AND c.observed_at IS l.observed_at
+               AND c.original_schema_version=?7)",
+            params![
+                key.source_generation,
+                PROFILE,
+                key.selection.knowledge.bytes,
+                key.selection.genesis.bytes,
+                key.scope,
+                key.mode,
+                version,
+            ],
+            |row| row.get(0),
+        )?;
+        if !matched {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut expected_records = limits.scan_records;
+    let mut expected_bytes = limits.scan_bytes;
+    for ((table, since, select), columns) in relist_evidence_selects(version).into_iter().zip([
+        "record_ids,snapshot,expires_at,observed_at",
+        "last_attempt_at,clock_floor,result,reason",
+        "snapshot,expires_at,started_at",
+        "cursor,ids",
+        "root_id,record_id",
+        "record_id,reason",
+        "outcome,record_snapshot",
+    ]) {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let size = columns
+            .split(',')
+            .map(|column| format!("coalesce(length(CAST({column} AS BLOB)),0)"))
+            .collect::<Vec<_>>()
+            .join("+");
+        // 比較に先立ち、保全側と元台帳側それぞれの全行数・可変長bytesを制限する。
+        let measure = |query: &str, rows: &mut u64, bytes: &mut u64| -> Result<u64> {
+            let (count, length): (u64, u64) = conn.query_row(
+                &format!("SELECT count(*),coalesce(sum({size}),0) FROM ({query})"),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            *rows = rows
+                .checked_sub(count)
+                .ok_or(StorageError::BudgetExceeded)?;
+            *bytes = bytes
+                .checked_sub(length)
+                .ok_or(StorageError::BudgetExceeded)?;
+            Ok(count)
+        };
+        let actual = measure(&format!("SELECT * FROM {table}"), &mut records, &mut bytes)?;
+        if version < since {
+            if actual != 0 {
+                return Err(StorageError::Corrupt);
+            }
+            continue;
+        }
+        if actual != measure(&select, &mut expected_records, &mut expected_bytes)?
+            || conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT * FROM {table} EXCEPT {select})
+                          OR EXISTS({select} EXCEPT SELECT * FROM {table})"
+                ),
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(StorageError::BudgetExceeded);
+    }
+    Ok(())
+}
+
 // 呼出側で通常利用を拒否する形式印と同一transactionで確定する。
 pub(in crate::storage) fn stage_restore_relist_candidates(
     tx: &Transaction<'_>,
@@ -1021,122 +1381,7 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
         + attempts
         + schedule_attempts;
     check_capacity(4 * bytes + 4096 * rows as u64)?;
-    tx.execute_batch(
-        "CREATE TABLE restore_relist_candidates (
-            source_generation INTEGER NOT NULL,
-            profile TEXT NOT NULL,
-            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
-            genesis BLOB NOT NULL CHECK(length(genesis)=32),
-            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
-            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
-            observed_at TEXT NOT NULL CHECK(length(observed_at)=24),
-            original_schema_version INTEGER NOT NULL,
-            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode),
-            FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
-                REFERENCES replication_listings(source_generation,profile,knowledge,genesis,scope,mode)
-        ) STRICT;
-        CREATE TABLE restore_relist_listing_evidence (
-            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
-            profile TEXT NOT NULL,
-            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
-            genesis BLOB NOT NULL CHECK(length(genesis)=32),
-            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
-            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
-            snapshot TEXT NOT NULL,
-            expires_at TEXT NOT NULL,
-            observed_at TEXT NOT NULL CHECK(length(observed_at)=24),
-            record_ids BLOB NOT NULL,
-            original_schema_version INTEGER NOT NULL,
-            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
-        ) STRICT;
-        CREATE TABLE restore_relist_observation_evidence (
-            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
-            profile TEXT NOT NULL,
-            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
-            genesis BLOB NOT NULL CHECK(length(genesis)=32),
-            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
-            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
-            last_attempt_at TEXT NOT NULL,
-            clock_floor TEXT NOT NULL CHECK(clock_floor>=last_attempt_at),
-            result TEXT NOT NULL CHECK(result IN ('success','failure','incomplete')),
-            reason TEXT CHECK(reason IS NULL OR length(reason) BETWEEN 1 AND 32),
-            original_schema_version INTEGER NOT NULL,
-            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
-        ) STRICT;
-        CREATE TABLE restore_relist_progress_evidence (
-            id INTEGER PRIMARY KEY,
-            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
-            profile TEXT NOT NULL,
-            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
-            genesis BLOB NOT NULL CHECK(length(genesis)=32),
-            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
-            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
-            snapshot TEXT NOT NULL,
-            expires_at TEXT NOT NULL,
-            started_at TEXT NOT NULL,
-            page_size INTEGER NOT NULL,
-            original_schema_version INTEGER NOT NULL,
-            UNIQUE(source_generation,profile,knowledge,genesis,scope,mode)
-        ) STRICT;
-        CREATE TABLE restore_relist_page_evidence (
-            progress INTEGER NOT NULL REFERENCES restore_relist_progress_evidence(id),
-            offset INTEGER NOT NULL,
-            cursor TEXT NOT NULL,
-            ids BLOB NOT NULL,
-            PRIMARY KEY(progress,offset)
-        ) STRICT;
-        CREATE TABLE restore_relist_frontier_evidence (
-            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
-            profile TEXT NOT NULL,
-            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
-            genesis BLOB NOT NULL CHECK(length(genesis)=32),
-            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
-            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
-            root_id BLOB NOT NULL CHECK(length(root_id)=32),
-            record_id BLOB NOT NULL CHECK(length(record_id)=32),
-            depth INTEGER NOT NULL CHECK(depth BETWEEN 0 AND 100000),
-            kind INTEGER NOT NULL CHECK(kind IN (0,1)),
-            state INTEGER NOT NULL CHECK(state IN (0,1,2,3)),
-            original_schema_version INTEGER NOT NULL,
-            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode,root_id,record_id)
-        ) STRICT;
-        CREATE TABLE restore_relist_attempt_evidence (
-            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
-            profile TEXT NOT NULL,
-            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
-            genesis BLOB NOT NULL CHECK(length(genesis)=32),
-            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
-            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
-            record_id BLOB NOT NULL CHECK(length(record_id)=32),
-            attempts INTEGER NOT NULL CHECK(attempts BETWEEN 1 AND 4),
-            last_at INTEGER NOT NULL CHECK(last_at>=0),
-            next_at INTEGER CHECK(next_at IS NULL OR (next_at>=last_at AND attempts<4)),
-            reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 32),
-            original_schema_version INTEGER NOT NULL,
-            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode,record_id)
-        ) STRICT;
-        CREATE TABLE restore_relist_schedule_evidence (
-            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
-            profile TEXT NOT NULL,
-            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
-            genesis BLOB NOT NULL CHECK(length(genesis)=32),
-            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
-            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
-            last_clock INTEGER NOT NULL CHECK(last_clock>=0),
-            next_attempt INTEGER NOT NULL CHECK(next_attempt>=last_clock),
-            outcome TEXT NOT NULL CHECK(outcome IN ('running','partial','complete','failed')),
-            record_snapshot TEXT CHECK(record_snapshot IS NULL OR length(record_snapshot)=56),
-            parent_index INTEGER CHECK(parent_index IS NULL OR parent_index BETWEEN 0 AND 100000),
-            parent_blocked INTEGER CHECK(parent_blocked IN (0,1)),
-            parent_owned INTEGER CHECK(parent_owned IN (0,1)),
-            payload_index INTEGER CHECK(payload_index IS NULL OR payload_index BETWEEN 0 AND 100000),
-            payload_blocked INTEGER CHECK(payload_blocked IN (0,1)),
-            payload_attempts INTEGER CHECK(payload_attempts BETWEEN 0 AND 4),
-            evaluation INTEGER CHECK(evaluation IN (0,1)),
-            original_schema_version INTEGER NOT NULL,
-            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
-        ) STRICT;",
-    )?;
+    tx.execute_batch(RELIST_STAGING_SCHEMA)?;
     for item in &report.unconfirmed {
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
@@ -1162,126 +1407,23 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
             return Err(StorageError::Corrupt);
         }
     }
-    // 候補表とは独立した保全記録。元の不正値も修正せずそのまま保存する。
-    let copied = tx.execute(
-        "INSERT INTO restore_relist_listing_evidence
-         SELECT l.source_generation,l.profile,l.knowledge,l.genesis,l.scope,l.mode,
-                l.snapshot,l.expires_at,l.observed_at,l.record_ids,c.original_schema_version
-         FROM replication_listings l JOIN restore_relist_candidates c
-              USING(source_generation,profile,knowledge,genesis,scope,mode)",
-        [],
-    )?;
-    if copied != report.unconfirmed.len() {
-        return Err(StorageError::Corrupt);
-    }
-    // 観測行がない範囲・観測schema以前の領域に観測を捏造しない。
-    // last_successの元の値は旧一覧の保全表にあり、ここでは試行の元の値を保存する。
-    if version >= LISTING_OBSERVATION_SCHEMA_VERSION {
-        if Instant::now() >= deadline {
-            return Err(StorageError::BudgetExceeded);
-        }
-        let copied = tx.execute(
-            "INSERT INTO restore_relist_observation_evidence
-             SELECT o.source_generation,o.profile,o.knowledge,o.genesis,o.scope,o.mode,
-                    o.last_attempt_at,o.clock_floor,o.result,o.reason,c.original_schema_version
-             FROM replication_listing_observations o JOIN restore_relist_candidates c
-                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
-            [],
-        )?;
-        if copied != observations {
-            return Err(StorageError::Corrupt);
-        }
-    }
-    if version >= LISTING_PROGRESS_SCHEMA_VERSION {
-        if Instant::now() >= deadline {
-            return Err(StorageError::BudgetExceeded);
-        }
-        let copied = tx.execute(
-            "INSERT INTO restore_relist_progress_evidence
-             SELECT p.id,p.source_generation,p.profile,p.knowledge,p.genesis,p.scope,p.mode,
-                    p.snapshot,p.expires_at,p.started_at,p.page_size,c.original_schema_version
-             FROM replication_listing_progress p JOIN restore_relist_candidates c
-                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
-            [],
-        )?;
-        if copied != progresses {
-            return Err(StorageError::Corrupt);
-        }
-        if Instant::now() >= deadline {
-            return Err(StorageError::BudgetExceeded);
-        }
-        let copied = tx.execute(
-            "INSERT INTO restore_relist_page_evidence
-             SELECT p.progress,p.offset,p.cursor,p.ids
-             FROM replication_listing_pages p JOIN restore_relist_progress_evidence e
-                  ON e.id=p.progress",
-            [],
-        )?;
-        if copied != pages {
-            return Err(StorageError::Corrupt);
-        }
-    }
-    for (since, sql, expected) in [
-        (
-            PARENT_FRONTIER_SCHEMA_VERSION,
-            "INSERT INTO restore_relist_frontier_evidence
-             SELECT f.source_generation,f.profile,f.knowledge,f.genesis,f.scope,f.mode,
-                    f.root_id,f.record_id,f.depth,f.kind,f.state,c.original_schema_version
-             FROM replication_parent_frontier f JOIN restore_relist_candidates c
-                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
-            frontier,
-        ),
-        (
-            RECORD_RETRY_SCHEMA_VERSION,
-            "INSERT INTO restore_relist_attempt_evidence
-             SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
-                    a.record_id,a.attempts,a.last_at,a.next_at,a.reason,c.original_schema_version
-             FROM replication_record_attempts a JOIN restore_relist_candidates c
-                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
-            attempts,
-        ),
-    ] {
+    // 確認済み範囲の全保全表を元の値のまま保存する。
+    for ((table, since, select), expected) in relist_evidence_selects(version).into_iter().zip([
+        report.unconfirmed.len(),
+        observations,
+        progresses,
+        pages,
+        frontier,
+        attempts,
+        schedule_attempts,
+    ]) {
         if version < since {
             continue;
         }
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
         }
-        if tx.execute(sql, [])? != expected {
-            return Err(StorageError::Corrupt);
-        }
-    }
-    if version >= SOURCE_ATTEMPT_SCHEMA_VERSION {
-        if Instant::now() >= deadline {
-            return Err(StorageError::BudgetExceeded);
-        }
-        let parent = if version >= SOURCE_PARENT_PHASE_SCHEMA_VERSION {
-            "a.parent_index,a.parent_blocked,a.parent_owned"
-        } else {
-            "NULL,NULL,NULL"
-        };
-        let payload = if version >= SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION {
-            "a.payload_index,a.payload_blocked,a.payload_attempts"
-        } else {
-            "NULL,NULL,NULL"
-        };
-        let evaluation = if version >= SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
-            "a.evaluation"
-        } else {
-            "NULL"
-        };
-        let copied = tx.execute(
-            &format!(
-                "INSERT INTO restore_relist_schedule_evidence
-                 SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
-                        a.last_clock,a.next_attempt,a.outcome,{schedule_snapshot},
-                        {parent},{payload},{evaluation},c.original_schema_version
-                 FROM replication_schedule_attempts a JOIN restore_relist_candidates c
-                      USING(source_generation,profile,knowledge,genesis,scope,mode)"
-            ),
-            [],
-        )?;
-        if copied != schedule_attempts {
+        if tx.execute(&format!("INSERT INTO {table} {select}"), [])? != expected {
             return Err(StorageError::Corrupt);
         }
     }

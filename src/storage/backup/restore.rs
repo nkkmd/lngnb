@@ -251,6 +251,10 @@ fn mark_restore_for_review_with_capacity(
                 check_evidence_capacity,
             )
         })?;
+        let version = source_registry::schema_version(&tx)?;
+        sql_inspection::run(&tx, sql_budget, || {
+            source_listing::check_relist_staging_evidence(&tx, version, &listings, deadline)
+        })?;
         tx.pragma_update(None, "user_version", RELIST_STAGING_VERSION)?;
         check_time(deadline)?;
         tx.commit()?;
@@ -1048,6 +1052,99 @@ mod tests {
             check_format(&conn, SqlInspectionBudget::default()),
             Err(StorageError::UnsupportedFormat)
         ));
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_relist_staging_recheck_rejects_changed_or_missing_evidence() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let version = source_registry::schema_version(&conn).unwrap();
+        let sources =
+            source_registry::checked_generations(&conn, Instant::now() + TIMEOUT).unwrap();
+        let report = source_listing::checked_restore_listings(
+            &conn,
+            &sources,
+            TEST_BACKUP_TIME,
+            Instant::now() + TIMEOUT,
+        )
+        .unwrap();
+        let identity = stored_identity(&conn);
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        let check = |conn: &Connection| {
+            source_listing::check_relist_staging_evidence(
+                conn,
+                version,
+                &report,
+                Instant::now() + TIMEOUT,
+            )
+        };
+        check(&conn).unwrap();
+        for damage in [
+            "UPDATE restore_relist_candidates SET original_schema_version=41",
+            "UPDATE restore_relist_candidates SET observed_at='2000-01-01T00:02:00.000Z'",
+            "UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(32)",
+            "UPDATE restore_relist_observation_evidence SET reason=NULL",
+            "UPDATE restore_relist_progress_evidence SET page_size=3",
+            "DELETE FROM restore_relist_page_evidence",
+            "UPDATE replication_listing_pages SET ids=zeroblob(32) WHERE progress=1",
+            "INSERT INTO restore_relist_page_evidence SELECT progress,offset+1,cursor,ids
+                 FROM restore_relist_page_evidence",
+        ] {
+            conn.execute_batch("SAVEPOINT evidence_damage").unwrap();
+            conn.execute_batch(damage).unwrap();
+            assert!(
+                matches!(check(&conn), Err(StorageError::Corrupt)),
+                "{damage}"
+            );
+            conn.execute_batch("ROLLBACK TO evidence_damage; RELEASE evidence_damage")
+                .unwrap();
+            check(&conn).unwrap();
+        }
+        for damage in [
+            "DROP TABLE restore_relist_schedule_evidence",
+            "ALTER TABLE restore_relist_attempt_evidence ADD COLUMN unexpected INTEGER",
+            "CREATE TABLE restore_relist_unknown (unexpected INTEGER)",
+            "CREATE TRIGGER unexpected AFTER INSERT ON restore_relist_listing_evidence
+             BEGIN SELECT 1; END",
+        ] {
+            conn.execute_batch("SAVEPOINT evidence_damage").unwrap();
+            conn.execute_batch(damage).unwrap();
+            assert!(
+                matches!(check(&conn), Err(StorageError::UnsupportedFormat)),
+                "{damage}"
+            );
+            conn.execute_batch("ROLLBACK TO evidence_damage; RELEASE evidence_damage")
+                .unwrap();
+            check(&conn).unwrap();
+        }
+        conn.execute_batch(
+            "SAVEPOINT evidence_budget;
+             WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+             INSERT INTO restore_relist_page_evidence
+             SELECT 1,n,printf('%056d',n),zeroblob(32) FROM numbers;",
+        )
+        .unwrap();
+        assert!(matches!(check(&conn), Err(StorageError::BudgetExceeded)));
+        conn.execute_batch("ROLLBACK TO evidence_budget; RELEASE evidence_budget")
+            .unwrap();
+        check(&conn).unwrap();
+        assert_eq!(stored_identity(&conn), identity);
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_STAGING_VERSION
+        );
         assert!(!destination.join("lock").exists());
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
@@ -2201,6 +2298,15 @@ mod tests {
             [manual_parent.bytes],
         )
         .unwrap();
+        let sources =
+            source_registry::checked_generations(&conn, Instant::now() + TIMEOUT).unwrap();
+        let report = source_listing::checked_restore_listings(
+            &conn,
+            &sources,
+            TEST_BACKUP_TIME,
+            Instant::now() + TIMEOUT,
+        )
+        .unwrap();
         assert!(matches!(
             mark_restore_for_review_with_capacity(
                 &mut conn,
@@ -2227,6 +2333,24 @@ mod tests {
             mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
             Err(StorageError::RestoreRelistPending)
         ));
+        for damage in [
+            "UPDATE restore_relist_frontier_evidence SET depth=depth+1",
+            "UPDATE restore_relist_attempt_evidence SET reason='budget'",
+        ] {
+            conn.execute_batch("SAVEPOINT evidence_damage").unwrap();
+            conn.execute_batch(damage).unwrap();
+            assert!(matches!(
+                source_listing::check_relist_staging_evidence(
+                    &conn,
+                    version,
+                    &report,
+                    Instant::now() + TIMEOUT,
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            conn.execute_batch("ROLLBACK TO evidence_damage; RELEASE evidence_damage")
+                .unwrap();
+        }
         assert_eq!(table_count(&conn, "restore_relist_frontier_evidence"), 3);
         assert_eq!(table_count(&conn, "restore_relist_attempt_evidence"), 2);
         let matched: u32 = conn
@@ -3000,6 +3124,15 @@ mod tests {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .unwrap();
+            let sources =
+                source_registry::checked_generations(&conn, Instant::now() + TIMEOUT).unwrap();
+            let report = source_listing::checked_restore_listings(
+                &conn,
+                &sources,
+                TEST_BACKUP_TIME,
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap();
             let identity = stored_identity(&conn);
             assert!(matches!(
                 mark_restore_for_review_with_capacity(
@@ -3028,6 +3161,22 @@ mod tests {
                 Err(StorageError::RestoreRelistPending)
             ));
             assert_eq!(table_count(&conn, "restore_relist_schedule_evidence"), 1);
+            conn.execute_batch(
+                "SAVEPOINT evidence_damage;
+                 UPDATE restore_relist_schedule_evidence SET next_attempt=next_attempt+1;",
+            )
+            .unwrap();
+            assert!(matches!(
+                source_listing::check_relist_staging_evidence(
+                    &conn,
+                    version,
+                    &report,
+                    Instant::now() + TIMEOUT,
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            conn.execute_batch("ROLLBACK TO evidence_damage; RELEASE evidence_damage")
+                .unwrap();
             // 破棄用領域で旧再開台帳を消しても元の値を保存する。
             conn.execute_batch(
                 "DELETE FROM replication_schedule_attempts;

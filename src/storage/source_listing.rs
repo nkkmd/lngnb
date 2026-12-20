@@ -35,9 +35,9 @@ pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub use restore::LegacyPublicObservationReview;
 pub(super) use restore::{
-    checked_public_observations, checked_record_attempts, checked_restore_listings,
-    checked_schedule_attempts, discard_restored_coverage, discard_restored_progress,
-    stage_restore_relist_candidates,
+    check_relist_staging_evidence, checked_public_observations, checked_record_attempts,
+    checked_restore_listings, checked_schedule_attempts, discard_restored_coverage,
+    discard_restored_progress, stage_restore_relist_candidates,
 };
 pub(super) use retry::RETRY_SCHEMA;
 pub(super) use schedule::checked_schedule_generations;
