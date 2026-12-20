@@ -184,7 +184,7 @@ fn check_root(root: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
-fn open_database(database: &File) -> Result<Connection> {
+pub(super) fn open_database(database: &File) -> Result<Connection> {
     let mut header = [0; 20];
     database.read_exact_at(&mut header, 0)?;
     if &header[..16] != b"SQLite format 3\0" || header[18..20] != [1, 1] {

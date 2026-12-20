@@ -11,8 +11,9 @@ use std::{
 
 mod restore;
 pub use restore::{
-    PreparedRestoreReview, prepare_backup_restore, prepare_backup_restore_for_review,
-    rebuild_backup_restore_for_review,
+    LegacyRelistStagingFormat, PreparedRestoreReview, prepare_backup_restore,
+    prepare_backup_restore_for_review, rebuild_backup_restore_for_review,
+    upgrade_legacy_relist_staging,
 };
 mod verify;
 pub use verify::{BackupVerification, verify_backup};

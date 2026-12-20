@@ -1,5 +1,6 @@
 //! A9.4: 検査済みバックアップの転送と復元先の手動確認待ちの記録。
 use super::{verify::CheckedBackup, *};
+use std::io::Seek;
 
 mod disclosures;
 
@@ -110,12 +111,92 @@ fn prepare_review(
     })
 }
 
+/// 元の作成版を管理者が確認して指定する。表の欠損から自動判定しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyRelistStagingFormat {
+    CandidatesOnly,
+    ListingEvidence,
+    ObservationEvidence,
+    ProgressEvidence,
+    FetchEvidence,
+}
+
+impl LegacyRelistStagingFormat {
+    fn tables(self) -> usize {
+        match self {
+            Self::CandidatesOnly => 1,
+            Self::ListingEvidence => 2,
+            Self::ObservationEvidence => 3,
+            Self::ProgressEvidence => 5,
+            Self::FetchEvidence => 7,
+        }
+    }
+}
+
+/// 旧準備領域へ不足する保全表だけを追加する。成功後も専用形式であり、
+/// 通常起動・公開・同期・復元完了を許可しない。元バックアップは読取り専用。
+pub fn upgrade_legacy_relist_staging(
+    source: &Path,
+    destination: &Path,
+    format: LegacyRelistStagingFormat,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<()> {
+    let backup = verify::check_backup(source, max_blobs, max_bytes, timeout)?;
+    let target = directory(destination)?;
+    check_separate_destination(&backup.root, &target)?;
+    check_area(&target)?;
+    check_files(&target)?;
+    fs::flock(&target, FlockOperation::NonBlockingLockExclusive)?;
+    // 中断残存物や通常起動用lockを自動整理しない。
+    if blobs::entries(&target, &mut 2)? != ["blobs", DB] {
+        return Err(StorageError::UnsafePath);
+    }
+    let target_blobs = blobs::blob_directory(&target, "blobs")?;
+    check_blob_inventory(&target_blobs, &backup.inventory, backup.deadline, false)?;
+    let mut conn = connection(&target, false)?;
+    if source_registry::schema_version(&conn)? != RELIST_STAGING_VERSION {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    configure(&conn)?;
+    let original = verify::open_database(&backup.database)?;
+    inspect_relist_staging(
+        &mut conn,
+        &backup.verification,
+        backup.deadline,
+        Some((format, &original)),
+        |bytes| {
+            (&backup.database).rewind()?;
+            if file_hash(&backup.database, backup.database_size, backup.deadline)?
+                != backup.database_sha256
+            {
+                return Err(StorageError::Corrupt);
+            }
+            check_capacity(&target, Limits::default(), bytes)
+        },
+    )?;
+    conn.close()
+        .map_err(|(_, error)| StorageError::Sql(error))?;
+    sync_restore_target(&target, destination, backup.deadline)
+}
+
 // 専用形式の保存内容から元schemaや候補を信頼しない。元バックアップの
 // 照合結果を必要とし、通常の形式印を確定する経路を持たない。
 fn recheck_relist_staging(
     conn: &mut Connection,
     backup: &BackupVerification,
     deadline: Instant,
+) -> Result<()> {
+    inspect_relist_staging(conn, backup, deadline, None, |_| Ok(()))
+}
+
+fn inspect_relist_staging(
+    conn: &mut Connection,
+    backup: &BackupVerification,
+    deadline: Instant,
+    legacy: Option<(LegacyRelistStagingFormat, &Connection)>,
+    check_capacity: impl FnOnce(u64) -> Result<()>,
 ) -> Result<()> {
     check_time(deadline)?;
     let version = backup.schema_version;
@@ -129,7 +210,7 @@ fn recheck_relist_staging(
     if source_registry::schema_version(&tx)? != RELIST_STAGING_VERSION {
         return Err(StorageError::UnsupportedFormat);
     }
-    // 従来の検査を共用するため、巻戻し専用transaction内だけ元形式番号を参照する。
+    // 従来の検査を共用するため、transaction内だけ元形式番号を参照する。
     // 専用表は残し、通常起動の検査はこの状態でも拒否する。
     tx.pragma_update(None, "user_version", version)?;
     let now = Instant::now();
@@ -145,15 +226,132 @@ fn recheck_relist_staging(
             source_listing::checked_restore_listings(&tx, &sources, &backup.created_at, deadline)?;
         source_listing::checked_record_attempts(&tx, &sources, deadline)?;
         source_listing::checked_schedule_attempts(&tx, &sources, &report.unconfirmed, deadline)?;
-        source_listing::check_relist_staging_evidence(&tx, version, &report, deadline)
+        source_listing::check_relist_staging_evidence_prefix(
+            &tx,
+            version,
+            &report,
+            deadline,
+            legacy.map_or(8, |(format, _)| format.tables()),
+        )?;
+        if let Some((_, original)) = legacy {
+            sql_inspection::run(original, budget, || {
+                compare_original_relist_ledgers(original, &tx, deadline)
+            })?;
+        }
+        Ok(report)
     });
-    // 成否によらず形式番号を含めて巻き戻す。巻戻しの失敗も成功とはしない。
-    tx.rollback()?;
+    // 旧形式の照合成功後だけ不足表を追加する。通常形式印を確定しない。
+    let result = match (legacy, result) {
+        (Some((format, _)), Ok(report)) => (|| {
+            sql_inspection::run(&tx, budget, || {
+                source_listing::extend_restore_relist_evidence(
+                    &tx,
+                    &report,
+                    deadline,
+                    check_capacity,
+                    format.tables(),
+                )
+            })?;
+            sql_inspection::run(&tx, budget, || {
+                source_listing::check_relist_staging_evidence(&tx, version, &report, deadline)
+            })?;
+            tx.pragma_update(None, "user_version", RELIST_STAGING_VERSION)?;
+            check_time(deadline)
+        })(),
+        (_, result) => result.map(|_| ()),
+    };
+    if legacy.is_some() && result.is_ok() {
+        tx.commit()?;
+    } else {
+        // 再検査のみの場合と失敗時は形式印も含めて巻き戻す。
+        tx.rollback()?;
+    }
     if source_registry::schema_version(conn)? != RELIST_STAGING_VERSION {
         return Err(StorageError::Corrupt);
     }
     result?;
     check_time(deadline)
+}
+
+// 追加する履歴の元台帳は、準備領域内の自己照合だけでなく、読取り専用の
+// 元バックアップとも一致させる。通常DB全体の真正性を保証するものではない。
+fn compare_original_relist_ledgers(
+    original: &Connection,
+    staging: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    use rusqlite::types::ValueRef;
+
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    for table in [
+        "storage_state",
+        "replication_sources",
+        "replication_listings",
+        "replication_listing_observations",
+        "replication_listing_progress",
+        "replication_listing_pages",
+        "replication_parent_frontier",
+        "replication_record_attempts",
+        "replication_schedule_attempts",
+    ] {
+        check_time(deadline)?;
+        let definition = |conn: &Connection| -> Result<Option<String>> {
+            Ok(conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        };
+        let saved = definition(original)?;
+        if saved != definition(staging)? {
+            return Err(StorageError::Corrupt);
+        }
+        if saved.is_none() {
+            continue;
+        }
+        let query = format!("SELECT * FROM main.{table}");
+        let columns = original.prepare(&query)?.column_count();
+        // 主キーだけでなく全列で順序を固定し、型と値の一致を逐次検査する。
+        let order = (1..=columns)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let query = format!("{query} ORDER BY {order}");
+        let mut left = original.prepare(&query)?;
+        let mut right = staging.prepare(&query)?;
+        if right.column_count() != columns {
+            return Err(StorageError::Corrupt);
+        }
+        let mut left_rows = left.query([])?;
+        let mut right_rows = right.query([])?;
+        loop {
+            check_time(deadline)?;
+            let (a, b) = match (left_rows.next()?, right_rows.next()?) {
+                (Some(a), Some(b)) => (a, b),
+                (None, None) => break,
+                _ => return Err(StorageError::Corrupt),
+            };
+            records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+            for index in 0..columns {
+                let a = a.get_ref(index)?;
+                let b = b.get_ref(index)?;
+                let length = match a {
+                    ValueRef::Null => 0,
+                    ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+                    ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
+                };
+                bytes = bytes.checked_sub(length).ok_or(StorageError::BudgetExceeded)?;
+                if a != b {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sync_restore_target(target: &OwnedFd, destination: &Path, deadline: Instant) -> Result<()> {
@@ -1187,6 +1385,205 @@ mod tests {
             assert!(!destination.join("lock").exists());
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         }
+    }
+
+    // 各旧PRの定義は現形式の先頭の表と同一。後から導入された表だけを除く。
+    fn legacy_relist_fixture(conn: &Connection, format: LegacyRelistStagingFormat) {
+        let tables = [
+            "restore_relist_candidates",
+            "restore_relist_listing_evidence",
+            "restore_relist_observation_evidence",
+            "restore_relist_progress_evidence",
+            "restore_relist_page_evidence",
+            "restore_relist_frontier_evidence",
+            "restore_relist_attempt_evidence",
+            "restore_relist_schedule_evidence",
+        ];
+        for table in tables[format.tables()..].iter().rev() {
+            conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn restore_relist_legacy_upgrade_preserves_old_rows_and_special_format() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let backup = verify::verify_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+        for format in [
+            LegacyRelistStagingFormat::CandidatesOnly,
+            LegacyRelistStagingFormat::ListingEvidence,
+            LegacyRelistStagingFormat::ObservationEvidence,
+            LegacyRelistStagingFormat::ProgressEvidence,
+            LegacyRelistStagingFormat::FetchEvidence,
+        ] {
+            let destination = temp.root.join(format!("legacy-{}", format.tables()));
+            assert!(matches!(
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::RestoreRelistPending)
+            ));
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            legacy_relist_fixture(&conn, format);
+            let identity = stored_identity(&conn);
+            let candidate_root: i64 = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_schema WHERE name='restore_relist_candidates'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.close().unwrap();
+            upgrade_legacy_relist_staging(&source, &destination, format, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            recheck_relist_staging(&mut conn, &backup, Instant::now() + TIMEOUT).unwrap();
+            assert_eq!(stored_identity(&conn), identity);
+            assert_eq!(table_count(&conn, "restore_relist_listing_evidence"), 1);
+            assert_eq!(table_count(&conn, "restore_relist_observation_evidence"), 1);
+            assert_eq!(table_count(&conn, "restore_relist_progress_evidence"), 1);
+            assert_eq!(table_count(&conn, "restore_relist_page_evidence"), 1);
+            assert_eq!(table_count(&conn, "replication_listing_progress"), 2);
+            assert_eq!(
+                conn.query_row(
+                    "SELECT rootpage FROM sqlite_schema WHERE name='restore_relist_candidates'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+                candidate_root
+            );
+            assert!(matches!(
+                check_format(&conn, SqlInspectionBudget::default()),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+            // 明示した旧形式とは異なるため、再実行で現形式を上書きしない。
+            assert!(matches!(
+                upgrade_legacy_relist_staging(&source, &destination, format, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::UnsupportedFormat)
+            ));
+        }
+    }
+
+    #[test]
+    fn restore_relist_legacy_upgrade_refuses_damage_and_capacity_without_additions() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let destination = temp.root.join("legacy");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        let backup = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = verify::open_database(&backup.database).unwrap();
+        let format = LegacyRelistStagingFormat::ListingEvidence;
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        legacy_relist_fixture(&conn, format);
+        let identity = stored_identity(&conn);
+        assert!(matches!(
+            inspect_relist_staging(
+                &mut conn,
+                &backup.verification,
+                Instant::now() + TIMEOUT,
+                Some((format, &original)),
+                |_| Err(StorageError::Capacity),
+            ),
+            Err(StorageError::Capacity)
+        ));
+        for (damage, undo) in [
+            (
+                "UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(32)",
+                "UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(64)",
+            ),
+            // 両方を整合させても元バックアップの履歴と不一致なら拒否する。
+            (
+                "UPDATE replication_listings SET record_ids=zeroblob(96);
+              UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(96)",
+                "UPDATE replication_listings SET record_ids=zeroblob(64);
+              UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(64)",
+            ),
+            (
+                "CREATE TABLE restore_relist_unknown (unexpected INTEGER)",
+                "DROP TABLE restore_relist_unknown",
+            ),
+        ] {
+            conn.execute_batch(damage).unwrap();
+            assert!(matches!(
+                inspect_relist_staging(
+                    &mut conn,
+                    &backup.verification,
+                    Instant::now() + TIMEOUT,
+                    Some((format, &original)),
+                    |_| Ok(()),
+                ),
+                Err(StorageError::UnsupportedFormat | StorageError::Corrupt)
+            ));
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_STAGING_VERSION
+            );
+            assert_eq!(stored_identity(&conn), identity);
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='restore_relist_observation_evidence'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            conn.execute_batch(undo).unwrap();
+        }
+        assert!(matches!(
+            inspect_relist_staging(
+                &mut conn,
+                &backup.verification,
+                Instant::now() + TIMEOUT,
+                Some((LegacyRelistStagingFormat::ObservationEvidence, &original)),
+                |_| Ok(()),
+            ),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        assert!(matches!(
+            recheck_relist_staging(&mut conn, &backup.verification, Instant::now() + TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        // 空きpageを除き、実際のDDL書込みをSQLITE_FULLにする。
+        conn.execute_batch("VACUUM").unwrap();
+        let pages: i64 = conn
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        conn.pragma_update(None, "max_page_count", pages).unwrap();
+        assert!(matches!(
+            inspect_relist_staging(
+                &mut conn,
+                &backup.verification,
+                Instant::now() + TIMEOUT,
+                Some((format, &original)),
+                |_| Ok(()),
+            ),
+            Err(StorageError::Sql(_))
+        ));
+        assert!(
+            !conn
+                .prepare("SELECT 1 FROM sqlite_schema WHERE name='restore_relist_observation_evidence'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        assert_eq!(stored_identity(&conn), identity);
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_STAGING_VERSION
+        );
+        assert_eq!(table_count(&conn, "restore_relist_listing_evidence"), 1);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
