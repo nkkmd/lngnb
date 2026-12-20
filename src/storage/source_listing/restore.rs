@@ -854,9 +854,12 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
     {
         return Err(StorageError::Corrupt);
     }
-    // 旧一覧・観測のbytesを保全する書込みも有界にし、通常の容量余裕を確保する。
+    // 旧一覧・観測・部分ページの保全も有界にし、通常の容量余裕を確保する。
     let mut bytes = 0u64;
     let mut observations = 0usize;
+    let mut progresses = 0usize;
+    let mut pages = 0usize;
+    let limits = Limits::default();
     for item in &report.unconfirmed {
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
@@ -898,12 +901,50 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
                     .ok_or(StorageError::BudgetExceeded)?;
             }
         }
-        if bytes > Limits::default().scan_bytes {
+        if version >= LISTING_PROGRESS_SCHEMA_VERSION {
+            if let Some(id) = progress_key(tx, &key)? {
+                // 意味上の不整合を含む旧進捗も履歴として保全し、再利用しない。
+                let length: u64 = tx.query_row(
+                    "SELECT length(CAST(snapshot AS BLOB))+length(CAST(expires_at AS BLOB))
+                            +length(CAST(started_at AS BLOB))
+                     FROM replication_listing_progress WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                progresses += 1;
+                bytes = bytes
+                    .checked_add(length)
+                    .ok_or(StorageError::BudgetExceeded)?;
+                let mut stmt = tx.prepare(
+                    "SELECT length(CAST(cursor AS BLOB))+length(ids)
+                     FROM replication_listing_pages WHERE progress=?1",
+                )?;
+                let mut rows = stmt.query([id])?;
+                while let Some(row) = rows.next()? {
+                    if Instant::now() >= deadline || pages as u64 >= limits.scan_records {
+                        return Err(StorageError::BudgetExceeded);
+                    }
+                    pages += 1;
+                    let length: u64 = row.get(0)?;
+                    bytes = bytes
+                        .checked_add(length)
+                        .ok_or(StorageError::BudgetExceeded)?;
+                    if bytes > limits.scan_bytes {
+                        return Err(StorageError::BudgetExceeded);
+                    }
+                }
+            }
+        }
+        if bytes > limits.scan_bytes
+            || (report.unconfirmed.len() + observations + progresses + pages) as u64
+                > limits.scan_records
+        {
             return Err(StorageError::BudgetExceeded);
         }
     }
     // DBとjournalの増加・行/indexの余裕を見込む。
-    check_capacity(4 * bytes + 4096 * (report.unconfirmed.len() + observations) as u64)?;
+    let rows = report.unconfirmed.len() + observations + progresses + pages;
+    check_capacity(4 * bytes + 4096 * rows as u64)?;
     tx.execute_batch(
         "CREATE TABLE restore_relist_candidates (
             source_generation INTEGER NOT NULL,
@@ -945,6 +986,28 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
             reason TEXT CHECK(reason IS NULL OR length(reason) BETWEEN 1 AND 32),
             original_schema_version INTEGER NOT NULL,
             PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;
+        CREATE TABLE restore_relist_progress_evidence (
+            id INTEGER PRIMARY KEY,
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            snapshot TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            page_size INTEGER NOT NULL,
+            original_schema_version INTEGER NOT NULL,
+            UNIQUE(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT;
+        CREATE TABLE restore_relist_page_evidence (
+            progress INTEGER NOT NULL REFERENCES restore_relist_progress_evidence(id),
+            offset INTEGER NOT NULL,
+            cursor TEXT NOT NULL,
+            ids BLOB NOT NULL,
+            PRIMARY KEY(progress,offset)
         ) STRICT;",
     )?;
     for item in &report.unconfirmed {
@@ -999,6 +1062,35 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
             [],
         )?;
         if copied != observations {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    if version >= LISTING_PROGRESS_SCHEMA_VERSION {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let copied = tx.execute(
+            "INSERT INTO restore_relist_progress_evidence
+             SELECT p.id,p.source_generation,p.profile,p.knowledge,p.genesis,p.scope,p.mode,
+                    p.snapshot,p.expires_at,p.started_at,p.page_size,c.original_schema_version
+             FROM replication_listing_progress p JOIN restore_relist_candidates c
+                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            [],
+        )?;
+        if copied != progresses {
+            return Err(StorageError::Corrupt);
+        }
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let copied = tx.execute(
+            "INSERT INTO restore_relist_page_evidence
+             SELECT p.progress,p.offset,p.cursor,p.ids
+             FROM replication_listing_pages p JOIN restore_relist_progress_evidence e
+                  ON e.id=p.progress",
+            [],
+        )?;
+        if copied != pages {
             return Err(StorageError::Corrupt);
         }
     }

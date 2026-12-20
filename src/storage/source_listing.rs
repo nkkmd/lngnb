@@ -106,7 +106,8 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
     let staging: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
          WHERE lower(name) IN ('restore_relist_candidates','restore_relist_listing_evidence',
-                               'restore_relist_observation_evidence'))",
+                               'restore_relist_observation_evidence','restore_relist_progress_evidence',
+                               'restore_relist_page_evidence'))",
         [],
         |row| row.get(0),
     )?;
