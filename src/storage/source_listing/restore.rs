@@ -861,6 +861,13 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
     let mut pages = 0usize;
     let mut frontier = 0usize;
     let mut attempts = 0usize;
+    let mut schedule_attempts = 0usize;
+    // 未導入の列はNULLで保全し、現行schemaの既定値を推測で補わない。
+    let schedule_snapshot = if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
+        "a.record_snapshot"
+    } else {
+        "NULL"
+    };
     let limits = Limits::default();
     for item in &report.unconfirmed {
         if Instant::now() >= deadline {
@@ -973,14 +980,46 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
                 }
             }
         }
-        let rows =
-            report.unconfirmed.len() + observations + progresses + pages + frontier + attempts;
+        if version >= SOURCE_ATTEMPT_SCHEMA_VERSION {
+            let length: Option<u64> = tx
+                .query_row(
+                    &format!(
+                        "SELECT length(CAST(a.outcome AS BLOB))
+                                +coalesce(length(CAST({schedule_snapshot} AS BLOB)),0)
+                         FROM replication_schedule_attempts a
+                         WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+                           AND scope=?5 AND mode=?6"
+                    ),
+                    key.params(),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(length) = length {
+                schedule_attempts += 1;
+                bytes = bytes
+                    .checked_add(length)
+                    .ok_or(StorageError::BudgetExceeded)?;
+            }
+        }
+        let rows = report.unconfirmed.len()
+            + observations
+            + progresses
+            + pages
+            + frontier
+            + attempts
+            + schedule_attempts;
         if bytes > limits.scan_bytes || rows as u64 > limits.scan_records {
             return Err(StorageError::BudgetExceeded);
         }
     }
     // DBとjournalの増加・行/indexの余裕を見込む。
-    let rows = report.unconfirmed.len() + observations + progresses + pages + frontier + attempts;
+    let rows = report.unconfirmed.len()
+        + observations
+        + progresses
+        + pages
+        + frontier
+        + attempts
+        + schedule_attempts;
     check_capacity(4 * bytes + 4096 * rows as u64)?;
     tx.execute_batch(
         "CREATE TABLE restore_relist_candidates (
@@ -1075,6 +1114,27 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
             reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 32),
             original_schema_version INTEGER NOT NULL,
             PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode,record_id)
+        ) STRICT;
+        CREATE TABLE restore_relist_schedule_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            last_clock INTEGER NOT NULL CHECK(last_clock>=0),
+            next_attempt INTEGER NOT NULL CHECK(next_attempt>=last_clock),
+            outcome TEXT NOT NULL CHECK(outcome IN ('running','partial','complete','failed')),
+            record_snapshot TEXT CHECK(record_snapshot IS NULL OR length(record_snapshot)=56),
+            parent_index INTEGER CHECK(parent_index IS NULL OR parent_index BETWEEN 0 AND 100000),
+            parent_blocked INTEGER CHECK(parent_blocked IN (0,1)),
+            parent_owned INTEGER CHECK(parent_owned IN (0,1)),
+            payload_index INTEGER CHECK(payload_index IS NULL OR payload_index BETWEEN 0 AND 100000),
+            payload_blocked INTEGER CHECK(payload_blocked IN (0,1)),
+            payload_attempts INTEGER CHECK(payload_attempts BETWEEN 0 AND 4),
+            evaluation INTEGER CHECK(evaluation IN (0,1)),
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
         ) STRICT;",
     )?;
     for item in &report.unconfirmed {
@@ -1188,6 +1248,40 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
             return Err(StorageError::BudgetExceeded);
         }
         if tx.execute(sql, [])? != expected {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    if version >= SOURCE_ATTEMPT_SCHEMA_VERSION {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let parent = if version >= SOURCE_PARENT_PHASE_SCHEMA_VERSION {
+            "a.parent_index,a.parent_blocked,a.parent_owned"
+        } else {
+            "NULL,NULL,NULL"
+        };
+        let payload = if version >= SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION {
+            "a.payload_index,a.payload_blocked,a.payload_attempts"
+        } else {
+            "NULL,NULL,NULL"
+        };
+        let evaluation = if version >= SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+            "a.evaluation"
+        } else {
+            "NULL"
+        };
+        let copied = tx.execute(
+            &format!(
+                "INSERT INTO restore_relist_schedule_evidence
+                 SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
+                        a.last_clock,a.next_attempt,a.outcome,{schedule_snapshot},
+                        {parent},{payload},{evaluation},c.original_schema_version
+                 FROM replication_schedule_attempts a JOIN restore_relist_candidates c
+                      USING(source_generation,profile,knowledge,genesis,scope,mode)"
+            ),
+            [],
+        )?;
+        if copied != schedule_attempts {
             return Err(StorageError::Corrupt);
         }
     }
