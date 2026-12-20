@@ -344,7 +344,9 @@ fn compare_original_relist_ledgers(
                     ValueRef::Integer(_) | ValueRef::Real(_) => 8,
                     ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
                 };
-                bytes = bytes.checked_sub(length).ok_or(StorageError::BudgetExceeded)?;
+                bytes = bytes
+                    .checked_sub(length)
+                    .ok_or(StorageError::BudgetExceeded)?;
                 if a != b {
                     return Err(StorageError::Corrupt);
                 }
@@ -1572,7 +1574,9 @@ mod tests {
         ));
         assert!(
             !conn
-                .prepare("SELECT 1 FROM sqlite_schema WHERE name='restore_relist_observation_evidence'")
+                .prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE name='restore_relist_observation_evidence'"
+                )
                 .unwrap()
                 .exists([])
                 .unwrap()
