@@ -115,6 +115,11 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
     if staging {
         return Err(StorageError::UnsupportedFormat);
     }
+    check_operational_schema(conn, version)
+}
+
+// 復元準備の再検査専用。通常利用の形式検査は必ずcheck_schemaを通す。
+pub(super) fn check_operational_schema(conn: &Connection, version: i64) -> Result<()> {
     for (table, supported_since) in [
         ("replication_listings", COMPLETE_LISTING_SCHEMA_VERSION),
         (

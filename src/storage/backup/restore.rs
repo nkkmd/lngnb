@@ -83,6 +83,8 @@ fn prepare_review(
     let (namespace, generation, disclosure_scopes, legacy_public_observations) = match review {
         Ok(review) => review,
         Err(StorageError::RestoreRelistPending) => {
+            // 確定した準備領域を、元バックアップの照合結果から独立に再検査する。
+            recheck_relist_staging(&mut conn, &backup, deadline)?;
             conn.close()
                 .map_err(|(_, error)| StorageError::Sql(error))?;
             sync_restore_target(&target, destination, deadline)?;
@@ -106,6 +108,52 @@ fn prepare_review(
         disclosure_scopes,
         legacy_public_observations,
     })
+}
+
+// 専用形式の保存内容から元schemaや候補を信頼しない。元バックアップの
+// 照合結果を必要とし、通常の形式印を確定する経路を持たない。
+fn recheck_relist_staging(
+    conn: &mut Connection,
+    backup: &BackupVerification,
+    deadline: Instant,
+) -> Result<()> {
+    check_time(deadline)?;
+    let version = backup.schema_version;
+    if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+        .contains(&version)
+        || !crate::replication::listing::valid_expiry(&backup.created_at)
+    {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if source_registry::schema_version(&tx)? != RELIST_STAGING_VERSION {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    // 従来の検査を共用するため、巻戻し専用transaction内だけ元形式番号を参照する。
+    // 専用表は残し、通常起動の検査はこの状態でも拒否する。
+    tx.pragma_update(None, "user_version", version)?;
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    let result = sql_inspection::run(&tx, budget, || {
+        source_registry::check_schema(&tx, version)?;
+        source_listing::check_operational_schema(&tx, version)?;
+        let sources = source_registry::checked_generations(&tx, deadline)?;
+        source_listing::checked_schedule_generations(&tx, &sources, deadline)?;
+        source_listing::checked_public_observations(&tx, &sources, deadline)?;
+        let report =
+            source_listing::checked_restore_listings(&tx, &sources, &backup.created_at, deadline)?;
+        source_listing::checked_record_attempts(&tx, &sources, deadline)?;
+        source_listing::checked_schedule_attempts(&tx, &sources, &report.unconfirmed, deadline)?;
+        source_listing::check_relist_staging_evidence(&tx, version, &report, deadline)
+    });
+    // 成否によらず形式番号を含めて巻き戻す。巻戻しの失敗も成功とはしない。
+    tx.rollback()?;
+    if source_registry::schema_version(conn)? != RELIST_STAGING_VERSION {
+        return Err(StorageError::Corrupt);
+    }
+    result?;
+    check_time(deadline)
 }
 
 fn sync_restore_target(target: &OwnedFd, destination: &Path, deadline: Instant) -> Result<()> {
@@ -1054,6 +1102,91 @@ mod tests {
         ));
         assert!(!destination.join("lock").exists());
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn restore_relist_independent_recheck_keeps_special_format_on_all_paths() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let backup = verify::verify_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+        for (name, damage) in [
+            ("valid", ""),
+            (
+                "both-listings",
+                "UPDATE replication_listings SET record_ids=zeroblob(32);
+                 UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(32)",
+            ),
+            (
+                "both-observations",
+                "UPDATE replication_listing_observations SET reason='invalid';
+                 UPDATE restore_relist_observation_evidence SET reason='invalid'",
+            ),
+            (
+                "missing-evidence",
+                "DROP TABLE restore_relist_schedule_evidence",
+            ),
+            (
+                "wrong-original-version",
+                "UPDATE restore_relist_candidates SET original_schema_version=41;
+                 UPDATE restore_relist_listing_evidence SET original_schema_version=41",
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            assert!(matches!(
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::RestoreRelistPending)
+            ));
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(damage).unwrap();
+            let identity = stored_identity(&conn);
+            let result = recheck_relist_staging(&mut conn, &backup, Instant::now() + TIMEOUT);
+            if name == "valid" {
+                result.unwrap();
+                assert!(matches!(
+                    recheck_relist_staging(&mut conn, &backup, Instant::now()),
+                    Err(StorageError::BudgetExceeded)
+                ));
+                let wrong_backup = BackupVerification {
+                    blob_count: backup.blob_count,
+                    schema_version: COMPLETE_LISTING_SCHEMA_VERSION,
+                    created_at: backup.created_at.clone(),
+                };
+                assert!(
+                    recheck_relist_staging(&mut conn, &wrong_backup, Instant::now() + TIMEOUT)
+                        .is_err()
+                );
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(StorageError::Corrupt | StorageError::UnsupportedFormat)
+                    ),
+                    "{name}: {result:?}"
+                );
+            }
+            assert_eq!(stored_identity(&conn), identity);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_STAGING_VERSION
+            );
+            assert!(matches!(
+                check_format(&conn, SqlInspectionBudget::default()),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            conn.close().unwrap();
+            let conn = open_readonly_database(&destination);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_STAGING_VERSION
+            );
+            assert_eq!(stored_identity(&conn), identity);
+            assert!(!destination.join("lock").exists());
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
     }
 
     #[test]
@@ -3161,6 +3294,12 @@ mod tests {
                 Err(StorageError::RestoreRelistPending)
             ));
             assert_eq!(table_count(&conn, "restore_relist_schedule_evidence"), 1);
+            let backup = verify::verify_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            recheck_relist_staging(&mut conn, &backup, Instant::now() + TIMEOUT).unwrap();
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_STAGING_VERSION
+            );
             conn.execute_batch(
                 "SAVEPOINT evidence_damage;
                  UPDATE restore_relist_schedule_evidence SET next_attempt=next_attempt+1;",
