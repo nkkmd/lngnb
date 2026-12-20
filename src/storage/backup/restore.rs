@@ -1087,6 +1087,7 @@ mod tests {
             "restore_relist_page_evidence",
             "restore_relist_frontier_evidence",
             "restore_relist_attempt_evidence",
+            "restore_relist_schedule_evidence",
         ] {
             assert!(
                 !conn
@@ -1127,6 +1128,7 @@ mod tests {
              DROP TABLE restore_relist_progress_evidence;
              DROP TABLE restore_relist_frontier_evidence;
              DROP TABLE restore_relist_attempt_evidence;
+             DROP TABLE restore_relist_schedule_evidence;
              UPDATE replication_listing_observations SET result='failure',reason='transport',
                  last_attempt_at='2000-01-01T00:03:00.000Z',
                  clock_floor='2000-01-01T00:04:00.000Z';",
@@ -1272,7 +1274,8 @@ mod tests {
              DROP TABLE restore_relist_listing_evidence;
              DROP TABLE restore_relist_observation_evidence;
              DROP TABLE restore_relist_frontier_evidence;
-             DROP TABLE restore_relist_attempt_evidence;",
+             DROP TABLE restore_relist_attempt_evidence;
+             DROP TABLE restore_relist_schedule_evidence;",
         )
         .unwrap();
         assert_eq!(table_count(&conn, "replication_listing_pages"), 1);
@@ -1452,6 +1455,7 @@ mod tests {
             assert_eq!(table_count(&conn, "restore_relist_page_evidence"), expected);
             assert_eq!(table_count(&conn, "restore_relist_frontier_evidence"), 0);
             assert_eq!(table_count(&conn, "restore_relist_attempt_evidence"), 0);
+            assert_eq!(table_count(&conn, "restore_relist_schedule_evidence"), 0);
             assert!(!destination.join("lock").exists());
         }
     }
@@ -1479,7 +1483,7 @@ mod tests {
         assert_eq!(table_count(&conn, "restore_relist_candidates"), 0);
         conn.execute_batch(
             "DROP TABLE restore_relist_candidates;
-             CREATE TABLE restore_relist_attempt_evidence (unexpected INTEGER);",
+             CREATE TABLE restore_relist_schedule_evidence (unexpected INTEGER);",
         )
         .unwrap();
         assert!(matches!(
@@ -1495,6 +1499,7 @@ mod tests {
             "restore_relist_progress_evidence",
             "restore_relist_page_evidence",
             "restore_relist_frontier_evidence",
+            "restore_relist_attempt_evidence",
         ] {
             assert!(
                 !conn
@@ -1504,7 +1509,7 @@ mod tests {
                     .unwrap()
             );
         }
-        assert_eq!(table_count(&conn, "restore_relist_attempt_evidence"), 0);
+        assert_eq!(table_count(&conn, "restore_relist_schedule_evidence"), 0);
         assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
         assert!(!destination.join("lock").exists());
     }
@@ -2259,7 +2264,8 @@ mod tests {
              DROP TABLE restore_relist_listing_evidence;
              DROP TABLE restore_relist_observation_evidence;
              DROP TABLE restore_relist_page_evidence;
-             DROP TABLE restore_relist_progress_evidence;",
+             DROP TABLE restore_relist_progress_evidence;
+             DROP TABLE restore_relist_schedule_evidence;",
         )
         .unwrap();
         assert_eq!(table_count(&conn, "replication_parent_frontier"), 3);
@@ -2924,6 +2930,161 @@ mod tests {
     }
 
     #[test]
+    fn restore_relist_schedule_evidence_is_independent_across_versions() {
+        use crate::replication::listing::Mode;
+        for (version, position, phase) in [
+            (SOURCE_ATTEMPT_SCHEMA_VERSION, "", [None; 7]),
+            (SOURCE_RECORD_PHASE_SCHEMA_VERSION, "", [None; 7]),
+            (
+                SOURCE_PARENT_PHASE_SCHEMA_VERSION,
+                "parent_index=0,parent_owned=1,outcome='running'",
+                [Some(0), Some(0), Some(1), None, None, None, None],
+            ),
+            (
+                SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION,
+                "payload_index=0,payload_attempts=2,outcome='partial',next_attempt=last_clock+30",
+                [None, Some(0), None, Some(0), Some(0), Some(2), None],
+            ),
+            (
+                SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+                "payload_index=2,evaluation=1",
+                [None, Some(0), None, Some(2), Some(0), Some(0), Some(1)],
+            ),
+        ] {
+            let temp = Temp::new();
+            let source = backup_with_schedule_attempt_mode(&temp, version, Mode::WithPayloads);
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            // 正常な定期台帳が別範囲にある場合は保全表に複製しない。
+            let absent = temp.root.join("absent");
+            prepare_backup_restore(&source, &absent, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(absent.join(DB)).unwrap();
+            conn.execute_batch(
+                "UPDATE replication_listings SET record_ids=zeroblob(64) WHERE mode='metadata'",
+            )
+            .unwrap();
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+                Err(StorageError::RestoreRelistPending)
+            ));
+            assert_eq!(table_count(&conn, "restore_relist_schedule_evidence"), 0);
+            assert_eq!(table_count(&conn, "replication_schedule_attempts"), 1);
+            drop(conn);
+
+            let destination = temp.root.join("restore");
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(
+                "UPDATE replication_listings SET record_ids=zeroblob(64) WHERE mode='with_payloads'",
+            )
+            .unwrap();
+            let snapshot = if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
+                conn.execute_batch(
+                    "UPDATE replication_schedule_attempts SET record_snapshot=(SELECT snapshot
+                     FROM replication_listings WHERE mode='with_payloads')",
+                )
+                .unwrap();
+                Some(format!("st1_{}", "a".repeat(52)))
+            } else {
+                None
+            };
+            if !position.is_empty() {
+                conn.execute_batch(&format!(
+                    "UPDATE replication_schedule_attempts SET {position}"
+                ))
+                .unwrap();
+            }
+            let times: (i64, i64, String) = conn
+                .query_row(
+                    "SELECT last_clock,next_attempt,outcome FROM replication_schedule_attempts",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            let identity = stored_identity(&conn);
+            assert!(matches!(
+                mark_restore_for_review_with_capacity(
+                    &mut conn,
+                    Instant::now() + TIMEOUT,
+                    TEST_BACKUP_TIME,
+                    |bytes| {
+                        let text = times.2.len() + snapshot.as_ref().map_or(0, String::len);
+                        assert_eq!(bytes, 4 * (168 + text as u64) + 2 * 4096);
+                        Err(StorageError::Capacity)
+                    },
+                ),
+                Err(StorageError::Capacity)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'restore_relist_*'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(
+                mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+                Err(StorageError::RestoreRelistPending)
+            ));
+            assert_eq!(table_count(&conn, "restore_relist_schedule_evidence"), 1);
+            // 破棄用領域で旧再開台帳を消しても元の値を保存する。
+            conn.execute_batch(
+                "DELETE FROM replication_schedule_attempts;
+                 DROP TABLE restore_relist_candidates;
+                 DROP TABLE restore_relist_listing_evidence;
+                 DROP TABLE restore_relist_observation_evidence;
+                 DROP TABLE restore_relist_page_evidence;
+                 DROP TABLE restore_relist_progress_evidence;
+                 DROP TABLE restore_relist_frontier_evidence;
+                 DROP TABLE restore_relist_attempt_evidence;",
+            )
+            .unwrap();
+            let preserved_times: (i64, i64, String) = conn
+                .query_row(
+                    "SELECT last_clock,next_attempt,outcome FROM restore_relist_schedule_evidence
+                     WHERE mode='with_payloads' AND original_schema_version=?1",
+                    [version],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(preserved_times, times);
+            assert_eq!(
+                conn.query_row(
+                    "SELECT record_snapshot FROM restore_relist_schedule_evidence",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .unwrap(),
+                snapshot
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT parent_index,parent_blocked,parent_owned,payload_index,payload_blocked,
+                            payload_attempts,evaluation FROM restore_relist_schedule_evidence",
+                    [],
+                    |row| {
+                        let mut values = [None; 7];
+                        for (index, value) in values.iter_mut().enumerate() {
+                            *value = row.get::<_, Option<i64>>(index)?;
+                        }
+                        Ok(values)
+                    },
+                )
+                .unwrap(),
+                phase
+            );
+            conn.pragma_update(None, "user_version", version).unwrap();
+            assert!(matches!(
+                check_format(&conn, SqlInspectionBudget::default()),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert!(!destination.join("lock").exists());
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
     fn restore_relist_checks_schedule_state_before_staging() {
         use crate::replication::listing::Mode;
         let temp = Temp::new();
@@ -3051,12 +3212,37 @@ mod tests {
                 let conn = open_readonly_database(&destination);
                 assert_eq!(saved(&conn), original);
                 assert_eq!(table_count(&conn, "restore_relist_candidates"), 1);
+                assert_eq!(table_count(&conn, "restore_relist_schedule_evidence"), 1);
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT count(*) FROM restore_relist_schedule_evidence e
+                         JOIN replication_schedule_attempts a
+                         USING(source_generation,profile,knowledge,genesis,scope,mode)
+                         WHERE e.last_clock=a.last_clock AND e.next_attempt=a.next_attempt
+                           AND e.outcome=a.outcome AND e.record_snapshot IS a.record_snapshot
+                           AND e.parent_index IS a.parent_index AND e.parent_blocked=a.parent_blocked
+                           AND e.parent_owned IS a.parent_owned AND e.payload_index IS a.payload_index
+                           AND e.payload_blocked=a.payload_blocked AND e.payload_attempts=a.payload_attempts
+                           AND e.evaluation=a.evaluation AND e.original_schema_version=?1",
+                        [version],
+                        |row| row.get::<_, u32>(0),
+                    )
+                    .unwrap(),
+                    1
+                );
                 assert_eq!(
                     source_registry::schema_version(&conn).unwrap(),
                     RELIST_STAGING_VERSION
                 );
             } else {
                 assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+                assert!(
+                    !conn
+                        .prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'restore_relist_*'")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
                 assert_eq!(saved(&conn), original);
                 assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
             }
