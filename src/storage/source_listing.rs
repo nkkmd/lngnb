@@ -107,7 +107,8 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
          WHERE lower(name) IN ('restore_relist_candidates','restore_relist_listing_evidence',
                                'restore_relist_observation_evidence','restore_relist_progress_evidence',
-                               'restore_relist_page_evidence'))",
+                               'restore_relist_page_evidence','restore_relist_frontier_evidence',
+                               'restore_relist_attempt_evidence'))",
         [],
         |row| row.get(0),
     )?;

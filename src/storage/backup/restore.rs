@@ -1085,6 +1085,8 @@ mod tests {
             "restore_relist_observation_evidence",
             "restore_relist_progress_evidence",
             "restore_relist_page_evidence",
+            "restore_relist_frontier_evidence",
+            "restore_relist_attempt_evidence",
         ] {
             assert!(
                 !conn
@@ -1123,6 +1125,8 @@ mod tests {
             "DROP TABLE restore_relist_listing_evidence;
              DROP TABLE restore_relist_page_evidence;
              DROP TABLE restore_relist_progress_evidence;
+             DROP TABLE restore_relist_frontier_evidence;
+             DROP TABLE restore_relist_attempt_evidence;
              UPDATE replication_listing_observations SET result='failure',reason='transport',
                  last_attempt_at='2000-01-01T00:03:00.000Z',
                  clock_floor='2000-01-01T00:04:00.000Z';",
@@ -1266,7 +1270,9 @@ mod tests {
              DELETE FROM replication_listing_progress WHERE id=1;
              DROP TABLE restore_relist_candidates;
              DROP TABLE restore_relist_listing_evidence;
-             DROP TABLE restore_relist_observation_evidence;",
+             DROP TABLE restore_relist_observation_evidence;
+             DROP TABLE restore_relist_frontier_evidence;
+             DROP TABLE restore_relist_attempt_evidence;",
         )
         .unwrap();
         assert_eq!(table_count(&conn, "replication_listing_pages"), 1);
@@ -1444,6 +1450,8 @@ mod tests {
                 expected
             );
             assert_eq!(table_count(&conn, "restore_relist_page_evidence"), expected);
+            assert_eq!(table_count(&conn, "restore_relist_frontier_evidence"), 0);
+            assert_eq!(table_count(&conn, "restore_relist_attempt_evidence"), 0);
             assert!(!destination.join("lock").exists());
         }
     }
@@ -1471,7 +1479,7 @@ mod tests {
         assert_eq!(table_count(&conn, "restore_relist_candidates"), 0);
         conn.execute_batch(
             "DROP TABLE restore_relist_candidates;
-             CREATE TABLE restore_relist_page_evidence (unexpected INTEGER);",
+             CREATE TABLE restore_relist_attempt_evidence (unexpected INTEGER);",
         )
         .unwrap();
         assert!(matches!(
@@ -1485,6 +1493,8 @@ mod tests {
             "restore_relist_listing_evidence",
             "restore_relist_observation_evidence",
             "restore_relist_progress_evidence",
+            "restore_relist_page_evidence",
+            "restore_relist_frontier_evidence",
         ] {
             assert!(
                 !conn
@@ -1494,7 +1504,7 @@ mod tests {
                     .unwrap()
             );
         }
-        assert_eq!(table_count(&conn, "restore_relist_page_evidence"), 0);
+        assert_eq!(table_count(&conn, "restore_relist_attempt_evidence"), 0);
         assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
         assert!(!destination.join("lock").exists());
     }
@@ -2158,6 +2168,142 @@ mod tests {
     }
 
     #[test]
+    fn restore_relist_fetch_evidence_is_independent_and_scoped() {
+        let temp = Temp::new();
+        let (source, parent, manual_parent) = backup_with_fetch_progress(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let identity = stored_identity(&conn);
+        let version = source_registry::schema_version(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO replication_listings
+             SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                    snapshot,expires_at,observed_at,record_ids FROM replication_listings;
+             INSERT INTO replication_parent_frontier
+             SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                    root_id,record_id,depth,kind,state FROM replication_parent_frontier;
+             INSERT INTO replication_record_attempts
+             SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                    record_id,attempts,last_at,next_at,reason FROM replication_record_attempts;
+             UPDATE replication_listings SET record_ids=zeroblob(64) WHERE mode='metadata';",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE replication_record_attempts SET attempts=4,next_at=NULL
+             WHERE mode='metadata' AND record_id=?1",
+            [manual_parent.bytes],
+        )
+        .unwrap();
+        assert!(matches!(
+            mark_restore_for_review_with_capacity(
+                &mut conn,
+                Instant::now() + TIMEOUT,
+                TEST_BACKUP_TIME,
+                |bytes| {
+                    // 一覧168、親探索3*64、再試行2*(32+9)bytesと6行の余裕。
+                    assert_eq!(bytes, 4 * (168 + 3 * 64 + 2 * 41) + 6 * 4096);
+                    Err(StorageError::Capacity)
+                },
+            ),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(stored_identity(&conn), identity);
+        assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+        assert!(
+            !conn
+                .prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'restore_relist_*'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        assert!(matches!(
+            mark_restore_for_review(&mut conn, Instant::now() + TIMEOUT, TEST_BACKUP_TIME),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        assert_eq!(table_count(&conn, "restore_relist_frontier_evidence"), 3);
+        assert_eq!(table_count(&conn, "restore_relist_attempt_evidence"), 2);
+        let matched: u32 = conn
+            .query_row(
+                "SELECT count(*) FROM restore_relist_frontier_evidence e
+                 JOIN replication_parent_frontier f
+                 USING(source_generation,profile,knowledge,genesis,scope,mode,root_id,record_id)
+                 WHERE e.mode='metadata' AND e.depth=f.depth AND e.kind=f.kind AND e.state=f.state
+                   AND e.original_schema_version=?1",
+                [version],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched, 3);
+        let matched: u32 = conn
+            .query_row(
+                "SELECT count(*) FROM restore_relist_attempt_evidence e
+                 JOIN replication_record_attempts a
+                 USING(source_generation,profile,knowledge,genesis,scope,mode,record_id)
+                 WHERE e.mode='metadata' AND e.attempts=a.attempts AND e.last_at=a.last_at
+                   AND e.next_at IS a.next_at AND e.reason=a.reason AND e.original_schema_version=?1",
+                [version],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched, 2);
+        assert_eq!(table_count(&conn, "replication_parent_frontier"), 6);
+        assert_eq!(table_count(&conn, "replication_record_attempts"), 4);
+        // 破棄用領域のみで旧取得台帳・一覧・候補を除去しても保全記録が残る。
+        conn.execute_batch(
+            "DELETE FROM replication_parent_frontier WHERE mode='metadata';
+             DELETE FROM replication_record_attempts WHERE mode='metadata';
+             DROP TABLE restore_relist_candidates;
+             DELETE FROM replication_listings WHERE mode='metadata';
+             DROP TABLE restore_relist_listing_evidence;
+             DROP TABLE restore_relist_observation_evidence;
+             DROP TABLE restore_relist_page_evidence;
+             DROP TABLE restore_relist_progress_evidence;",
+        )
+        .unwrap();
+        assert_eq!(table_count(&conn, "replication_parent_frontier"), 3);
+        assert_eq!(table_count(&conn, "replication_record_attempts"), 2);
+        assert_eq!(
+            conn.query_row(
+                "SELECT depth,state FROM restore_relist_frontier_evidence WHERE record_id=?1",
+                [parent.bytes],
+                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)),
+            )
+            .unwrap(),
+            (1, 0)
+        );
+        for (id, attempts, next_at) in [(parent, 2, Some(130)), (manual_parent, 4, None)] {
+            let saved: (u32, i64, Option<i64>, String) = conn
+                .query_row(
+                    "SELECT attempts,last_at,next_at,reason FROM restore_relist_attempt_evidence
+                     WHERE record_id=?1",
+                    [id.bytes],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(saved, (attempts, 100, next_at, "transport".into()));
+        }
+        conn.pragma_update(None, "user_version", version).unwrap();
+        conn.execute_batch("SAVEPOINT guard_one; DROP TABLE restore_relist_attempt_evidence;")
+            .unwrap();
+        assert!(matches!(
+            check_format(&conn, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        conn.execute_batch(
+            "ROLLBACK TO guard_one; RELEASE guard_one; DROP TABLE restore_relist_frontier_evidence;",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_format(&conn, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        assert!(!destination.join("lock").exists());
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
     fn restore_relist_checks_parent_edges_and_attempt_state_before_staging() {
         let temp = Temp::new();
         let (source, parent, manual_parent) = backup_with_fetch_progress(&temp);
@@ -2229,9 +2375,7 @@ mod tests {
                 assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
                 assert!(
                     !conn
-                        .prepare(
-                            "SELECT 1 FROM sqlite_schema WHERE name='restore_relist_candidates'"
-                        )
+                        .prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'restore_relist_*'")
                         .unwrap()
                         .exists([])
                         .unwrap()

@@ -854,11 +854,13 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
     {
         return Err(StorageError::Corrupt);
     }
-    // 旧一覧・観測・部分ページの保全も有界にし、通常の容量余裕を確保する。
+    // 旧一覧・観測・関連取得台帳の保全も有界にし、通常の容量余裕を確保する。
     let mut bytes = 0u64;
     let mut observations = 0usize;
     let mut progresses = 0usize;
     let mut pages = 0usize;
+    let mut frontier = 0usize;
+    let mut attempts = 0usize;
     let limits = Limits::default();
     for item in &report.unconfirmed {
         if Instant::now() >= deadline {
@@ -935,15 +937,50 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
                 }
             }
         }
-        if bytes > limits.scan_bytes
-            || (report.unconfirmed.len() + observations + progresses + pages) as u64
-                > limits.scan_records
-        {
+        // 検査済みの親探索・再試行行も合算し、別範囲の台帳は複製しない。
+        for (since, sql, count) in [
+            (
+                PARENT_FRONTIER_SCHEMA_VERSION,
+                "SELECT length(root_id)+length(record_id) FROM replication_parent_frontier
+                 WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+                   AND scope=?5 AND mode=?6",
+                &mut frontier,
+            ),
+            (
+                RECORD_RETRY_SCHEMA_VERSION,
+                "SELECT length(record_id)+length(CAST(reason AS BLOB)) FROM replication_record_attempts
+                 WHERE source_generation=?1 AND profile=?2 AND knowledge=?3 AND genesis=?4
+                   AND scope=?5 AND mode=?6",
+                &mut attempts,
+            ),
+        ] {
+            if version < since {
+                continue;
+            }
+            let mut stmt = tx.prepare(sql)?;
+            let mut rows = stmt.query(key.params())?;
+            while let Some(row) = rows.next()? {
+                if Instant::now() >= deadline || *count as u64 >= limits.scan_records {
+                    return Err(StorageError::BudgetExceeded);
+                }
+                *count += 1;
+                let length: u64 = row.get(0)?;
+                bytes = bytes
+                    .checked_add(length)
+                    .ok_or(StorageError::BudgetExceeded)?;
+                if bytes > limits.scan_bytes {
+                    return Err(StorageError::BudgetExceeded);
+                }
+            }
+        }
+        let rows =
+            report.unconfirmed.len() + observations + progresses + pages + frontier + attempts;
+        if bytes > limits.scan_bytes || rows as u64 > limits.scan_records {
             return Err(StorageError::BudgetExceeded);
         }
     }
     // DBとjournalの増加・行/indexの余裕を見込む。
-    let rows = report.unconfirmed.len() + observations + progresses + pages;
+    let rows = report.unconfirmed.len() + observations + progresses + pages + frontier + attempts;
     check_capacity(4 * bytes + 4096 * rows as u64)?;
     tx.execute_batch(
         "CREATE TABLE restore_relist_candidates (
@@ -1008,6 +1045,36 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
             cursor TEXT NOT NULL,
             ids BLOB NOT NULL,
             PRIMARY KEY(progress,offset)
+        ) STRICT;
+        CREATE TABLE restore_relist_frontier_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            root_id BLOB NOT NULL CHECK(length(root_id)=32),
+            record_id BLOB NOT NULL CHECK(length(record_id)=32),
+            depth INTEGER NOT NULL CHECK(depth BETWEEN 0 AND 100000),
+            kind INTEGER NOT NULL CHECK(kind IN (0,1)),
+            state INTEGER NOT NULL CHECK(state IN (0,1,2,3)),
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode,root_id,record_id)
+        ) STRICT;
+        CREATE TABLE restore_relist_attempt_evidence (
+            source_generation INTEGER NOT NULL REFERENCES replication_sources(generation),
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            record_id BLOB NOT NULL CHECK(length(record_id)=32),
+            attempts INTEGER NOT NULL CHECK(attempts BETWEEN 1 AND 4),
+            last_at INTEGER NOT NULL CHECK(last_at>=0),
+            next_at INTEGER CHECK(next_at IS NULL OR (next_at>=last_at AND attempts<4)),
+            reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 32),
+            original_schema_version INTEGER NOT NULL,
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode,record_id)
         ) STRICT;",
     )?;
     for item in &report.unconfirmed {
@@ -1091,6 +1158,36 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
             [],
         )?;
         if copied != pages {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    for (since, sql, expected) in [
+        (
+            PARENT_FRONTIER_SCHEMA_VERSION,
+            "INSERT INTO restore_relist_frontier_evidence
+             SELECT f.source_generation,f.profile,f.knowledge,f.genesis,f.scope,f.mode,
+                    f.root_id,f.record_id,f.depth,f.kind,f.state,c.original_schema_version
+             FROM replication_parent_frontier f JOIN restore_relist_candidates c
+                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            frontier,
+        ),
+        (
+            RECORD_RETRY_SCHEMA_VERSION,
+            "INSERT INTO restore_relist_attempt_evidence
+             SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
+                    a.record_id,a.attempts,a.last_at,a.next_at,a.reason,c.original_schema_version
+             FROM replication_record_attempts a JOIN restore_relist_candidates c
+                  USING(source_generation,profile,knowledge,genesis,scope,mode)",
+            attempts,
+        ),
+    ] {
+        if version < since {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        if tx.execute(sql, [])? != expected {
             return Err(StorageError::Corrupt);
         }
     }
