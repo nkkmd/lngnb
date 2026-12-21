@@ -973,8 +973,8 @@ pub use backup::{
     BackupBlob, BackupBudget, BackupSnapshot, BackupVerification, LegacyRelistStagingFormat,
     PreparedRestoreReview, persist_relist_staging_detachment, prepare_backup_restore,
     prepare_backup_restore_for_review, rebuild_backup_restore_for_review,
-    upgrade_legacy_relist_staging, verify_backup, verify_detached_relist_staging,
-    verify_relist_staging_detachment,
+    upgrade_legacy_relist_staging, verify_backup, verify_detached_relist_review_transition,
+    verify_detached_relist_staging, verify_relist_staging_detachment,
 };
 pub mod admin_transport;
 pub mod management;
