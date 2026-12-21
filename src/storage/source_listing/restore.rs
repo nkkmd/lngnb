@@ -1951,6 +1951,89 @@ pub(in crate::storage) fn discard_restored_progress(
     Ok(())
 }
 
+// 子を先に除く。取得の再開台帳とは異なり、以下は再集計可能なキャッシュだけ。
+const RESTORE_COVERAGE_TABLES: [(&str, i64, usize); 11] = [
+    (
+        "replication_record_coverage_queue",
+        RECORD_COVERAGE_SCHEMA_VERSION,
+        1_000_000,
+    ),
+    (
+        "replication_record_coverage",
+        RECORD_COVERAGE_SCHEMA_VERSION,
+        MAX_LISTINGS as usize,
+    ),
+    (
+        "replication_payload_coverage_facts",
+        PAYLOAD_COVERAGE_SCHEMA_VERSION,
+        1_000_000,
+    ),
+    (
+        "replication_payload_coverage",
+        PAYLOAD_COVERAGE_SCHEMA_VERSION,
+        MAX_LISTINGS as usize,
+    ),
+    (
+        "replication_validation_coverage_queue",
+        VALIDATION_COVERAGE_SCHEMA_VERSION,
+        1_000_000,
+    ),
+    (
+        "replication_validation_coverage_evidence",
+        VALIDATION_COVERAGE_SCHEMA_VERSION,
+        1_000_000,
+    ),
+    (
+        "replication_validation_coverage",
+        VALIDATION_COVERAGE_SCHEMA_VERSION,
+        MAX_LISTINGS as usize,
+    ),
+    // 公開用集計も旧開示namespaceに束縛される。
+    // 子表全体の100万行は復元処理の予算であり、一範囲の集計上限とは別。
+    (
+        "replication_public_payload_missing",
+        PUBLIC_PAYLOAD_SCHEMA_VERSION,
+        1_000_000,
+    ),
+    (
+        "replication_public_payload_steps",
+        PUBLIC_PAYLOAD_SCHEMA_VERSION,
+        MAX_LISTINGS as usize,
+    ),
+    (
+        "replication_public_record_queue",
+        PUBLIC_RECORD_SCHEMA_VERSION,
+        1_000_000,
+    ),
+    (
+        "replication_public_record_steps",
+        PUBLIC_RECORD_SCHEMA_VERSION,
+        MAX_LISTINGS as usize,
+    ),
+];
+
+// 分離済み領域では旧namespaceのキャッシュも再生されていないことを確認する。
+// 呼出側のSQL予算内で検査する。書込みによる修復は行わない。
+pub(in crate::storage) fn check_detached_coverage_empty(
+    conn: &Connection,
+    version: i64,
+    deadline: Instant,
+) -> Result<()> {
+    for (table, since, _) in RESTORE_COVERAGE_TABLES {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        if version >= since && conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    Ok(())
+}
+
 /// 旧namespace・入力世代・ファイル属性に束縛した派生集計は再利用しない。
 /// 取得済み一次データ、確定一覧、親探索、再試行、観測はこの処理の対象外。
 pub(in crate::storage) fn discard_restored_coverage(
@@ -1958,72 +2041,12 @@ pub(in crate::storage) fn discard_restored_coverage(
     deadline: Instant,
 ) -> Result<()> {
     let version = source_registry::schema_version(tx)?;
-    // 子を先に除く。取得の再開台帳とは異なり、以下は再集計可能なキャッシュだけ。
-    let tables = [
-        (
-            "replication_record_coverage_queue",
-            RECORD_COVERAGE_SCHEMA_VERSION,
-            1_000_000,
-        ),
-        (
-            "replication_record_coverage",
-            RECORD_COVERAGE_SCHEMA_VERSION,
-            MAX_LISTINGS as usize,
-        ),
-        (
-            "replication_payload_coverage_facts",
-            PAYLOAD_COVERAGE_SCHEMA_VERSION,
-            1_000_000,
-        ),
-        (
-            "replication_payload_coverage",
-            PAYLOAD_COVERAGE_SCHEMA_VERSION,
-            MAX_LISTINGS as usize,
-        ),
-        (
-            "replication_validation_coverage_queue",
-            VALIDATION_COVERAGE_SCHEMA_VERSION,
-            1_000_000,
-        ),
-        (
-            "replication_validation_coverage_evidence",
-            VALIDATION_COVERAGE_SCHEMA_VERSION,
-            1_000_000,
-        ),
-        (
-            "replication_validation_coverage",
-            VALIDATION_COVERAGE_SCHEMA_VERSION,
-            MAX_LISTINGS as usize,
-        ),
-        // 公開用集計も旧開示namespaceに束縛される。
-        // 子表全体の100万行は復元処理の予算であり、一範囲の集計上限とは別。
-        (
-            "replication_public_payload_missing",
-            PUBLIC_PAYLOAD_SCHEMA_VERSION,
-            1_000_000,
-        ),
-        (
-            "replication_public_payload_steps",
-            PUBLIC_PAYLOAD_SCHEMA_VERSION,
-            MAX_LISTINGS as usize,
-        ),
-        (
-            "replication_public_record_queue",
-            PUBLIC_RECORD_SCHEMA_VERSION,
-            1_000_000,
-        ),
-        (
-            "replication_public_record_steps",
-            PUBLIC_RECORD_SCHEMA_VERSION,
-            MAX_LISTINGS as usize,
-        ),
-    ];
     let now = Instant::now();
     let sql_budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
     let counts = sql_inspection::run(tx, sql_budget, || {
         let mut counts = Vec::new();
-        for (table, since, max) in tables {
+        for (table, since, max) in RESTORE_COVERAGE_TABLES {
             if version < since {
                 continue;
             }
