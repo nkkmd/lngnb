@@ -1269,6 +1269,93 @@ pub(in crate::storage) fn check_detached_relist_evidence(
     Ok(())
 }
 
+// namespace更新後は正常範囲の期限切れ進捗が除去されるため、旧台帳全体の
+// 一致を要求しない。元バックアップで再分類した候補範囲だけを元の列から
+// 射影し、現運用台帳を参照せず独立保全の全行を型・値まで比較する。
+pub(in crate::storage) fn check_reviewed_relist_evidence(
+    conn: &Connection,
+    original: &Connection,
+    version: i64,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+) -> Result<()> {
+    use rusqlite::types::{Value, ValueRef};
+
+    check_detached_relist_evidence(conn, version, report, deadline)?;
+    // 元DBへ表を作らず、元DBから独立に得た候補を値の束縛だけで与える。
+    let mut values = Vec::new();
+    for item in &report.unconfirmed {
+        values.extend([
+            Value::Integer(item.source_generation),
+            Value::Text(PROFILE.to_owned()),
+            Value::Blob(item.selection.knowledge.bytes.to_vec()),
+            Value::Blob(item.selection.genesis.bytes.to_vec()),
+            Value::Text(item.selection.scope.as_str().to_owned()),
+            Value::Text(item.selection.mode.as_str().to_owned()),
+            Value::Integer(version),
+        ]);
+    }
+    let placeholders = vec!["(?,?,?,?,?,?,?)"; report.unconfirmed.len()].join(",");
+    let candidates = format!(
+        "WITH restore_relist_candidates(source_generation,profile,knowledge,genesis,scope,mode,
+         original_schema_version) AS (VALUES {placeholders})"
+    );
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    for (table, since, select) in relist_evidence_selects(version) {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        if version < since {
+            // 未導入表の保全行は上の分離検査で不存在を確認済み。
+            continue;
+        }
+        let columns = original
+            .prepare(&format!("{candidates} {select}"))?
+            .column_count();
+        let order = (1..=columns)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let expected_query = format!("{candidates} {select} ORDER BY {order}");
+        let mut expected = original.prepare(&expected_query)?;
+        let mut actual = conn.prepare(&format!("SELECT * FROM main.{table} ORDER BY {order}"))?;
+        if actual.column_count() != columns {
+            return Err(StorageError::Corrupt);
+        }
+        let mut expected_rows = expected.query(rusqlite::params_from_iter(values.iter()))?;
+        let mut actual_rows = actual.query([])?;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(StorageError::BudgetExceeded);
+            }
+            let (a, b) = match (expected_rows.next()?, actual_rows.next()?) {
+                (Some(a), Some(b)) => (a, b),
+                (None, None) => break,
+                _ => return Err(StorageError::Corrupt),
+            };
+            records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+            for index in 0..columns {
+                let a = a.get_ref(index)?;
+                let b = b.get_ref(index)?;
+                let length = match a {
+                    ValueRef::Null => 0,
+                    ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+                    ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
+                };
+                bytes = bytes
+                    .checked_sub(length)
+                    .ok_or(StorageError::BudgetExceeded)?;
+                if a != b {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // 旧版の形式は呼出側が明示する。末尾表の欠損を旧版と自動判定しない。
 pub(in crate::storage) fn check_relist_staging_evidence_prefix(
     conn: &Connection,

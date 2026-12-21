@@ -37,9 +37,10 @@ pub use restore::LegacyPublicObservationReview;
 pub(super) use restore::{
     CheckedRestoreListings, check_detached_coverage_empty, check_detached_relist_evidence,
     check_relist_staging_evidence, check_relist_staging_evidence_prefix,
-    checked_public_observations, checked_record_attempts, checked_restore_listings,
-    checked_schedule_attempts, detach_relist_ledgers, discard_restored_coverage,
-    discard_restored_progress, extend_restore_relist_evidence, stage_restore_relist_candidates,
+    check_reviewed_relist_evidence, checked_public_observations, checked_record_attempts,
+    checked_restore_listings, checked_schedule_attempts, detach_relist_ledgers,
+    discard_restored_coverage, discard_restored_progress, extend_restore_relist_evidence,
+    stage_restore_relist_candidates,
 };
 pub(super) use retry::RETRY_SCHEMA;
 pub(super) use schedule::checked_schedule_generations;
