@@ -1146,11 +1146,13 @@ fn check_relist_candidate_rows(
             mode: item.selection.mode.as_str(),
         };
         let matched: bool = conn.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM restore_relist_candidates c
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM restore_relist_candidates c
              JOIN {listing_table} l USING(source_generation,profile,knowledge,genesis,scope,mode)
              WHERE c.source_generation=?1 AND c.profile=?2 AND c.knowledge=?3 AND c.genesis=?4
                AND c.scope=?5 AND c.mode=?6 AND c.observed_at IS l.observed_at
-               AND c.original_schema_version=?7)"),
+               AND c.original_schema_version=?7)"
+            ),
             params![
                 key.source_generation,
                 PROFILE,
@@ -1201,7 +1203,11 @@ pub(in crate::storage) fn check_detached_relist_evidence(
             return Err(StorageError::BudgetExceeded);
         }
         if version < since {
-            if conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get::<_, bool>(0))? {
+            if conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
                 return Err(StorageError::Corrupt);
             }
             continue;
@@ -1235,10 +1241,22 @@ pub(in crate::storage) fn check_detached_relist_evidence(
     }
     // 元schema未導入の列を後から補完した履歴は拒否する。
     for (since, predicate) in [
-        (SOURCE_RECORD_PHASE_SCHEMA_VERSION, "record_snapshot IS NOT NULL"),
-        (SOURCE_PARENT_PHASE_SCHEMA_VERSION, "parent_index IS NOT NULL OR parent_blocked IS NOT NULL OR parent_owned IS NOT NULL"),
-        (SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION, "payload_index IS NOT NULL OR payload_blocked IS NOT NULL OR payload_attempts IS NOT NULL"),
-        (SOURCE_EVALUATION_PHASE_SCHEMA_VERSION, "evaluation IS NOT NULL"),
+        (
+            SOURCE_RECORD_PHASE_SCHEMA_VERSION,
+            "record_snapshot IS NOT NULL",
+        ),
+        (
+            SOURCE_PARENT_PHASE_SCHEMA_VERSION,
+            "parent_index IS NOT NULL OR parent_blocked IS NOT NULL OR parent_owned IS NOT NULL",
+        ),
+        (
+            SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION,
+            "payload_index IS NOT NULL OR payload_blocked IS NOT NULL OR payload_attempts IS NOT NULL",
+        ),
+        (
+            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+            "evaluation IS NOT NULL",
+        ),
     ] {
         if version < since && conn.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM restore_relist_schedule_evidence WHERE {predicate})"),

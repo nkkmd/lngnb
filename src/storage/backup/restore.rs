@@ -421,13 +421,34 @@ fn compare_original_relist_ledgers(
     for (table, evidence) in [
         ("storage_state", None),
         ("replication_sources", None),
-        ("replication_listings", Some("restore_relist_listing_evidence")),
-        ("replication_listing_observations", Some("restore_relist_observation_evidence")),
-        ("replication_listing_progress", Some("restore_relist_progress_evidence")),
-        ("replication_listing_pages", Some("restore_relist_page_evidence")),
-        ("replication_parent_frontier", Some("restore_relist_frontier_evidence")),
-        ("replication_record_attempts", Some("restore_relist_attempt_evidence")),
-        ("replication_schedule_attempts", Some("restore_relist_schedule_evidence")),
+        (
+            "replication_listings",
+            Some("restore_relist_listing_evidence"),
+        ),
+        (
+            "replication_listing_observations",
+            Some("restore_relist_observation_evidence"),
+        ),
+        (
+            "replication_listing_progress",
+            Some("restore_relist_progress_evidence"),
+        ),
+        (
+            "replication_listing_pages",
+            Some("restore_relist_page_evidence"),
+        ),
+        (
+            "replication_parent_frontier",
+            Some("restore_relist_frontier_evidence"),
+        ),
+        (
+            "replication_record_attempts",
+            Some("restore_relist_attempt_evidence"),
+        ),
+        (
+            "replication_schedule_attempts",
+            Some("restore_relist_schedule_evidence"),
+        ),
     ] {
         check_time(deadline)?;
         let definition = |conn: &Connection| -> Result<Option<String>> {
@@ -1558,7 +1579,8 @@ mod tests {
             tx.execute_batch("SAVEPOINT detached_damage").unwrap();
             tx.execute_batch(damage).unwrap();
             assert!(matches!(check(), Err(StorageError::Corrupt)), "{damage}");
-            tx.execute_batch("ROLLBACK TO detached_damage; RELEASE detached_damage").unwrap();
+            tx.execute_batch("ROLLBACK TO detached_damage; RELEASE detached_damage")
+                .unwrap();
             check().unwrap();
         }
         tx.rollback().unwrap();
@@ -1645,9 +1667,16 @@ mod tests {
                 assert_eq!(table_count(&conn, evidence), count);
             }
             let evaluation: Option<i64> = conn
-                .query_row("SELECT evaluation FROM restore_relist_schedule_evidence", [], |row| row.get(0))
+                .query_row(
+                    "SELECT evaluation FROM restore_relist_schedule_evidence",
+                    [],
+                    |row| row.get(0),
+                )
                 .unwrap();
-            assert_eq!(evaluation, (version == SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).then_some(0));
+            assert_eq!(
+                evaluation,
+                (version == SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).then_some(0)
+            );
             assert_eq!(table_count(&conn, "replication_schedules"), 1);
             assert_eq!(
                 source_registry::schema_version(&conn).unwrap(),
