@@ -2161,8 +2161,7 @@ mod tests {
                         )
                         .unwrap();
                     }
-                    source_listing::prepare_public_coverage_schema_for_test(conn, version)
-                        .unwrap();
+                    source_listing::prepare_public_coverage_schema_for_test(conn, version).unwrap();
                 }
                 conn.execute_batch("UPDATE replication_listings SET record_ids=zeroblob(64)")
                     .unwrap();
@@ -2175,13 +2174,8 @@ mod tests {
             ));
             persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
-            let result = verify_detached_relist_normal_layout(
-                &source,
-                &destination,
-                0,
-                MAX_BYTES,
-                TIMEOUT,
-            );
+            let result =
+                verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT);
             if version < SCHEMA_VERSION {
                 assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
             } else {
@@ -2367,8 +2361,7 @@ mod tests {
         verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         verify_detached_relist_review_transition(&source, &destination, 0, MAX_BYTES, TIMEOUT)
             .unwrap();
-        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
-            .unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         {
             let conn = Connection::open(destination.join(DB)).unwrap();
             conn.execute_batch(
