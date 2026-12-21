@@ -36,10 +36,11 @@ pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub use restore::LegacyPublicObservationReview;
 pub(super) use restore::{
     CheckedRestoreListings, check_detached_coverage_empty, check_detached_relist_evidence,
-    check_relist_staging_evidence, check_relist_staging_evidence_prefix,
-    check_reviewed_relist_evidence, checked_public_observations, checked_record_attempts,
-    checked_restore_listings, checked_schedule_attempts, detach_relist_ledgers,
-    discard_restored_coverage, discard_restored_progress, extend_restore_relist_evidence,
+    check_relist_normal_layout, check_relist_staging_evidence,
+    check_relist_staging_evidence_prefix, check_reviewed_relist_evidence,
+    checked_public_observations, checked_record_attempts, checked_restore_listings,
+    checked_schedule_attempts, detach_relist_ledgers, discard_restored_coverage,
+    discard_restored_progress, extend_restore_relist_evidence, prepare_relist_normal_layout,
     stage_restore_relist_candidates,
 };
 pub(super) use retry::RETRY_SCHEMA;
@@ -111,7 +112,8 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
          WHERE lower(name) IN ('restore_relist_candidates','restore_relist_listing_evidence',
                                'restore_relist_observation_evidence','restore_relist_progress_evidence',
                                'restore_relist_page_evidence','restore_relist_frontier_evidence',
-                               'restore_relist_attempt_evidence','restore_relist_schedule_evidence'))",
+                               'restore_relist_attempt_evidence','restore_relist_schedule_evidence',
+                               'restore_relist_resolution'))",
         [],
         |row| row.get(0),
     )?;

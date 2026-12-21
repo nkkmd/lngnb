@@ -24,6 +24,8 @@ pub const IMPLEMENTATION: &str = "lngnb-rust-sqlite-1";
 pub const SCHEMA_VERSION: i64 = 49;
 const SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION: i64 = 56;
 const SOURCE_EVALUATION_PHASE_SCHEMA_VERSION: i64 = 57;
+// 復元履歴付き通常形式の候補。通常起動への接続はまだ行わない。
+const RELIST_HISTORY_SCHEMA_VERSION: i64 = 58;
 const SOURCE_PARENT_PHASE_SCHEMA_VERSION: i64 = 55;
 const SOURCE_RECORD_PHASE_SCHEMA_VERSION: i64 = 54;
 const SOURCE_ATTEMPT_SCHEMA_VERSION: i64 = 53;
@@ -973,8 +975,9 @@ pub use backup::{
     BackupBlob, BackupBudget, BackupSnapshot, BackupVerification, LegacyRelistStagingFormat,
     PreparedRestoreReview, persist_relist_staging_detachment, prepare_backup_restore,
     prepare_backup_restore_for_review, rebuild_backup_restore_for_review,
-    upgrade_legacy_relist_staging, verify_backup, verify_detached_relist_review_transition,
-    verify_detached_relist_staging, verify_relist_staging_detachment,
+    upgrade_legacy_relist_staging, verify_backup, verify_detached_relist_normal_layout,
+    verify_detached_relist_review_transition, verify_detached_relist_staging,
+    verify_relist_staging_detachment,
 };
 pub mod admin_transport;
 pub mod management;
