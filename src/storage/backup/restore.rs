@@ -1551,6 +1551,9 @@ mod tests {
                 .unwrap()
                 .changed
             );
+            // 定期設定APIはschema 52まで準備する。再開台帳も実際のschemaで作成する。
+            let version = SOURCE_EVALUATION_PHASE_SCHEMA_VERSION;
+            source_listing::prepare_attempt_schema_for_test(conn, version).unwrap();
             conn.execute_batch(
                 "UPDATE replication_listings SET record_ids=zeroblob(64);
                  INSERT INTO replication_schedule_attempts
