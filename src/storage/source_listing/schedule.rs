@@ -26,6 +26,16 @@ CREATE TABLE replication_schedules (
  PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
 ) STRICT, WITHOUT ROWID;";
 
+// 通常設定と復元試行でschema作成だけを共用し、設定行は作成しない。
+pub(super) fn prepare_schedule_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if version < SOURCE_SCHEDULE_SCHEMA_VERSION {
+        public_observation::prepare_record_schema(tx, version)?;
+        tx.execute_batch(SCHEDULE_SCHEMA)?;
+        tx.pragma_update(None, "user_version", SOURCE_SCHEDULE_SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
 /// 同期元・プロファイル・Knowledge・Genesis・公開区分・モードに束縛した設定。
 pub struct SourceSchedule {
     pub interval_seconds: NonZeroU32,
@@ -223,11 +233,7 @@ impl RecordStore {
             return Err(StorageError::Capacity);
         }
         let tx = store.conn.transaction()?;
-        if version < SOURCE_SCHEDULE_SCHEMA_VERSION {
-            public_observation::prepare_record_schema(&tx, version)?;
-            tx.execute_batch(SCHEDULE_SCHEMA)?;
-            tx.pragma_update(None, "user_version", SOURCE_SCHEDULE_SCHEMA_VERSION)?;
-        }
+        prepare_schedule_schema(&tx, version)?;
         run::clear(&tx, &key, version)?;
         let updated = if let Some(interval_seconds) = interval {
             let configured_at = clock(&tx)?;
