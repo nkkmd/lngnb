@@ -279,7 +279,7 @@ pub fn verify_detached_relist_review_transition(
     )
 }
 
-/// 元schema 57に限り、新形式の保全範囲と再照合待ちの分離を試行する。
+/// 元schema 52〜57に限り、新形式の保全範囲と再照合待ちの分離を試行する。
 /// 成否によらず巻き戻し、通常起動・復元完了は許可しない。
 pub fn verify_detached_relist_normal_layout(
     source: &Path,
@@ -315,7 +315,8 @@ fn trial_detached_relist_review_transition(
         RELIST_DETACHED_VERSION,
         |conn, backup, target| {
             if normal_layout
-                && backup.verification.schema_version != SOURCE_EVALUATION_PHASE_SCHEMA_VERSION
+                && !(SOURCE_SCHEDULE_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+                    .contains(&backup.verification.schema_version)
             {
                 return Err(StorageError::UnsupportedFormat);
             }
@@ -1954,10 +1955,9 @@ mod tests {
         use crate::replication::listing::{Mode, Scope, Selection};
         use std::num::NonZeroU32;
 
-        for version in [
-            SOURCE_ATTEMPT_SCHEMA_VERSION,
-            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
-        ] {
+        for version in SOURCE_SCHEDULE_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+            let has_attempts = version >= SOURCE_ATTEMPT_SCHEMA_VERSION;
+            let evidence_count = if has_attempts { 1 } else { 0 };
             let temp = Temp::new();
             let genesis = crate::storage::tests::fixture();
             let (source, _, _) = backup_with_fetch_progress_and(&temp, |conn| {
@@ -1980,17 +1980,39 @@ mod tests {
                     .unwrap()
                     .changed
                 );
+                assert!(
+                    RecordStore::set_source_schedule(
+                        &temp.data(),
+                        &SourceName::parse("first").unwrap(),
+                        Selection {
+                            knowledge: Id {
+                                kind: Kind::Knowledge,
+                                bytes: genesis.identity().knowledge,
+                            },
+                            genesis: genesis.id(),
+                            scope: Scope::Public,
+                            mode: Mode::WithPayloads,
+                        },
+                        NonZeroU32::new(120),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .changed
+                );
                 // 定期設定APIはschema 52まで準備する。再開台帳も実際のschemaで作成する。
                 source_listing::prepare_attempt_schema_for_test(conn, version).unwrap();
-                conn.execute_batch(
-                    "UPDATE replication_listings SET record_ids=zeroblob(64);
-                     INSERT INTO replication_schedule_attempts
-                     (source_generation,profile,knowledge,genesis,scope,mode,last_clock,next_attempt,outcome)
-                     SELECT source_generation,profile,knowledge,genesis,scope,mode,
-                            unixepoch(configured_at)+3600,unixepoch(configured_at)+3660,'running'
-                     FROM replication_schedules",
-                )
-                .unwrap();
+                conn.execute_batch("UPDATE replication_listings SET record_ids=zeroblob(64)")
+                    .unwrap();
+                if has_attempts {
+                    conn.execute_batch(
+                        "INSERT INTO replication_schedule_attempts
+                         (source_generation,profile,knowledge,genesis,scope,mode,last_clock,next_attempt,outcome)
+                         SELECT source_generation,profile,knowledge,genesis,scope,mode,
+                                unixepoch(configured_at)+3600,unixepoch(configured_at)+3660,'running'
+                         FROM replication_schedules",
+                    )
+                    .unwrap();
+                }
             });
             let destination = temp.root.join("restore");
             assert!(matches!(
@@ -2010,27 +2032,29 @@ mod tests {
                     "restore_relist_attempt_evidence",
                     2,
                 ),
-                (
-                    "replication_schedule_attempts",
-                    "restore_relist_schedule_evidence",
-                    1,
-                ),
             ] {
                 assert_eq!(table_count(&conn, active), count);
                 assert_eq!(table_count(&conn, evidence), count);
             }
-            let evaluation: Option<i64> = conn
-                .query_row(
-                    "SELECT evaluation FROM restore_relist_schedule_evidence",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            if has_attempts {
+                assert_eq!(table_count(&conn, "replication_schedule_attempts"), 2);
+                let evaluation: Option<i64> = conn
+                    .query_row(
+                        "SELECT evaluation FROM restore_relist_schedule_evidence",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    evaluation,
+                    (version == SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).then_some(0)
+                );
+            }
             assert_eq!(
-                evaluation,
-                (version == SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).then_some(0)
+                table_count(&conn, "restore_relist_schedule_evidence"),
+                evidence_count
             );
-            assert_eq!(table_count(&conn, "replication_schedules"), 1);
+            assert_eq!(table_count(&conn, "replication_schedules"), 2);
             assert_eq!(
                 source_registry::schema_version(&conn).unwrap(),
                 RELIST_STAGING_VERSION
@@ -2045,26 +2069,14 @@ mod tests {
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             verify_detached_relist_review_transition(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
+            let original_bytes = stdfs::read(source.join(DB)).unwrap();
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
             if version == SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
-                let original_bytes = stdfs::read(source.join(DB)).unwrap();
-                verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
-                    .unwrap();
                 check_normal_layout_trial(&source, &destination);
-                verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT)
-                    .unwrap();
-                assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
-            } else {
-                assert!(matches!(
-                    verify_detached_relist_normal_layout(
-                        &source,
-                        &destination,
-                        0,
-                        MAX_BYTES,
-                        TIMEOUT
-                    ),
-                    Err(StorageError::UnsupportedFormat)
-                ));
             }
+            verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
             let conn = open_readonly_database(&destination);
             assert_eq!(
                 source_registry::schema_version(&conn).unwrap(),
@@ -2088,16 +2100,18 @@ mod tests {
                     "restore_relist_attempt_evidence",
                     2,
                 ),
-                (
-                    "replication_schedule_attempts",
-                    "restore_relist_schedule_evidence",
-                    1,
-                ),
             ] {
                 assert_eq!(table_count(&conn, active), 0);
                 assert_eq!(table_count(&conn, evidence), count);
             }
-            assert_eq!(table_count(&conn, "replication_schedules"), 1);
+            if has_attempts {
+                assert_eq!(table_count(&conn, "replication_schedule_attempts"), 1);
+            }
+            assert_eq!(
+                table_count(&conn, "restore_relist_schedule_evidence"),
+                evidence_count
+            );
+            assert_eq!(table_count(&conn, "replication_schedules"), 2);
             assert!(!destination.join("lock").exists());
         }
     }
@@ -2233,6 +2247,10 @@ mod tests {
         verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         verify_detached_relist_review_transition(&source, &destination, 0, MAX_BYTES, TIMEOUT)
             .unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
         {
             let conn = Connection::open(destination.join(DB)).unwrap();
             conn.execute_batch(
