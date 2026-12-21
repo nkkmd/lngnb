@@ -269,6 +269,43 @@ pub fn verify_detached_relist_review_transition(
     max_bytes: u64,
     timeout: Duration,
 ) -> Result<()> {
+    trial_detached_relist_review_transition(
+        source,
+        destination,
+        max_blobs,
+        max_bytes,
+        timeout,
+        false,
+    )
+}
+
+/// 元schema 57に限り、新形式の保全範囲と再照合待ちの分離を試行する。
+/// 成否によらず巻き戻し、通常起動・復元完了は許可しない。
+pub fn verify_detached_relist_normal_layout(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<()> {
+    trial_detached_relist_review_transition(
+        source,
+        destination,
+        max_blobs,
+        max_bytes,
+        timeout,
+        true,
+    )
+}
+
+fn trial_detached_relist_review_transition(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+    normal_layout: bool,
+) -> Result<()> {
     with_checked_relist_staging(
         source,
         destination,
@@ -277,11 +314,25 @@ pub fn verify_detached_relist_review_transition(
         timeout,
         RELIST_DETACHED_VERSION,
         |conn, backup, target| {
+            if normal_layout
+                && backup.verification.schema_version != SOURCE_EVALUATION_PHASE_SCHEMA_VERSION
+            {
+                return Err(StorageError::UnsupportedFormat);
+            }
             let original = verify::open_database(&backup.database)?;
             let report =
                 recheck_detached_relist(conn, &backup.verification, &original, backup.deadline)?;
             let size = blobs::checked_file(target, DB)?.metadata()?.len();
-            check_capacity(target, Limits::default(), size.saturating_mul(2))?;
+            let additional = if normal_layout {
+                (report.unconfirmed.len() as u64).saturating_mul(4096)
+            } else {
+                0
+            };
+            check_capacity(
+                target,
+                Limits::default(),
+                size.saturating_mul(2).saturating_add(additional),
+            )?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.pragma_update(None, "user_version", backup.verification.schema_version)?;
             let result = (|| {
@@ -334,6 +385,28 @@ pub fn verify_detached_relist_review_transition(
                         )
                     })
                 })?;
+                if normal_layout {
+                    source_listing::prepare_relist_normal_layout(&tx, &report, backup.deadline)?;
+                    let now = Instant::now();
+                    let budget = SqlInspectionBudget::default()
+                        .within(now, backup.deadline.saturating_duration_since(now));
+                    sql_inspection::run(&tx, budget, || {
+                        sql_inspection::run(&original, budget, || {
+                            source_listing::check_relist_normal_layout(
+                                &tx,
+                                &original,
+                                &report,
+                                backup.deadline,
+                            )
+                        })
+                    })?;
+                    if !matches!(
+                        check_format(&tx, SqlInspectionBudget::default()),
+                        Err(StorageError::UnsupportedFormat)
+                    ) {
+                        return Err(StorageError::Corrupt);
+                    }
+                }
                 recheck_original_database(backup)?;
                 check_time(backup.deadline)
             })();
@@ -1972,7 +2045,34 @@ mod tests {
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             verify_detached_relist_review_transition(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
+            if version == SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+                let original_bytes = stdfs::read(source.join(DB)).unwrap();
+                verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap();
+                check_normal_layout_trial(&source, &destination);
+                verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap();
+                assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+            } else {
+                assert!(matches!(
+                    verify_detached_relist_normal_layout(
+                        &source, &destination, 0, MAX_BYTES, TIMEOUT
+                    ),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+            }
             let conn = open_readonly_database(&destination);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_DETACHED_VERSION
+            );
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='restore_relist_resolution'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
             for (active, evidence, count) in [
                 (
                     "replication_parent_frontier",
@@ -1996,6 +2096,98 @@ mod tests {
             assert_eq!(table_count(&conn, "replication_schedules"), 1);
             assert!(!destination.join("lock").exists());
         }
+    }
+
+    fn check_normal_layout_trial(source: &Path, destination: &Path) {
+        with_checked_relist_staging(
+            source,
+            destination,
+            0,
+            MAX_BYTES,
+            TIMEOUT,
+            RELIST_DETACHED_VERSION,
+            |conn, backup, _| {
+                let original = verify::open_database(&backup.database)?;
+                let report = recheck_detached_relist(
+                    conn,
+                    &backup.verification,
+                    &original,
+                    backup.deadline,
+                )?;
+                let before = stored_identity(conn);
+                let tx = conn.transaction()?;
+                tx.pragma_update(
+                    None,
+                    "user_version",
+                    SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+                )?;
+                prepare_restore_review_in_transaction(
+                    &tx,
+                    backup.deadline,
+                    &backup.verification.created_at,
+                    None::<fn(u64) -> Result<()>>,
+                )?
+                .ok_or(StorageError::Corrupt)?;
+                source_listing::prepare_relist_normal_layout(&tx, &report, backup.deadline)?;
+                let check = || {
+                    source_listing::check_relist_normal_layout(
+                        &tx,
+                        &original,
+                        &report,
+                        backup.deadline,
+                    )
+                };
+                check()?;
+                assert_eq!(
+                    source_registry::schema_version(&tx)?,
+                    RELIST_HISTORY_SCHEMA_VERSION
+                );
+                assert_eq!(table_count(&tx, "restore_relist_resolution"), 1);
+                assert_eq!(table_count(&tx, "restore_relist_candidates"), 1);
+                assert_eq!(table_count(&tx, "restore_relist_schedule_evidence"), 1);
+                for version in [
+                    SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+                    RELIST_HISTORY_SCHEMA_VERSION,
+                ] {
+                    tx.pragma_update(None, "user_version", version)?;
+                    assert!(matches!(
+                        check_format(&tx, SqlInspectionBudget::default()),
+                        Err(StorageError::UnsupportedFormat)
+                    ));
+                }
+                for change in [
+                    "DELETE FROM restore_relist_resolution",
+                    "UPDATE restore_relist_resolution
+                     SET resolved_snapshot=printf('%056d',1),resolved_at='2000-01-01T00:00:00.000Z'",
+                    "UPDATE restore_relist_schedule_evidence SET next_attempt=next_attempt+1",
+                ] {
+                    tx.execute_batch("SAVEPOINT damaged_layout")?;
+                    tx.execute_batch(change)?;
+                    assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+                    tx.execute_batch("ROLLBACK TO damaged_layout; RELEASE damaged_layout")?;
+                    check()?;
+                }
+                for change in [
+                    "DROP TABLE restore_relist_resolution",
+                    "CREATE TRIGGER unknown_resolution BEFORE UPDATE ON restore_relist_resolution
+                     BEGIN SELECT RAISE(ABORT,'unknown_resolution'); END;",
+                ] {
+                    tx.execute_batch("SAVEPOINT unknown_layout")?;
+                    tx.execute_batch(change)?;
+                    assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+                    tx.execute_batch("ROLLBACK TO unknown_layout; RELEASE unknown_layout")?;
+                    check()?;
+                }
+                tx.rollback()?;
+                assert_eq!(stored_identity(conn), before);
+                assert_eq!(
+                    source_registry::schema_version(conn)?,
+                    RELIST_DETACHED_VERSION
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 
     #[test]

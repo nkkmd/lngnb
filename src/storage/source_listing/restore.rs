@@ -954,6 +954,25 @@ const RELIST_STAGING_SCHEMA: &str = "CREATE TABLE restore_relist_candidates (
             PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
         ) STRICT;";
 
+// 旧候補は保全範囲を恒久的に識別する。現在の待機状態は別の一対一の
+// 行で表し、解決しても旧履歴や候補を削除しない。NULLの組だけが待機中。
+const RELIST_RESOLUTION_SCHEMA: &str = "CREATE TABLE restore_relist_resolution (
+            source_generation INTEGER NOT NULL,
+            profile TEXT NOT NULL,
+            knowledge BLOB NOT NULL CHECK(length(knowledge)=32),
+            genesis BLOB NOT NULL CHECK(length(genesis)=32),
+            scope TEXT NOT NULL CHECK(scope IN ('public','untrusted')),
+            mode TEXT NOT NULL CHECK(mode IN ('metadata','with_payloads')),
+            resolved_snapshot TEXT,
+            resolved_at TEXT,
+            CHECK((resolved_snapshot IS NULL AND resolved_at IS NULL)
+               OR (resolved_snapshot IS NOT NULL AND length(resolved_snapshot)=56
+                   AND resolved_at IS NOT NULL AND length(resolved_at)=24)),
+            PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode),
+            FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
+                REFERENCES restore_relist_candidates(source_generation,profile,knowledge,genesis,scope,mode)
+        ) STRICT";
+
 // 元の運用台帳からの射影を保存処理と移行前の再照合で共用する。
 fn relist_evidence_selects(version: i64) -> [(&'static str, i64, String); 7] {
     let schedule_snapshot = if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
@@ -1107,6 +1126,19 @@ fn check_relist_table_definitions(
         }
         tables += 1;
     }
+    if existing_tables == 9 {
+        let saved: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE type='table'
+                 AND name='restore_relist_resolution'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if !detached || saved.as_deref() != Some(RELIST_RESOLUTION_SCHEMA) {
+            return Err(StorageError::UnsupportedFormat);
+        }
+    }
     let (objects, triggers): (usize, bool) = conn.query_row(
         "SELECT count(*), EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
              AND lower(tbl_name) GLOB 'restore_relist_*')
@@ -1179,7 +1211,17 @@ pub(in crate::storage) fn check_detached_relist_evidence(
     report: &CheckedRestoreListings,
     deadline: Instant,
 ) -> Result<()> {
-    check_relist_table_definitions(conn, 8, true)?;
+    check_detached_relist_evidence_with_layout(conn, version, report, deadline, false)
+}
+
+fn check_detached_relist_evidence_with_layout(
+    conn: &Connection,
+    version: i64,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+    normal_layout: bool,
+) -> Result<()> {
+    check_relist_table_definitions(conn, if normal_layout { 9 } else { 8 }, true)?;
     check_relist_candidate_rows(
         conn,
         version,
@@ -1279,9 +1321,20 @@ pub(in crate::storage) fn check_reviewed_relist_evidence(
     report: &CheckedRestoreListings,
     deadline: Instant,
 ) -> Result<()> {
+    check_reviewed_relist_evidence_with_layout(conn, original, version, report, deadline, false)
+}
+
+fn check_reviewed_relist_evidence_with_layout(
+    conn: &Connection,
+    original: &Connection,
+    version: i64,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+    normal_layout: bool,
+) -> Result<()> {
     use rusqlite::types::{Value, ValueRef};
 
-    check_detached_relist_evidence(conn, version, report, deadline)?;
+    check_detached_relist_evidence_with_layout(conn, version, report, deadline, normal_layout)?;
     // 元DBへ表を作らず、元DBから独立に得た候補を値の束縛だけで与える。
     let mut values = Vec::new();
     for item in &report.unconfirmed {
@@ -1352,6 +1405,92 @@ pub(in crate::storage) fn check_reviewed_relist_evidence(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+// schema 57の通常運用台帳を持つ手動確認待ちの試行領域だけを対象とする。
+// 通常利用を許可する処理ではなく、呼出側が必ず巻き戻す。
+pub(in crate::storage) fn prepare_relist_normal_layout(
+    tx: &Transaction<'_>,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+) -> Result<()> {
+    if source_registry::schema_version(tx)? != SOURCE_EVALUATION_PHASE_SCHEMA_VERSION
+        || state(tx)? != StartupState::NeedsReview
+    {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(tx, budget, || {
+        check_detached_relist_evidence(
+            tx,
+            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+            report,
+            deadline,
+        )
+    })?;
+    tx.execute_batch(RELIST_RESOLUTION_SCHEMA)?;
+    if tx.execute(
+        "INSERT INTO restore_relist_resolution
+         SELECT source_generation,profile,knowledge,genesis,scope,mode,NULL,NULL
+         FROM restore_relist_candidates",
+        [],
+    )? != report.unconfirmed.len()
+    {
+        return Err(StorageError::Corrupt);
+    }
+    tx.pragma_update(None, "user_version", RELIST_HISTORY_SCHEMA_VERSION)?;
+    Ok(())
+}
+
+// 新形式の初期状態では全保全範囲が待機中でなければならない。
+// 解決済み行の許可条件と新一覧確定は後続の接続で実装する。
+pub(in crate::storage) fn check_relist_normal_layout(
+    conn: &Connection,
+    original: &Connection,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+) -> Result<()> {
+    if source_registry::schema_version(original)? != SOURCE_EVALUATION_PHASE_SCHEMA_VERSION
+        || source_registry::schema_version(conn)? != RELIST_HISTORY_SCHEMA_VERSION
+        || state(conn)? != StartupState::NeedsReview
+    {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    source_registry::check_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
+    check_operational_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
+    check_reviewed_relist_evidence_with_layout(
+        conn,
+        original,
+        SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+        report,
+        deadline,
+        true,
+    )?;
+    let invalid: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM restore_relist_resolution
+                        WHERE resolved_snapshot IS NOT NULL OR resolved_at IS NOT NULL)
+             OR EXISTS(SELECT source_generation,profile,knowledge,genesis,scope,mode
+                       FROM restore_relist_candidates
+                       EXCEPT
+                       SELECT source_generation,profile,knowledge,genesis,scope,mode
+                       FROM restore_relist_resolution)
+             OR EXISTS(SELECT source_generation,profile,knowledge,genesis,scope,mode
+                       FROM restore_relist_resolution
+                       EXCEPT
+                       SELECT source_generation,profile,knowledge,genesis,scope,mode
+                       FROM restore_relist_candidates)",
+        [],
+        |row| row.get(0),
+    )?;
+    if invalid || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(StorageError::Corrupt);
+    }
+    if Instant::now() >= deadline {
+        return Err(StorageError::BudgetExceeded);
     }
     Ok(())
 }
