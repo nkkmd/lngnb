@@ -901,7 +901,12 @@ fn prepare_restore_review_in_transaction(
     })?;
     policies.extend_from_slice(&public_observations.generations);
     let listings = sql_inspection::run(tx, sql_budget, || {
-        source_listing::checked_restore_listings(tx, &source_generations, backup_created_at, deadline)
+        source_listing::checked_restore_listings(
+            tx,
+            &source_generations,
+            backup_created_at,
+            deadline,
+        )
     })?;
     // 候補でも再試行行の範囲・理由・回数・時刻は検査できる。
     let record_attempts = sql_inspection::run(tx, sql_budget, || {
@@ -2035,12 +2040,15 @@ mod tests {
             assert_eq!(stored_identity(&conn), before);
             assert!(
                 !conn
-                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='restore_disclosure_namespaces'")
+                    .prepare(
+                        "SELECT 1 FROM sqlite_schema WHERE name='restore_disclosure_namespaces'"
+                    )
                     .unwrap()
                     .exists([])
                     .unwrap()
             );
-            conn.execute_batch("DROP TRIGGER unexpected_review;").unwrap();
+            conn.execute_batch("DROP TRIGGER unexpected_review;")
+                .unwrap();
         }
         verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         assert!(matches!(
