@@ -2023,11 +2023,13 @@ pub(in crate::storage) fn check_detached_coverage_empty(
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
         }
-        if version >= since && conn.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
-            [],
-            |row| row.get::<_, bool>(0),
-        )? {
+        if version >= since
+            && conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
             return Err(StorageError::Corrupt);
         }
     }

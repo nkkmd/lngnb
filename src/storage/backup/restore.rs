@@ -416,7 +416,15 @@ fn trial_relist_detachment(
     deadline: Instant,
     check_capacity: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    relist_detachment(conn, backup, original, deadline, false, check_capacity, || Ok(()))
+    relist_detachment(
+        conn,
+        backup,
+        original,
+        deadline,
+        false,
+        check_capacity,
+        || Ok(()),
+    )
 }
 
 fn relist_detachment(
@@ -492,9 +500,8 @@ fn audit_detached_relist(
         let sources = source_registry::checked_generations(conn, deadline)?;
         source_listing::checked_schedule_generations(conn, &sources, deadline)?;
         source_listing::checked_public_observations(conn, &sources, deadline)?;
-        let remaining = source_listing::checked_restore_listings(
-            conn, &sources, &backup.created_at, deadline,
-        )?;
+        let remaining =
+            source_listing::checked_restore_listings(conn, &sources, &backup.created_at, deadline)?;
         if !remaining.unconfirmed.is_empty()
             || conn.prepare("PRAGMA foreign_key_check")?.exists([])?
         {
@@ -540,10 +547,18 @@ fn recheck_detached_relist(
         source_listing::checked_schedule_generations(original, &sources, deadline)?;
         source_listing::checked_public_observations(original, &sources, deadline)?;
         let report = source_listing::checked_restore_listings(
-            original, &sources, &backup.created_at, deadline,
+            original,
+            &sources,
+            &backup.created_at,
+            deadline,
         )?;
         source_listing::checked_record_attempts(original, &sources, deadline)?;
-        source_listing::checked_schedule_attempts(original, &sources, &report.unconfirmed, deadline)?;
+        source_listing::checked_schedule_attempts(
+            original,
+            &sources,
+            &report.unconfirmed,
+            deadline,
+        )?;
         Ok(report)
     })?;
     tx.pragma_update(None, "user_version", version)?;
@@ -1833,13 +1848,26 @@ mod tests {
                 RELIST_STAGING_VERSION
             );
             drop(conn);
-            persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             let conn = open_readonly_database(&destination);
             for (active, evidence, count) in [
-                ("replication_parent_frontier", "restore_relist_frontier_evidence", 3),
-                ("replication_record_attempts", "restore_relist_attempt_evidence", 2),
-                ("replication_schedule_attempts", "restore_relist_schedule_evidence", 1),
+                (
+                    "replication_parent_frontier",
+                    "restore_relist_frontier_evidence",
+                    3,
+                ),
+                (
+                    "replication_record_attempts",
+                    "restore_relist_attempt_evidence",
+                    2,
+                ),
+                (
+                    "replication_schedule_attempts",
+                    "restore_relist_schedule_evidence",
+                    1,
+                ),
             ] {
                 assert_eq!(table_count(&conn, active), 0);
                 assert_eq!(table_count(&conn, evidence), count);
@@ -1883,7 +1911,10 @@ mod tests {
             let mut conn = Connection::open(destination.join(DB)).unwrap();
             configure(&conn).unwrap();
             assert_eq!(stored_identity(&conn), before);
-            assert_eq!(source_registry::schema_version(&conn).unwrap(), RELIST_DETACHED_VERSION);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_DETACHED_VERSION
+            );
             assert_eq!(table_count(&conn, "replication_listings"), 1);
             assert_eq!(table_count(&conn, "replication_listing_progress"), 1);
             assert_eq!(table_count(&conn, "replication_listing_pages"), 1);
@@ -1895,20 +1926,27 @@ mod tests {
                 Err(StorageError::UnsupportedFormat)
             ));
             let tx = conn.transaction().unwrap();
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
             assert!(matches!(
                 check_format(&tx, SqlInspectionBudget::default()),
                 Err(StorageError::UnsupportedFormat)
             ));
             tx.rollback().unwrap();
-            conn.execute_batch("UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(32)").unwrap();
+            conn.execute_batch(
+                "UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(32)",
+            )
+            .unwrap();
         }
         assert!(matches!(
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT),
             Err(StorageError::Corrupt)
         ));
         let conn = open_readonly_database(&destination);
-        assert_eq!(source_registry::schema_version(&conn).unwrap(), RELIST_DETACHED_VERSION);
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_DETACHED_VERSION
+        );
         assert_eq!(stored_identity(&conn), before);
         assert!(!destination.join("lock").exists());
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
@@ -1943,7 +1981,10 @@ mod tests {
             ),
             Err(StorageError::Corrupt)
         ));
-        assert_eq!(source_registry::schema_version(&conn).unwrap(), RELIST_STAGING_VERSION);
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_STAGING_VERSION
+        );
         assert_eq!(stored_identity(&conn), before);
         assert_eq!(table_count(&conn, "replication_listings"), 1);
         assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
