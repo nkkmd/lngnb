@@ -13,7 +13,7 @@ mod restore;
 pub use restore::{
     LegacyRelistStagingFormat, PreparedRestoreReview, prepare_backup_restore,
     prepare_backup_restore_for_review, rebuild_backup_restore_for_review,
-    upgrade_legacy_relist_staging,
+    upgrade_legacy_relist_staging, verify_relist_staging_detachment,
 };
 mod verify;
 pub use verify::{BackupVerification, verify_backup};
