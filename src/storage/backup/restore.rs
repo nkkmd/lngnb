@@ -260,6 +260,78 @@ pub fn verify_detached_relist_staging(
     )
 }
 
+/// 分離済み領域で通常復元と同じ内部・開示namespaceの更新を試行する。
+/// 成否によらず巻き戻す。通常schemaへの接続・起動許可ではない。
+pub fn verify_detached_relist_review_transition(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<()> {
+    with_checked_relist_staging(
+        source,
+        destination,
+        max_blobs,
+        max_bytes,
+        timeout,
+        RELIST_DETACHED_VERSION,
+        |conn, backup, target| {
+            let original = verify::open_database(&backup.database)?;
+            recheck_detached_relist(conn, &backup.verification, &original, backup.deadline)?;
+            let size = blobs::checked_file(target, DB)?.metadata()?.len();
+            check_capacity(target, Limits::default(), size.saturating_mul(2))?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.pragma_update(None, "user_version", backup.verification.schema_version)?;
+            let result = (|| {
+                let before: ([u8; 32], i64) = tx.query_row(
+                    "SELECT namespace,generation FROM storage_state WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let review = prepare_restore_review_in_transaction(
+                    &tx,
+                    backup.deadline,
+                    &backup.verification.created_at,
+                    None::<fn(u64) -> Result<()>>,
+                )?
+                .ok_or(StorageError::Corrupt)?;
+                if state(&tx)? != StartupState::NeedsReview
+                    || !matches!(
+                        check_format(&tx, SqlInspectionBudget::default()),
+                        Err(StorageError::UnsupportedFormat)
+                    )
+                {
+                    return Err(StorageError::Corrupt);
+                }
+                let identity: ([u8; 32], i64) = tx.query_row(
+                    "SELECT namespace,generation FROM storage_state WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let now = Instant::now();
+                let budget = SqlInspectionBudget::default()
+                    .within(now, backup.deadline.saturating_duration_since(now));
+                let foreign_key_error = sql_inspection::run(&tx, budget, || {
+                    Ok(tx.prepare("PRAGMA foreign_key_check")?.exists([])?)
+                })?;
+                if identity != (review.0, review.1)
+                    || identity.0 == before.0
+                    || before.1.checked_add(1) != Some(identity.1)
+                    || foreign_key_error
+                {
+                    return Err(StorageError::Corrupt);
+                }
+                check_time(backup.deadline)
+            })();
+            tx.rollback()?;
+            recheck_detached_relist(conn, &backup.verification, &original, backup.deadline)?;
+            recheck_original_database(backup)?;
+            result
+        },
+    )
+}
+
 fn recheck_original_database(backup: &CheckedBackup) -> Result<()> {
     (&backup.database).rewind()?;
     if file_hash(&backup.database, backup.database_size, backup.deadline)? != backup.database_sha256
@@ -748,20 +820,41 @@ fn mark_restore_for_review(
     mark_restore_for_review_with_capacity(conn, deadline, backup_created_at, |_| Ok(()))
 }
 
+type RestoreReview = ([u8; 32], i64, usize, Vec<LegacyPublicObservationReview>);
+
 fn mark_restore_for_review_with_capacity(
     conn: &mut Connection,
     deadline: Instant,
     backup_created_at: &str,
     check_evidence_capacity: impl FnOnce(u64) -> Result<()>,
-) -> Result<([u8; 32], i64, usize, Vec<LegacyPublicObservationReview>)> {
+) -> Result<RestoreReview> {
+    check_time(deadline)?;
+    let tx = conn.transaction()?;
+    let result = prepare_restore_review_in_transaction(
+        &tx,
+        deadline,
+        backup_created_at,
+        Some(check_evidence_capacity),
+    )?;
+    tx.commit()?;
+    result.ok_or(StorageError::RestoreRelistPending)
+}
+
+// 戻り値Noneは新規候補・専用形式印の保存が済んだ場合だけ。分離済み領域では
+// 容量callbackを渡さず、候補の再作成を拒否する。commitは呼出側に限定する。
+fn prepare_restore_review_in_transaction(
+    tx: &Transaction<'_>,
+    deadline: Instant,
+    backup_created_at: &str,
+    check_evidence_capacity: Option<impl FnOnce(u64) -> Result<()>>,
+) -> Result<Option<RestoreReview>> {
     check_time(deadline)?;
     let mut namespace = [0u8; 32];
     getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
-    let tx = conn.transaction()?;
     let now = Instant::now();
     let sql_budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
-    let old: String = sql_inspection::run(&tx, sql_budget, || {
+    let old: String = sql_inspection::run(tx, sql_budget, || {
         // 復元元の追加triggerに、起動印や監査履歴の保存を任せない。
         let unexpected_trigger: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
@@ -787,41 +880,41 @@ fn mark_restore_for_review_with_capacity(
         )?)
     })?;
     let saved_config =
-        sql_inspection::run(&tx, sql_budget, || admin_config::load_with_generation(&tx))?;
+        sql_inspection::run(tx, sql_budget, || admin_config::load_with_generation(tx))?;
     // 候補保存だけで終わる場合は開示namespaceの予約も引き継がない。
     tx.execute_batch("SAVEPOINT restore_relist_checks")?;
-    let (disclosure_scopes, mut policies) = disclosures::prepare(&tx, deadline)?;
+    let (disclosure_scopes, mut policies) = disclosures::prepare(tx, deadline)?;
     if let Some((_, config_generation)) = saved_config {
         policies.push(config_generation);
     }
-    policies.extend(checked_hold_generations(&tx, deadline)?);
-    let source_generations = sql_inspection::run(&tx, sql_budget, || {
-        source_registry::checked_generations(&tx, deadline)
+    policies.extend(checked_hold_generations(tx, deadline)?);
+    let source_generations = sql_inspection::run(tx, sql_budget, || {
+        source_registry::checked_generations(tx, deadline)
     })?;
     policies.extend_from_slice(&source_generations);
-    let schedule_generations = sql_inspection::run(&tx, sql_budget, || {
-        source_listing::checked_schedule_generations(&tx, &source_generations, deadline)
+    let schedule_generations = sql_inspection::run(tx, sql_budget, || {
+        source_listing::checked_schedule_generations(tx, &source_generations, deadline)
     })?;
     policies.extend_from_slice(&schedule_generations);
-    let public_observations = sql_inspection::run(&tx, sql_budget, || {
-        source_listing::checked_public_observations(&tx, &source_generations, deadline)
+    let public_observations = sql_inspection::run(tx, sql_budget, || {
+        source_listing::checked_public_observations(tx, &source_generations, deadline)
     })?;
     policies.extend_from_slice(&public_observations.generations);
-    let listings = sql_inspection::run(&tx, sql_budget, || {
+    let listings = sql_inspection::run(tx, sql_budget, || {
         source_listing::checked_restore_listings(
-            &tx,
+            tx,
             &source_generations,
             backup_created_at,
             deadline,
         )
     })?;
     // 候補でも再試行行の範囲・理由・回数・時刻は検査できる。
-    let record_attempts = sql_inspection::run(&tx, sql_budget, || {
-        source_listing::checked_record_attempts(&tx, &source_generations, deadline)
+    let record_attempts = sql_inspection::run(tx, sql_budget, || {
+        source_listing::checked_record_attempts(tx, &source_generations, deadline)
     })?;
-    let schedule_attempts = sql_inspection::run(&tx, sql_budget, || {
+    let schedule_attempts = sql_inspection::run(tx, sql_budget, || {
         source_listing::checked_schedule_attempts(
-            &tx,
+            tx,
             &source_generations,
             &listings.unconfirmed,
             deadline,
@@ -829,36 +922,36 @@ fn mark_restore_for_review_with_capacity(
     })?;
     // 候補だけを保存する。未照合の関連台帳を含むため復元成功にはしない。
     if !listings.unconfirmed.is_empty() {
+        let check_evidence_capacity = check_evidence_capacity.ok_or(StorageError::Corrupt)?;
         tx.execute_batch("ROLLBACK TO restore_relist_checks; RELEASE restore_relist_checks;")?;
-        sql_inspection::run(&tx, sql_budget, || {
+        sql_inspection::run(tx, sql_budget, || {
             source_listing::stage_restore_relist_candidates(
-                &tx,
+                tx,
                 &listings,
                 deadline,
                 check_evidence_capacity,
             )
         })?;
-        let version = source_registry::schema_version(&tx)?;
-        sql_inspection::run(&tx, sql_budget, || {
-            source_listing::check_relist_staging_evidence(&tx, version, &listings, deadline)
+        let version = source_registry::schema_version(tx)?;
+        sql_inspection::run(tx, sql_budget, || {
+            source_listing::check_relist_staging_evidence(tx, version, &listings, deadline)
         })?;
         tx.pragma_update(None, "user_version", RELIST_STAGING_VERSION)?;
         check_time(deadline)?;
-        tx.commit()?;
-        return Err(StorageError::RestoreRelistPending);
+        return Ok(None);
     }
     tx.execute_batch("RELEASE restore_relist_checks")?;
-    source_listing::discard_restored_progress(&tx, &listings.discard_progress, deadline)?;
-    source_listing::discard_restored_coverage(&tx, deadline)?;
+    source_listing::discard_restored_progress(tx, &listings.discard_progress, deadline)?;
+    source_listing::discard_restored_coverage(tx, deadline)?;
     // 転送時の全Blob照合に加え、通常・隔離の一次Recordと不正根拠の対応を確認する。
     let start = Instant::now();
     let mut protection_budget = ProtectionBudget::default();
     protection_budget.elapsed = protection_budget
         .elapsed
         .min(deadline.saturating_duration_since(start));
-    protection::collect(&tx, protection_budget, start, None)?;
-    disclosures::apply(&tx, disclosure_scopes, deadline)?;
-    advance(&tx)?;
+    protection::collect(tx, protection_budget, start, None)?;
+    disclosures::apply(tx, disclosure_scopes, deadline)?;
+    advance(tx)?;
     if tx.execute(
         "UPDATE storage_state SET namespace=?1, state='running' WHERE singleton=1",
         [&namespace],
@@ -866,55 +959,54 @@ fn mark_restore_for_review_with_capacity(
     {
         return Err(StorageError::Corrupt);
     }
-    audit(&tx, None, &old, "running", "restore_pending_review")?;
+    audit(tx, None, &old, "running", "restore_pending_review")?;
     let generation = tx.query_row(
         "SELECT generation FROM storage_state WHERE singleton=1",
         [],
         |row| row.get(0),
     )?;
-    publication_history::inherit(&tx, &policies, generation, deadline)?;
+    publication_history::inherit(tx, &policies, generation, deadline)?;
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
-    blobs::validate_holds(&tx, budget)?;
-    let inherited_sources = sql_inspection::run(&tx, budget, || {
-        source_registry::checked_generations(&tx, deadline)
+    blobs::validate_holds(tx, budget)?;
+    let inherited_sources = sql_inspection::run(tx, budget, || {
+        source_registry::checked_generations(tx, deadline)
     })?;
     if inherited_sources != source_generations {
         return Err(StorageError::Corrupt);
     }
-    let inherited_schedules = sql_inspection::run(&tx, budget, || {
-        source_listing::checked_schedule_generations(&tx, &inherited_sources, deadline)
+    let inherited_schedules = sql_inspection::run(tx, budget, || {
+        source_listing::checked_schedule_generations(tx, &inherited_sources, deadline)
     })?;
     if inherited_schedules != schedule_generations {
         return Err(StorageError::Corrupt);
     }
-    let inherited_record_attempts = sql_inspection::run(&tx, budget, || {
-        source_listing::checked_record_attempts(&tx, &inherited_sources, deadline)
+    let inherited_record_attempts = sql_inspection::run(tx, budget, || {
+        source_listing::checked_record_attempts(tx, &inherited_sources, deadline)
     })?;
     if inherited_record_attempts != record_attempts {
         return Err(StorageError::Corrupt);
     }
-    let inherited_attempts = sql_inspection::run(&tx, budget, || {
-        source_listing::checked_schedule_attempts(&tx, &inherited_sources, &[], deadline)
+    let inherited_attempts = sql_inspection::run(tx, budget, || {
+        source_listing::checked_schedule_attempts(tx, &inherited_sources, &[], deadline)
     })?;
     if inherited_attempts != schedule_attempts {
         return Err(StorageError::Corrupt);
     }
-    let inherited_observations = sql_inspection::run(&tx, budget, || {
-        source_listing::checked_public_observations(&tx, &inherited_sources, deadline)
+    let inherited_observations = sql_inspection::run(tx, budget, || {
+        source_listing::checked_public_observations(tx, &inherited_sources, deadline)
     })?;
     if inherited_observations != public_observations {
         return Err(StorageError::Corrupt);
     }
     check_time(deadline)?;
-    tx.commit()?;
-    Ok((
+    Ok(Some((
         namespace,
         generation,
         disclosure_scopes,
         inherited_observations.legacy_reviews,
-    ))
+    )))
 }
 
 // 期限切れの約束・整理履歴も保持する。旧整理予定を実行可能にはしない。
@@ -1864,6 +1956,8 @@ mod tests {
             persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            verify_detached_relist_review_transition(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
             let conn = open_readonly_database(&destination);
             for (active, evidence, count) in [
                 (
@@ -1927,6 +2021,36 @@ mod tests {
         stdfs::remove_file(extra).unwrap();
         persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        verify_detached_relist_review_transition(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        {
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER unexpected_review BEFORE UPDATE ON storage_state
+                 BEGIN SELECT RAISE(ABORT,'unexpected_review'); END;",
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            verify_detached_relist_review_transition(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        {
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_eq!(stored_identity(&conn), before);
+            assert!(
+                !conn
+                    .prepare(
+                        "SELECT 1 FROM sqlite_schema WHERE name='restore_disclosure_namespaces'"
+                    )
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            conn.execute_batch("DROP TRIGGER unexpected_review;")
+                .unwrap();
+        }
+        verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         assert!(matches!(
             persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT),
             Err(StorageError::UnsupportedFormat)
@@ -1968,6 +2092,10 @@ mod tests {
         }
         assert!(matches!(
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            verify_detached_relist_review_transition(&source, &destination, 0, MAX_BYTES, TIMEOUT),
             Err(StorageError::Corrupt)
         ));
         let conn = open_readonly_database(&destination);
