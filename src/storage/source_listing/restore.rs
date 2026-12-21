@@ -1058,6 +1058,20 @@ pub(in crate::storage) fn check_relist_staging_evidence(
     report: &CheckedRestoreListings,
     deadline: Instant,
 ) -> Result<()> {
+    check_relist_staging_evidence_prefix(conn, version, report, deadline, 8)
+}
+
+// 旧版の形式は呼出側が明示する。末尾表の欠損を旧版と自動判定しない。
+pub(in crate::storage) fn check_relist_staging_evidence_prefix(
+    conn: &Connection,
+    version: i64,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+    existing_tables: usize,
+) -> Result<()> {
+    if !matches!(existing_tables, 1 | 2 | 3 | 5 | 7 | 8) {
+        return Err(StorageError::UnsupportedFormat);
+    }
     if report.unconfirmed.is_empty()
         || report.unconfirmed.len() > MAX_LISTINGS as usize
         || !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
@@ -1065,7 +1079,7 @@ pub(in crate::storage) fn check_relist_staging_evidence(
     {
         return Err(StorageError::Corrupt);
     }
-    // 現形式の全表・制約を要求する。旧準備形式は専用移行ができるまで拒否する。
+    // 指定形式の全表・制約を要求し、未知の追加表やtriggerも拒否する。
     let mut tables = 0;
     for definition in RELIST_STAGING_SCHEMA.split(';').map(str::trim) {
         if definition.is_empty() {
@@ -1082,7 +1096,8 @@ pub(in crate::storage) fn check_relist_staging_evidence(
                 |row| row.get(0),
             )
             .optional()?;
-        if saved.as_deref() != Some(definition) {
+        let expected = (tables < existing_tables).then_some(definition);
+        if saved.as_deref() != expected {
             return Err(StorageError::UnsupportedFormat);
         }
         tables += 1;
@@ -1094,7 +1109,7 @@ pub(in crate::storage) fn check_relist_staging_evidence(
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if objects != tables || triggers {
+    if objects != existing_tables || triggers {
         return Err(StorageError::UnsupportedFormat);
     }
     let count: usize = conn.query_row(
@@ -1141,15 +1156,19 @@ pub(in crate::storage) fn check_relist_staging_evidence(
     let mut bytes = limits.scan_bytes;
     let mut expected_records = limits.scan_records;
     let mut expected_bytes = limits.scan_bytes;
-    for ((table, since, select), columns) in relist_evidence_selects(version).into_iter().zip([
-        "record_ids,snapshot,expires_at,observed_at",
-        "last_attempt_at,clock_floor,result,reason",
-        "snapshot,expires_at,started_at",
-        "cursor,ids",
-        "root_id,record_id",
-        "record_id,reason",
-        "outcome,record_snapshot",
-    ]) {
+    for ((table, since, select), columns) in relist_evidence_selects(version)
+        .into_iter()
+        .zip([
+            "record_ids,snapshot,expires_at,observed_at",
+            "last_attempt_at,clock_floor,result,reason",
+            "snapshot,expires_at,started_at",
+            "cursor,ids",
+            "root_id,record_id",
+            "record_id,reason",
+            "outcome,record_snapshot",
+        ])
+        .take(existing_tables - 1)
+    {
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
         }
@@ -1206,6 +1225,20 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
     deadline: Instant,
     check_capacity: impl FnOnce(u64) -> Result<()>,
 ) -> Result<()> {
+    extend_restore_relist_evidence(tx, report, deadline, check_capacity, 0)
+}
+
+// 既存形式の照合は追加前に呼出側で実施する。既存表は作成も書込みもしない。
+pub(in crate::storage) fn extend_restore_relist_evidence(
+    tx: &Transaction<'_>,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+    check_capacity: impl FnOnce(u64) -> Result<()>,
+    existing_tables: usize,
+) -> Result<()> {
+    if !matches!(existing_tables, 0 | 1 | 2 | 3 | 5 | 7) {
+        return Err(StorageError::UnsupportedFormat);
+    }
     let version = source_registry::schema_version(tx)?;
     if report.unconfirmed.is_empty()
         || report.unconfirmed.len() > MAX_LISTINGS as usize
@@ -1381,8 +1414,18 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
         + attempts
         + schedule_attempts;
     check_capacity(4 * bytes + 4096 * rows as u64)?;
-    tx.execute_batch(RELIST_STAGING_SCHEMA)?;
-    for item in &report.unconfirmed {
+    for definition in RELIST_STAGING_SCHEMA
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .skip(existing_tables)
+    {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        tx.execute_batch(definition)?;
+    }
+    for item in report.unconfirmed.iter().filter(|_| existing_tables == 0) {
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
         }
@@ -1408,15 +1451,19 @@ pub(in crate::storage) fn stage_restore_relist_candidates(
         }
     }
     // 確認済み範囲の全保全表を元の値のまま保存する。
-    for ((table, since, select), expected) in relist_evidence_selects(version).into_iter().zip([
-        report.unconfirmed.len(),
-        observations,
-        progresses,
-        pages,
-        frontier,
-        attempts,
-        schedule_attempts,
-    ]) {
+    for ((table, since, select), expected) in relist_evidence_selects(version)
+        .into_iter()
+        .zip([
+            report.unconfirmed.len(),
+            observations,
+            progresses,
+            pages,
+            frontier,
+            attempts,
+            schedule_attempts,
+        ])
+        .skip(existing_tables.saturating_sub(1))
+    {
         if version < since {
             continue;
         }
