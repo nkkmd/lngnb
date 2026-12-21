@@ -1061,24 +1061,22 @@ pub(in crate::storage) fn check_relist_staging_evidence(
     check_relist_staging_evidence_prefix(conn, version, report, deadline, 8)
 }
 
-// 旧版の形式は呼出側が明示する。末尾表の欠損を旧版と自動判定しない。
-pub(in crate::storage) fn check_relist_staging_evidence_prefix(
+fn detached_candidate_definition() -> Result<String> {
+    Ok(RELIST_STAGING_SCHEMA
+        .split(';')
+        .next()
+        .ok_or(StorageError::Corrupt)?
+        .replace(
+            "REFERENCES replication_listings(",
+            "REFERENCES restore_relist_listing_evidence(",
+        ))
+}
+
+fn check_relist_table_definitions(
     conn: &Connection,
-    version: i64,
-    report: &CheckedRestoreListings,
-    deadline: Instant,
     existing_tables: usize,
+    detached: bool,
 ) -> Result<()> {
-    if !matches!(existing_tables, 1 | 2 | 3 | 5 | 7 | 8) {
-        return Err(StorageError::UnsupportedFormat);
-    }
-    if report.unconfirmed.is_empty()
-        || report.unconfirmed.len() > MAX_LISTINGS as usize
-        || !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
-            .contains(&version)
-    {
-        return Err(StorageError::Corrupt);
-    }
     // 指定形式の全表・制約を要求し、未知の追加表やtriggerも拒否する。
     let mut tables = 0;
     for definition in RELIST_STAGING_SCHEMA.split(';').map(str::trim) {
@@ -1096,6 +1094,13 @@ pub(in crate::storage) fn check_relist_staging_evidence_prefix(
                 |row| row.get(0),
             )
             .optional()?;
+        let detached_definition;
+        let definition = if detached && tables == 0 {
+            detached_definition = detached_candidate_definition()?;
+            detached_definition.as_str()
+        } else {
+            definition
+        };
         let expected = (tables < existing_tables).then_some(definition);
         if saved.as_deref() != expected {
             return Err(StorageError::UnsupportedFormat);
@@ -1112,6 +1117,16 @@ pub(in crate::storage) fn check_relist_staging_evidence_prefix(
     if objects != existing_tables || triggers {
         return Err(StorageError::UnsupportedFormat);
     }
+    Ok(())
+}
+
+fn check_relist_candidate_rows(
+    conn: &Connection,
+    version: i64,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+    listing_table: &str,
+) -> Result<()> {
     let count: usize = conn.query_row(
         "SELECT count(*) FROM restore_relist_candidates",
         [],
@@ -1131,11 +1146,13 @@ pub(in crate::storage) fn check_relist_staging_evidence_prefix(
             mode: item.selection.mode.as_str(),
         };
         let matched: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM restore_relist_candidates c
-             JOIN replication_listings l USING(source_generation,profile,knowledge,genesis,scope,mode)
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM restore_relist_candidates c
+             JOIN {listing_table} l USING(source_generation,profile,knowledge,genesis,scope,mode)
              WHERE c.source_generation=?1 AND c.profile=?2 AND c.knowledge=?3 AND c.genesis=?4
                AND c.scope=?5 AND c.mode=?6 AND c.observed_at IS l.observed_at
-               AND c.original_schema_version=?7)",
+               AND c.original_schema_version=?7)"
+            ),
             params![
                 key.source_generation,
                 PROFILE,
@@ -1151,6 +1168,127 @@ pub(in crate::storage) fn check_relist_staging_evidence_prefix(
             return Err(StorageError::Corrupt);
         }
     }
+    Ok(())
+}
+
+// 分離後の候補と履歴の範囲、元schemaに依存する欠損、旧台帳との分離を再確認する。
+// 元行の値そのものは呼出側で元バックアップと全行照合する。
+pub(in crate::storage) fn check_detached_relist_evidence(
+    conn: &Connection,
+    version: i64,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+) -> Result<()> {
+    check_relist_table_definitions(conn, 8, true)?;
+    check_relist_candidate_rows(
+        conn,
+        version,
+        report,
+        deadline,
+        "restore_relist_listing_evidence",
+    )?;
+    if report.unconfirmed.is_empty() || report.unconfirmed.len() > MAX_LISTINGS as usize {
+        return Err(StorageError::Corrupt);
+    }
+    for ((table, since, _), active) in relist_evidence_selects(version).into_iter().zip([
+        "replication_listings",
+        "replication_listing_observations",
+        "replication_listing_progress",
+        "replication_listing_pages",
+        "replication_parent_frontier",
+        "replication_record_attempts",
+        "replication_schedule_attempts",
+    ]) {
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        if version < since {
+            if conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(StorageError::Corrupt);
+            }
+            continue;
+        }
+        if active == "replication_listing_pages" {
+            // 元IDの重複使用・孤立ページは許さない。
+            if conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM replication_listing_pages a
+                   JOIN restore_relist_progress_evidence p ON p.id=a.progress)
+                 OR EXISTS(SELECT 1 FROM replication_listing_progress a
+                   JOIN restore_relist_progress_evidence p ON p.id=a.id)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(StorageError::Corrupt);
+            }
+            continue;
+        }
+        let same_scope = "c.source_generation=a.source_generation AND c.profile=a.profile
+                 AND c.knowledge=a.knowledge AND c.genesis=a.genesis
+                 AND c.scope=a.scope AND c.mode=a.mode";
+        if conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} a WHERE a.original_schema_version<>?1
+                  OR NOT EXISTS(SELECT 1 FROM restore_relist_candidates c WHERE {same_scope}))
+                OR EXISTS(SELECT 1 FROM {active} a JOIN restore_relist_candidates c ON {same_scope})"),
+            [version],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    // 元schema未導入の列を後から補完した履歴は拒否する。
+    for (since, predicate) in [
+        (
+            SOURCE_RECORD_PHASE_SCHEMA_VERSION,
+            "record_snapshot IS NOT NULL",
+        ),
+        (
+            SOURCE_PARENT_PHASE_SCHEMA_VERSION,
+            "parent_index IS NOT NULL OR parent_blocked IS NOT NULL OR parent_owned IS NOT NULL",
+        ),
+        (
+            SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION,
+            "payload_index IS NOT NULL OR payload_blocked IS NOT NULL OR payload_attempts IS NOT NULL",
+        ),
+        (
+            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+            "evaluation IS NOT NULL",
+        ),
+    ] {
+        if version < since && conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM restore_relist_schedule_evidence WHERE {predicate})"),
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+// 旧版の形式は呼出側が明示する。末尾表の欠損を旧版と自動判定しない。
+pub(in crate::storage) fn check_relist_staging_evidence_prefix(
+    conn: &Connection,
+    version: i64,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+    existing_tables: usize,
+) -> Result<()> {
+    if !matches!(existing_tables, 1 | 2 | 3 | 5 | 7 | 8) {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    if report.unconfirmed.is_empty()
+        || report.unconfirmed.len() > MAX_LISTINGS as usize
+        || !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+            .contains(&version)
+    {
+        return Err(StorageError::Corrupt);
+    }
+    check_relist_table_definitions(conn, existing_tables, false)?;
+    check_relist_candidate_rows(conn, version, report, deadline, "replication_listings")?;
     let limits = Limits::default();
     let mut records = limits.scan_records;
     let mut bytes = limits.scan_bytes;
@@ -1509,14 +1647,7 @@ pub(in crate::storage) fn detach_relist_ledgers(
     })?;
     // 元の候補列は照合済みの独立一覧保全表にすべて存在する。
     // 旧一覧への外部キーだけを独立保全表に付け替える。
-    let candidate = RELIST_STAGING_SCHEMA
-        .split(';')
-        .next()
-        .ok_or(StorageError::Corrupt)?
-        .replace(
-            "REFERENCES replication_listings(",
-            "REFERENCES restore_relist_listing_evidence(",
-        );
+    let candidate = detached_candidate_definition()?;
     tx.execute_batch("DROP TABLE restore_relist_candidates;")?;
     tx.execute_batch(&candidate)?;
     if tx.execute(
