@@ -2056,7 +2056,11 @@ mod tests {
             } else {
                 assert!(matches!(
                     verify_detached_relist_normal_layout(
-                        &source, &destination, 0, MAX_BYTES, TIMEOUT
+                        &source,
+                        &destination,
+                        0,
+                        MAX_BYTES,
+                        TIMEOUT
                     ),
                     Err(StorageError::UnsupportedFormat)
                 ));

@@ -1425,12 +1425,7 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(tx, budget, || {
-        check_detached_relist_evidence(
-            tx,
-            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
-            report,
-            deadline,
-        )
+        check_detached_relist_evidence(tx, SOURCE_EVALUATION_PHASE_SCHEMA_VERSION, report, deadline)
     })?;
     tx.execute_batch(RELIST_RESOLUTION_SCHEMA)?;
     if tx.execute(
