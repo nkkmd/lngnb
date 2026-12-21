@@ -1037,6 +1037,15 @@ mod tests {
         Connection::open_with_flags(path.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
     }
 
+    // WAL形式を読取り専用で開くと、close後も補助ファイルが残り得る。
+    // 直後に専用領域を再照合する試験では、論理書込みを禁止したRW接続で検査する。
+    fn open_staging_database_for_check(path: &Path) -> Connection {
+        let conn =
+            Connection::open_with_flags(path.join(DB), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+        conn
+    }
+
     #[test]
     fn review_preparation_assigns_a_new_identity_and_keeps_the_clean_backup_unchanged() {
         let temp = Temp::new();
@@ -1810,7 +1819,7 @@ mod tests {
                 Err(StorageError::RestoreRelistPending)
             ));
             verify_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
-            let conn = open_readonly_database(&destination);
+            let conn = open_staging_database_for_check(&destination);
             for (active, evidence, count) in [
                 (
                     "replication_parent_frontier",
@@ -1847,7 +1856,11 @@ mod tests {
                 source_registry::schema_version(&conn).unwrap(),
                 RELIST_STAGING_VERSION
             );
-            drop(conn);
+            conn.close().unwrap();
+            assert_eq!(
+                blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
+                ["blobs", DB]
+            );
             persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
@@ -1894,9 +1907,24 @@ mod tests {
             Err(StorageError::RestoreRelistPending)
         ));
         let before = {
-            let conn = open_readonly_database(&destination);
-            stored_identity(&conn)
+            let conn = open_staging_database_for_check(&destination);
+            let identity = stored_identity(&conn);
+            conn.close().unwrap();
+            identity
         };
+        assert_eq!(
+            blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
+            ["blobs", DB]
+        );
+        // 残存物を拒否する製品側の検査は変更しない。
+        let extra = destination.join("unexpected");
+        stdfs::write(&extra, b"preserve").unwrap();
+        assert!(matches!(
+            persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::BudgetExceeded)
+        ));
+        assert_eq!(stdfs::read(&extra).unwrap().as_slice(), b"preserve");
+        stdfs::remove_file(extra).unwrap();
         persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         assert!(matches!(
