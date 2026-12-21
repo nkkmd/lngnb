@@ -143,19 +143,26 @@ pub fn upgrade_legacy_relist_staging(
     max_bytes: u64,
     timeout: Duration,
 ) -> Result<()> {
-    with_checked_relist_staging(source, destination, max_blobs, max_bytes, timeout, |conn, backup, target| {
-        let original = verify::open_database(&backup.database)?;
-        inspect_relist_staging(
-            conn,
-            &backup.verification,
-            backup.deadline,
-            Some((format, &original)),
-            |bytes| {
-                recheck_original_database(backup)?;
-                check_capacity(target, Limits::default(), bytes)
-            },
-        )
-    })
+    with_checked_relist_staging(
+        source,
+        destination,
+        max_blobs,
+        max_bytes,
+        timeout,
+        |conn, backup, target| {
+            let original = verify::open_database(&backup.database)?;
+            inspect_relist_staging(
+                conn,
+                &backup.verification,
+                backup.deadline,
+                Some((format, &original)),
+                |bytes| {
+                    recheck_original_database(backup)?;
+                    check_capacity(target, Limits::default(), bytes)
+                },
+            )
+        },
+    )
 }
 
 /// 現専用形式で、旧履歴を残して運用台帳から分離できるかを試行する。
@@ -167,19 +174,33 @@ pub fn verify_relist_staging_detachment(
     max_bytes: u64,
     timeout: Duration,
 ) -> Result<()> {
-    with_checked_relist_staging(source, destination, max_blobs, max_bytes, timeout, |conn, backup, target| {
-        let original = verify::open_database(&backup.database)?;
-        trial_relist_detachment(conn, &backup.verification, &original, backup.deadline, || {
-            recheck_original_database(backup)?;
-            let size = blobs::checked_file(target, DB)?.metadata()?.len();
-            check_capacity(target, Limits::default(), size.saturating_mul(2))
-        })
-    })
+    with_checked_relist_staging(
+        source,
+        destination,
+        max_blobs,
+        max_bytes,
+        timeout,
+        |conn, backup, target| {
+            let original = verify::open_database(&backup.database)?;
+            trial_relist_detachment(
+                conn,
+                &backup.verification,
+                &original,
+                backup.deadline,
+                || {
+                    recheck_original_database(backup)?;
+                    let size = blobs::checked_file(target, DB)?.metadata()?.len();
+                    check_capacity(target, Limits::default(), size.saturating_mul(2))
+                },
+            )
+        },
+    )
 }
 
 fn recheck_original_database(backup: &CheckedBackup) -> Result<()> {
     (&backup.database).rewind()?;
-    if file_hash(&backup.database, backup.database_size, backup.deadline)? != backup.database_sha256 {
+    if file_hash(&backup.database, backup.database_size, backup.deadline)? != backup.database_sha256
+    {
         return Err(StorageError::Corrupt);
     }
     Ok(())
@@ -312,7 +333,9 @@ fn checked_relist_staging_report(
             source_listing::checked_restore_listings(tx, &sources, &backup.created_at, deadline)?;
         source_listing::checked_record_attempts(tx, &sources, deadline)?;
         source_listing::checked_schedule_attempts(tx, &sources, &report.unconfirmed, deadline)?;
-        source_listing::check_relist_staging_evidence_prefix(tx, version, &report, deadline, tables)?;
+        source_listing::check_relist_staging_evidence_prefix(
+            tx, version, &report, deadline, tables,
+        )?;
         if let Some(original) = original {
             sql_inspection::run(original, budget, || {
                 compare_original_relist_ledgers(original, tx, deadline)
@@ -355,7 +378,10 @@ fn trial_relist_detachment(
         sql_inspection::run(&tx, budget, || {
             let sources = source_registry::checked_generations(&tx, deadline)?;
             let remaining = source_listing::checked_restore_listings(
-                &tx, &sources, &backup.created_at, deadline,
+                &tx,
+                &sources,
+                &backup.created_at,
+                deadline,
             )?;
             if !remaining.unconfirmed.is_empty()
                 || tx.prepare("PRAGMA foreign_key_check")?.exists([])?
@@ -1434,11 +1460,18 @@ mod tests {
             .unwrap();
         source_listing::discard_restored_coverage(&tx, backup.deadline).unwrap();
         let report = checked_relist_staging_report(
-            &tx, &backup.verification, backup.deadline, 8, Some(&original),
+            &tx,
+            &backup.verification,
+            backup.deadline,
+            8,
+            Some(&original),
         )
         .unwrap();
         source_listing::detach_relist_ledgers(
-            &tx, backup.verification.schema_version, &report, backup.deadline,
+            &tx,
+            backup.verification.schema_version,
+            &report,
+            backup.deadline,
         )
         .unwrap();
         assert_eq!(table_count(&tx, "replication_listings"), 1);
@@ -1454,22 +1487,35 @@ mod tests {
         ] {
             assert_eq!(table_count(&tx, table), 1);
         }
-        let saved: (String, Vec<u8>) = tx.query_row(
-            "SELECT mode,record_ids FROM replication_listings", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            },
-        ).unwrap();
+        let saved: (String, Vec<u8>) = tx
+            .query_row(
+                "SELECT mode,record_ids FROM replication_listings",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(saved, ("with_payloads".into(), vec![1u8; 32]));
-        let id: i64 = tx.query_row(
-            "SELECT progress FROM replication_listing_pages", [], |row| row.get(0),
-        ).unwrap();
+        let id: i64 = tx
+            .query_row(
+                "SELECT progress FROM replication_listing_pages",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(id, 2);
-        let evidence: Vec<u8> = tx.query_row(
-            "SELECT record_ids FROM restore_relist_listing_evidence", [], |row| row.get(0),
-        ).unwrap();
+        let evidence: Vec<u8> = tx
+            .query_row(
+                "SELECT record_ids FROM restore_relist_listing_evidence",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(evidence, vec![0u8; 64]);
         tx.rollback().unwrap();
-        assert_eq!(source_registry::schema_version(&conn).unwrap(), RELIST_STAGING_VERSION);
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_STAGING_VERSION
+        );
         assert_eq!(stored_identity(&conn), identity);
         assert_eq!(table_count(&conn, "replication_listings"), 2);
         assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
@@ -1523,15 +1569,30 @@ mod tests {
         verify_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         let conn = open_readonly_database(&destination);
         for (active, evidence, count) in [
-            ("replication_parent_frontier", "restore_relist_frontier_evidence", 3),
-            ("replication_record_attempts", "restore_relist_attempt_evidence", 2),
-            ("replication_schedule_attempts", "restore_relist_schedule_evidence", 1),
+            (
+                "replication_parent_frontier",
+                "restore_relist_frontier_evidence",
+                3,
+            ),
+            (
+                "replication_record_attempts",
+                "restore_relist_attempt_evidence",
+                2,
+            ),
+            (
+                "replication_schedule_attempts",
+                "restore_relist_schedule_evidence",
+                1,
+            ),
         ] {
             assert_eq!(table_count(&conn, active), count);
             assert_eq!(table_count(&conn, evidence), count);
         }
         assert_eq!(table_count(&conn, "replication_schedules"), 1);
-        assert_eq!(source_registry::schema_version(&conn).unwrap(), RELIST_STAGING_VERSION);
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_STAGING_VERSION
+        );
         assert!(!destination.join("lock").exists());
     }
 
@@ -1540,13 +1601,20 @@ mod tests {
         for (damage, capacity_failure) in [
             ("", true),
             ("DROP TABLE restore_relist_schedule_evidence", false),
-            ("UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(32)", false),
-            ("CREATE TRIGGER unexpected AFTER DELETE ON replication_listings
-              BEGIN SELECT 1; END", false),
+            (
+                "UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(32)",
+                false,
+            ),
+            (
+                "CREATE TRIGGER unexpected AFTER DELETE ON replication_listings
+              BEGIN SELECT 1; END",
+                false,
+            ),
         ] {
             let temp = Temp::new();
             let source = backup_with_listing_damage(
-                &temp, "UPDATE replication_listings SET record_ids=zeroblob(64)",
+                &temp,
+                "UPDATE replication_listings SET record_ids=zeroblob(64)",
             );
             let destination = temp.root.join("restore");
             assert!(matches!(
@@ -1559,11 +1627,23 @@ mod tests {
             configure(&conn).unwrap();
             conn.execute_batch(damage).unwrap();
             let result = trial_relist_detachment(
-                &mut conn, &backup.verification, &original, backup.deadline,
-                || if capacity_failure { Err(StorageError::Capacity) } else { Ok(()) },
+                &mut conn,
+                &backup.verification,
+                &original,
+                backup.deadline,
+                || {
+                    if capacity_failure {
+                        Err(StorageError::Capacity)
+                    } else {
+                        Ok(())
+                    }
+                },
             );
             assert!(result.is_err(), "{damage}");
-            assert_eq!(source_registry::schema_version(&conn).unwrap(), RELIST_STAGING_VERSION);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_STAGING_VERSION
+            );
             assert_eq!(table_count(&conn, "replication_listings"), 1);
             assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
             assert_eq!(table_count(&conn, "restore_relist_candidates"), 1);

@@ -1530,13 +1530,41 @@ pub(in crate::storage) fn detach_relist_ledgers(
     }
     // 派生集計は呼出側で無効化済み。旧台帳だけを子から順に分離する。
     for (table, evidence, since) in [
-        ("replication_listing_pages", "restore_relist_page_evidence", LISTING_PROGRESS_SCHEMA_VERSION),
-        ("replication_listing_progress", "restore_relist_progress_evidence", LISTING_PROGRESS_SCHEMA_VERSION),
-        ("replication_parent_frontier", "restore_relist_frontier_evidence", PARENT_FRONTIER_SCHEMA_VERSION),
-        ("replication_record_attempts", "restore_relist_attempt_evidence", RECORD_RETRY_SCHEMA_VERSION),
-        ("replication_schedule_attempts", "restore_relist_schedule_evidence", SOURCE_ATTEMPT_SCHEMA_VERSION),
-        ("replication_listing_observations", "restore_relist_observation_evidence", LISTING_OBSERVATION_SCHEMA_VERSION),
-        ("replication_listings", "restore_relist_listing_evidence", COMPLETE_LISTING_SCHEMA_VERSION),
+        (
+            "replication_listing_pages",
+            "restore_relist_page_evidence",
+            LISTING_PROGRESS_SCHEMA_VERSION,
+        ),
+        (
+            "replication_listing_progress",
+            "restore_relist_progress_evidence",
+            LISTING_PROGRESS_SCHEMA_VERSION,
+        ),
+        (
+            "replication_parent_frontier",
+            "restore_relist_frontier_evidence",
+            PARENT_FRONTIER_SCHEMA_VERSION,
+        ),
+        (
+            "replication_record_attempts",
+            "restore_relist_attempt_evidence",
+            RECORD_RETRY_SCHEMA_VERSION,
+        ),
+        (
+            "replication_schedule_attempts",
+            "restore_relist_schedule_evidence",
+            SOURCE_ATTEMPT_SCHEMA_VERSION,
+        ),
+        (
+            "replication_listing_observations",
+            "restore_relist_observation_evidence",
+            LISTING_OBSERVATION_SCHEMA_VERSION,
+        ),
+        (
+            "replication_listings",
+            "restore_relist_listing_evidence",
+            COMPLETE_LISTING_SCHEMA_VERSION,
+        ),
     ] {
         if version < since {
             continue;
@@ -1554,19 +1582,26 @@ pub(in crate::storage) fn detach_relist_ledgers(
                 let definition: String = row.get(1)?;
                 // 一覧の更新専用triggerだけはDELETEで発火しない。
                 let prefix = match (table, name.as_str()) {
-                    ("replication_listings", "replication_schedule_listing_changed") =>
-                        "CREATE TRIGGER replication_schedule_listing_changed\n AFTER UPDATE OF snapshot,record_ids ON replication_listings\n",
-                    ("replication_listings", "replication_public_record_replace") =>
-                        "CREATE TRIGGER replication_public_record_replace\n AFTER UPDATE OF record_ids ON replication_listings\n",
-                    ("replication_listings", "replication_public_payload_replace") =>
-                        "CREATE TRIGGER replication_public_payload_replace\n AFTER UPDATE OF record_ids ON replication_listings\n",
+                    ("replication_listings", "replication_schedule_listing_changed") => {
+                        "CREATE TRIGGER replication_schedule_listing_changed\n AFTER UPDATE OF snapshot,record_ids ON replication_listings\n"
+                    }
+                    ("replication_listings", "replication_public_record_replace") => {
+                        "CREATE TRIGGER replication_public_record_replace\n AFTER UPDATE OF record_ids ON replication_listings\n"
+                    }
+                    ("replication_listings", "replication_public_payload_replace") => {
+                        "CREATE TRIGGER replication_public_payload_replace\n AFTER UPDATE OF record_ids ON replication_listings\n"
+                    }
                     _ => return Err(StorageError::UnsupportedFormat),
                 };
                 if !definition.starts_with(prefix) {
                     return Err(StorageError::UnsupportedFormat);
                 }
             }
-            Ok(tx.query_row(&format!("SELECT count(*) FROM {evidence}"), [], |row| row.get::<_, usize>(0))?)
+            Ok(
+                tx.query_row(&format!("SELECT count(*) FROM {evidence}"), [], |row| {
+                    row.get::<_, usize>(0)
+                })?,
+            )
         })?;
         let predicate = if table == "replication_listing_pages" {
             "progress IN (SELECT id FROM restore_relist_progress_evidence)"
@@ -1577,7 +1612,10 @@ pub(in crate::storage) fn detach_relist_ledgers(
                 AND c.scope=active.scope AND c.mode=active.mode)"
         };
         let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
-        let removed = tx.execute(&format!("DELETE FROM {table} AS active WHERE {predicate}"), [])?;
+        let removed = tx.execute(
+            &format!("DELETE FROM {table} AS active WHERE {predicate}"),
+            [],
+        )?;
         // 不明な外部キーの連鎖等による追加変更も拒否する。
         let after: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
         if removed != expected || after.checked_sub(before) != Some(expected as u64) {
