@@ -1480,6 +1480,126 @@ pub(in crate::storage) fn extend_restore_relist_evidence(
     Ok(())
 }
 
+// 現専用形式の全証拠を照合した後、旧取得状態を通常の台帳から分離する。
+// 呼出側がtransactionの終端を管理する。ここでは通常形式印を設定しない。
+pub(in crate::storage) fn detach_relist_ledgers(
+    tx: &Transaction<'_>,
+    version: i64,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(tx, budget, || {
+        check_relist_staging_evidence(tx, version, report, deadline)?;
+        let foreign_keys: bool = tx.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+        // 候補表の再作成で、未知の外部キーから別表の行を消さない。
+        if !foreign_keys
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema s, pragma_foreign_key_list(s.name) f
+                 WHERE s.type='table' AND lower(f.[table])='restore_relist_candidates')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StorageError::UnsupportedFormat);
+        }
+        Ok(())
+    })?;
+    // 元の候補列は照合済みの独立一覧保全表にすべて存在する。
+    // 旧一覧への外部キーだけを独立保全表に付け替える。
+    let candidate = RELIST_STAGING_SCHEMA
+        .split(';')
+        .next()
+        .ok_or(StorageError::Corrupt)?
+        .replace(
+            "REFERENCES replication_listings(",
+            "REFERENCES restore_relist_listing_evidence(",
+        );
+    tx.execute_batch("DROP TABLE restore_relist_candidates;")?;
+    tx.execute_batch(&candidate)?;
+    if tx.execute(
+        "INSERT INTO restore_relist_candidates
+         SELECT source_generation,profile,knowledge,genesis,scope,mode,observed_at,original_schema_version
+         FROM restore_relist_listing_evidence",
+        [],
+    )? != report.unconfirmed.len()
+    {
+        return Err(StorageError::Corrupt);
+    }
+    // 派生集計は呼出側で無効化済み。旧台帳だけを子から順に分離する。
+    for (table, evidence, since) in [
+        ("replication_listing_pages", "restore_relist_page_evidence", LISTING_PROGRESS_SCHEMA_VERSION),
+        ("replication_listing_progress", "restore_relist_progress_evidence", LISTING_PROGRESS_SCHEMA_VERSION),
+        ("replication_parent_frontier", "restore_relist_frontier_evidence", PARENT_FRONTIER_SCHEMA_VERSION),
+        ("replication_record_attempts", "restore_relist_attempt_evidence", RECORD_RETRY_SCHEMA_VERSION),
+        ("replication_schedule_attempts", "restore_relist_schedule_evidence", SOURCE_ATTEMPT_SCHEMA_VERSION),
+        ("replication_listing_observations", "restore_relist_observation_evidence", LISTING_OBSERVATION_SCHEMA_VERSION),
+        ("replication_listings", "restore_relist_listing_evidence", COMPLETE_LISTING_SCHEMA_VERSION),
+    ] {
+        if version < since {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let expected = sql_inspection::run(tx, budget, || {
+            let mut stmt = tx.prepare(
+                "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' AND lower(tbl_name)=?1",
+            )?;
+            let mut rows = stmt.query([table])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(0)?;
+                let definition: String = row.get(1)?;
+                // 一覧の更新専用triggerだけはDELETEで発火しない。
+                let prefix = match (table, name.as_str()) {
+                    ("replication_listings", "replication_schedule_listing_changed") =>
+                        "CREATE TRIGGER replication_schedule_listing_changed\n AFTER UPDATE OF snapshot,record_ids ON replication_listings\n",
+                    ("replication_listings", "replication_public_record_replace") =>
+                        "CREATE TRIGGER replication_public_record_replace\n AFTER UPDATE OF record_ids ON replication_listings\n",
+                    ("replication_listings", "replication_public_payload_replace") =>
+                        "CREATE TRIGGER replication_public_payload_replace\n AFTER UPDATE OF record_ids ON replication_listings\n",
+                    _ => return Err(StorageError::UnsupportedFormat),
+                };
+                if !definition.starts_with(prefix) {
+                    return Err(StorageError::UnsupportedFormat);
+                }
+            }
+            Ok(tx.query_row(&format!("SELECT count(*) FROM {evidence}"), [], |row| row.get::<_, usize>(0))?)
+        })?;
+        let predicate = if table == "replication_listing_pages" {
+            "progress IN (SELECT id FROM restore_relist_progress_evidence)"
+        } else {
+            "EXISTS(SELECT 1 FROM restore_relist_candidates c
+              WHERE c.source_generation=active.source_generation AND c.profile=active.profile
+                AND c.knowledge=active.knowledge AND c.genesis=active.genesis
+                AND c.scope=active.scope AND c.mode=active.mode)"
+        };
+        let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        let removed = tx.execute(&format!("DELETE FROM {table} AS active WHERE {predicate}"), [])?;
+        // 不明な外部キーの連鎖等による追加変更も拒否する。
+        let after: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        if removed != expected || after.checked_sub(before) != Some(expected as u64) {
+            return Err(StorageError::Corrupt);
+        }
+        let remains = sql_inspection::run(tx, budget, || {
+            Ok(tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} AS active WHERE {predicate})"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })?;
+        if remains {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(StorageError::BudgetExceeded);
+    }
+    Ok(())
+}
+
 /// 確定一覧を期限に関係なく検査する。一覧自身の形式不整合だけを
 /// 新一覧への照合候補として分離し、範囲・観測時刻の不明な行は拒否する。
 /// 候補も親探索の署名済み参照を検査するが、旧一覧への根・取得先の所属は
