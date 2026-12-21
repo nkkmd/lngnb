@@ -1252,6 +1252,15 @@ fn check_detached_relist_evidence_with_layout(
             )? {
                 return Err(StorageError::Corrupt);
             }
+            if normal_layout
+                && conn.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {active})"),
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(StorageError::Corrupt);
+            }
             continue;
         }
         if active == "replication_listing_pages" {
@@ -1409,14 +1418,15 @@ fn check_reviewed_relist_evidence_with_layout(
     Ok(())
 }
 
-// schema 57の通常運用台帳を持つ手動確認待ちの試行領域だけを対象とする。
+// schema 52〜57の手動確認待ち試行領域だけを対象とする。
 // 通常利用を許可する処理ではなく、呼出側が必ず巻き戻す。
 pub(in crate::storage) fn prepare_relist_normal_layout(
     tx: &Transaction<'_>,
     report: &CheckedRestoreListings,
     deadline: Instant,
 ) -> Result<()> {
-    if source_registry::schema_version(tx)? != SOURCE_EVALUATION_PHASE_SCHEMA_VERSION
+    let version = source_registry::schema_version(tx)?;
+    if !(SOURCE_SCHEDULE_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
         || state(tx)? != StartupState::NeedsReview
     {
         return Err(StorageError::UnsupportedFormat);
@@ -1425,8 +1435,27 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(tx, budget, || {
-        check_detached_relist_evidence(tx, SOURCE_EVALUATION_PHASE_SCHEMA_VERSION, report, deadline)
+        check_detached_relist_evidence(tx, version, report, deadline)
     })?;
+    if version < SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+        let (sources, before) = sql_inspection::run(tx, budget, || {
+            let sources = source_registry::checked_generations(tx, deadline)?;
+            let before = checked_schedule_attempts(tx, &sources, &[], deadline)?;
+            Ok((sources, before))
+        })?;
+        schedule::prepare_schedule_phase_schema(tx, version)?;
+        let now = Instant::now();
+        let budget =
+            SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+        sql_inspection::run(tx, budget, || {
+            check_operational_schema(tx, SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)?;
+            let after = checked_schedule_attempts(tx, &sources, &[], deadline)?;
+            if before != after {
+                return Err(StorageError::Corrupt);
+            }
+            Ok(())
+        })?;
+    }
     tx.execute_batch(RELIST_RESOLUTION_SCHEMA)?;
     if tx.execute(
         "INSERT INTO restore_relist_resolution
@@ -1449,7 +1478,8 @@ pub(in crate::storage) fn check_relist_normal_layout(
     report: &CheckedRestoreListings,
     deadline: Instant,
 ) -> Result<()> {
-    if source_registry::schema_version(original)? != SOURCE_EVALUATION_PHASE_SCHEMA_VERSION
+    let version = source_registry::schema_version(original)?;
+    if !(SOURCE_SCHEDULE_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
         || source_registry::schema_version(conn)? != RELIST_HISTORY_SCHEMA_VERSION
         || state(conn)? != StartupState::NeedsReview
     {
@@ -1457,14 +1487,7 @@ pub(in crate::storage) fn check_relist_normal_layout(
     }
     source_registry::check_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
     check_operational_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
-    check_reviewed_relist_evidence_with_layout(
-        conn,
-        original,
-        SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
-        report,
-        deadline,
-        true,
-    )?;
+    check_reviewed_relist_evidence_with_layout(conn, original, version, report, deadline, true)?;
     let invalid: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM restore_relist_resolution
                         WHERE resolved_snapshot IS NOT NULL OR resolved_at IS NOT NULL)

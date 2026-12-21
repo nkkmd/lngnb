@@ -127,6 +127,34 @@ pub(in crate::storage) fn prepare_attempt_schema_for_test(
     Ok(())
 }
 
+// 通常更新と復元の巻戻し試行でDDLを共用する。commitは呼出側が行う。
+pub(in crate::storage) fn prepare_schedule_phase_schema(
+    tx: &Transaction<'_>,
+    version: i64,
+) -> Result<()> {
+    if version < SOURCE_ATTEMPT_SCHEMA_VERSION {
+        tx.execute_batch(ATTEMPT_SCHEMA)
+            .map_err(StorageError::from)?;
+        tx.pragma_update(None, "user_version", SOURCE_ATTEMPT_SCHEMA_VERSION)
+            .map_err(StorageError::from)?;
+    }
+    if version < SOURCE_RECORD_PHASE_SCHEMA_VERSION {
+        tx.execute_batch(RECORD_PHASE_SCHEMA)
+            .map_err(StorageError::from)?;
+        tx.pragma_update(None, "user_version", SOURCE_RECORD_PHASE_SCHEMA_VERSION)
+            .map_err(StorageError::from)?;
+    }
+    if version < SOURCE_PARENT_PHASE_SCHEMA_VERSION {
+        tx.execute_batch(PARENT_PHASE_SCHEMA)?;
+    }
+    if version < SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION {
+        tx.execute_batch(PAYLOAD_PHASE_SCHEMA)?;
+    }
+    tx.execute_batch(EVALUATION_PHASE_SCHEMA)?;
+    tx.pragma_update(None, "user_version", SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)?;
+    Ok(())
+}
+
 const PAYLOAD_RETRY_DELAYS: [i64; 4] = [5, 30, 120, 5];
 const INTERRUPTED_DELAY: i64 = 60;
 const PARTIAL_DELAY: i64 = 5;
@@ -471,26 +499,7 @@ impl RecordStore {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        if version < SOURCE_ATTEMPT_SCHEMA_VERSION {
-            tx.execute_batch(ATTEMPT_SCHEMA)
-                .map_err(StorageError::from)?;
-            tx.pragma_update(None, "user_version", SOURCE_ATTEMPT_SCHEMA_VERSION)
-                .map_err(StorageError::from)?;
-        }
-        if version < SOURCE_RECORD_PHASE_SCHEMA_VERSION {
-            tx.execute_batch(RECORD_PHASE_SCHEMA)
-                .map_err(StorageError::from)?;
-            tx.pragma_update(None, "user_version", SOURCE_RECORD_PHASE_SCHEMA_VERSION)
-                .map_err(StorageError::from)?;
-        }
-        if version < SOURCE_PARENT_PHASE_SCHEMA_VERSION {
-            tx.execute_batch(PARENT_PHASE_SCHEMA)?;
-        }
-        if version < SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION {
-            tx.execute_batch(PAYLOAD_PHASE_SCHEMA)?;
-        }
-        tx.execute_batch(EVALUATION_PHASE_SCHEMA)?;
-        tx.pragma_update(None, "user_version", SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)?;
+        prepare_schedule_phase_schema(&tx, version)?;
         tx.commit()?;
         Ok(())
     }
