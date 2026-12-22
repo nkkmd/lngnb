@@ -279,7 +279,7 @@ pub fn verify_detached_relist_review_transition(
     )
 }
 
-/// 元schema 49〜57に限り、新形式の保全範囲と再照合待ちの分離を試行する。
+/// 元schema 44〜57に限り、新形式の保全範囲と再照合待ちの分離を試行する。
 /// 成否によらず巻き戻し、通常起動・復元完了は許可しない。
 pub fn verify_detached_relist_normal_layout(
     source: &Path,
@@ -315,7 +315,7 @@ fn trial_detached_relist_review_transition(
         RELIST_DETACHED_VERSION,
         |conn, backup, target| {
             if normal_layout
-                && !(SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+                && !(PARENT_FRONTIER_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
                     .contains(&backup.verification.schema_version)
             {
                 return Err(StorageError::UnsupportedFormat);
@@ -2120,49 +2120,40 @@ mod tests {
     fn restore_relist_normal_layout_upgrades_public_coverage_schemas() {
         use crate::replication::listing::{Mode, Scope, Selection};
 
-        for version in VALIDATION_COVERAGE_SCHEMA_VERSION..=PUBLIC_RECORD_SCHEMA_VERSION {
+        for version in SCHEMA_VERSION..=PUBLIC_RECORD_SCHEMA_VERSION {
             let temp = Temp::new();
             let genesis = crate::storage::tests::fixture();
             let (source, _, _) = backup_with_fetch_progress_and(&temp, |conn| {
-                if version < SCHEMA_VERSION {
+                let selection = Selection {
+                    knowledge: Id {
+                        kind: Kind::Knowledge,
+                        bytes: genesis.identity().knowledge,
+                    },
+                    genesis: genesis.id(),
+                    scope: Scope::Public,
+                    mode: Mode::Metadata,
+                };
+                for (name, allowed) in [("first", true), ("second", true), ("second", false)] {
+                    assert_eq!(
+                        RecordStore::set_source_freshness_disclosure(
+                            &temp.data(),
+                            &SourceName::parse(name).unwrap(),
+                            selection,
+                            allowed,
+                        )
+                        .unwrap(),
+                        Some(true)
+                    );
+                }
+                if version == SCHEMA_VERSION {
+                    // 旧許可を詳細監査済みに変更しない。
                     conn.execute_batch(
-                        "DROP TABLE replication_public_scopes;
-                         DROP TABLE replication_public_sources;",
+                        "UPDATE history SET reason=substr(reason,1,instr(reason,':')-1)
+                         WHERE reason GLOB 'source_freshness_*'",
                     )
                     .unwrap();
-                    conn.pragma_update(None, "user_version", version).unwrap();
-                } else {
-                    let selection = Selection {
-                        knowledge: Id {
-                            kind: Kind::Knowledge,
-                            bytes: genesis.identity().knowledge,
-                        },
-                        genesis: genesis.id(),
-                        scope: Scope::Public,
-                        mode: Mode::Metadata,
-                    };
-                    for (name, allowed) in [("first", true), ("second", true), ("second", false)] {
-                        assert_eq!(
-                            RecordStore::set_source_freshness_disclosure(
-                                &temp.data(),
-                                &SourceName::parse(name).unwrap(),
-                                selection,
-                                allowed,
-                            )
-                            .unwrap(),
-                            Some(true)
-                        );
-                    }
-                    if version == SCHEMA_VERSION {
-                        // 旧許可を詳細監査済みに変更しない。
-                        conn.execute_batch(
-                            "UPDATE history SET reason=substr(reason,1,instr(reason,':')-1)
-                             WHERE reason GLOB 'source_freshness_*'",
-                        )
-                        .unwrap();
-                    }
-                    source_listing::prepare_public_coverage_schema_for_test(conn, version).unwrap();
                 }
+                source_listing::prepare_public_coverage_schema_for_test(conn, version).unwrap();
                 conn.execute_batch("UPDATE replication_listings SET record_ids=zeroblob(64)")
                     .unwrap();
             });
@@ -2174,15 +2165,10 @@ mod tests {
             ));
             persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
-            let result =
-                verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT);
-            if version < SCHEMA_VERSION {
-                assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
-            } else {
-                result.unwrap();
-                if version == SCHEMA_VERSION {
-                    check_normal_layout_trial(&source, &destination);
-                }
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            if version == SCHEMA_VERSION {
+                check_normal_layout_trial(&source, &destination);
             }
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             let conn = open_readonly_database(&destination);
@@ -2203,12 +2189,100 @@ mod tests {
                         .unwrap()
                 );
             }
-            if version >= SCHEMA_VERSION {
-                let original = open_readonly_database(&source);
-                assert_eq!(public_source_scope(&conn), public_source_scope(&original));
-                assert_eq!(table_count(&conn, "replication_public_sources"), 2);
-                assert_eq!(table_count(&conn, "replication_public_scopes"), 1);
+            let original = open_readonly_database(&source);
+            assert_eq!(public_source_scope(&conn), public_source_scope(&original));
+            assert_eq!(table_count(&conn, "replication_public_sources"), 2);
+            assert_eq!(table_count(&conn, "replication_public_scopes"), 1);
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+            assert!(!destination.join("lock").exists());
+        }
+    }
+
+    #[test]
+    fn restore_relist_normal_layout_upgrades_derived_schemas() {
+        // 元schemaを破棄用fixtureで再現し、公開観測の未導入と旧観測を区別する。
+        for version in RECORD_RETRY_SCHEMA_VERSION..=VALIDATION_COVERAGE_SCHEMA_VERSION {
+            let temp = Temp::new();
+            let mut damage = String::from(
+                "INSERT INTO replication_listings
+                 SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                        snapshot,expires_at,observed_at,record_ids FROM replication_listings;
+                 INSERT INTO replication_listing_observations
+                 SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                        last_attempt_at,clock_floor,'success',NULL
+                 FROM replication_listing_observations;
+                 UPDATE replication_listings SET record_ids=zeroblob(64) WHERE mode='metadata';
+                 DROP TABLE replication_public_scopes;
+                 DROP TABLE replication_public_sources;",
+            );
+            for (since, sql) in [
+                (
+                    VALIDATION_COVERAGE_SCHEMA_VERSION,
+                    "DROP TABLE replication_validation_coverage_evidence;
+                     DROP TABLE replication_validation_coverage_queue;
+                     DROP TABLE replication_validation_coverage;",
+                ),
+                (
+                    PAYLOAD_COVERAGE_SCHEMA_VERSION,
+                    "DROP TABLE replication_payload_coverage_facts;
+                     DROP TABLE replication_payload_coverage;",
+                ),
+                (
+                    RECORD_COVERAGE_SCHEMA_VERSION,
+                    "DROP TABLE replication_record_coverage_queue;
+                     DROP TABLE replication_record_coverage;",
+                ),
+                (
+                    LISTING_OBSERVATION_SCHEMA_VERSION,
+                    "DROP TABLE replication_listing_observations;",
+                ),
+                (
+                    PARENT_FRONTIER_SCHEMA_VERSION,
+                    "DROP TABLE replication_parent_frontier;",
+                ),
+            ] {
+                if version < since {
+                    damage.push_str(sql);
+                }
             }
+            damage.push_str(&format!("PRAGMA user_version={version};"));
+            let source = backup_with_listing_damage(&temp, &damage);
+            let original_bytes = stdfs::read(source.join(DB)).unwrap();
+            let destination = temp.root.join("restore");
+            assert!(matches!(
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::RestoreRelistPending)
+            ));
+            persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            let result =
+                verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT);
+            if version < PARENT_FRONTIER_SCHEMA_VERSION {
+                assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
+            } else {
+                result.unwrap();
+                if matches!(
+                    version,
+                    PARENT_FRONTIER_SCHEMA_VERSION | LISTING_OBSERVATION_SCHEMA_VERSION
+                ) {
+                    check_normal_layout_trial(&source, &destination);
+                }
+            }
+            verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let conn = open_readonly_database(&destination);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_DETACHED_VERSION
+            );
+            assert_eq!(
+                table_count(&conn, "restore_relist_observation_evidence"),
+                if version >= LISTING_OBSERVATION_SCHEMA_VERSION {
+                    1
+                } else {
+                    0
+                }
+            );
+            assert_eq!(table_count(&conn, "replication_listings"), 1);
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
             assert!(!destination.join("lock").exists());
         }
@@ -2257,6 +2331,42 @@ mod tests {
                 );
                 assert_eq!(table_count(&tx, "restore_relist_resolution"), 1);
                 assert_eq!(table_count(&tx, "restore_relist_candidates"), 1);
+                if version < SCHEMA_VERSION {
+                    assert_eq!(table_count(&tx, "replication_public_sources"), 0);
+                    assert_eq!(table_count(&tx, "replication_public_scopes"), 0);
+                    assert_eq!(table_count(&tx, "replication_listings"), 1);
+                    if version >= LISTING_OBSERVATION_SCHEMA_VERSION {
+                        let observation: (String, String, String, Option<String>) = tx.query_row(
+                            "SELECT last_attempt_at,clock_floor,result,reason
+                             FROM replication_listing_observations WHERE mode='with_payloads'",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )?;
+                        assert_eq!(
+                            observation,
+                            (
+                                "2000-01-01T00:01:00.000Z".into(),
+                                "2000-01-01T00:02:00.000Z".into(),
+                                "success".into(),
+                                None
+                            )
+                        );
+                        assert_eq!(table_count(&tx, "restore_relist_observation_evidence"), 1);
+                    } else {
+                        assert_eq!(table_count(&tx, "replication_listing_observations"), 0);
+                        assert_eq!(table_count(&tx, "restore_relist_observation_evidence"), 0);
+                    }
+                    tx.execute_batch(
+                        "SAVEPOINT unexpected_public_source;
+                         INSERT INTO replication_public_sources
+                         SELECT source_generation,zeroblob(32) FROM restore_relist_candidates;",
+                    )?;
+                    assert!(matches!(check(), Err(StorageError::Corrupt)));
+                    tx.execute_batch(
+                        "ROLLBACK TO unexpected_public_source; RELEASE unexpected_public_source",
+                    )?;
+                    check()?;
+                }
                 let has_schedule = version >= SOURCE_ATTEMPT_SCHEMA_VERSION;
                 assert_eq!(
                     table_count(&tx, "restore_relist_schedule_evidence"),

@@ -1418,7 +1418,7 @@ fn check_reviewed_relist_evidence_with_layout(
     Ok(())
 }
 
-// schema 49〜57の手動確認待ち試行領域だけを対象とする。
+// schema 44〜57の手動確認待ち試行領域だけを対象とする。
 // 通常利用を許可する処理ではなく、呼出側が必ず巻き戻す。
 pub(in crate::storage) fn prepare_relist_normal_layout(
     tx: &Transaction<'_>,
@@ -1426,7 +1426,7 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
     deadline: Instant,
 ) -> Result<()> {
     let version = source_registry::schema_version(tx)?;
-    if !(SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
+    if !(PARENT_FRONTIER_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
         || state(tx)? != StartupState::NeedsReview
     {
         return Err(StorageError::UnsupportedFormat);
@@ -1509,7 +1509,7 @@ pub(in crate::storage) fn check_relist_normal_layout(
     deadline: Instant,
 ) -> Result<()> {
     let version = source_registry::schema_version(original)?;
-    if !(SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
+    if !(PARENT_FRONTIER_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
         || source_registry::schema_version(conn)? != RELIST_HISTORY_SCHEMA_VERSION
         || state(conn)? != StartupState::NeedsReview
     {
@@ -1518,6 +1518,16 @@ pub(in crate::storage) fn check_relist_normal_layout(
     source_registry::check_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
     check_operational_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
     check_detached_coverage_empty(conn, RELIST_HISTORY_SCHEMA_VERSION, deadline)?;
+    if version < SCHEMA_VERSION
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replication_public_sources)
+                 OR EXISTS(SELECT 1 FROM replication_public_scopes)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(StorageError::Corrupt);
+    }
     if version < SOURCE_SCHEDULE_SCHEMA_VERSION
         && conn
             .prepare("SELECT 1 FROM replication_schedules LIMIT 1")?
