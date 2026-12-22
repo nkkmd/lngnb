@@ -276,6 +276,7 @@ pub fn verify_detached_relist_review_transition(
         max_bytes,
         timeout,
         false,
+        check_restore_target_identity,
     )
 }
 
@@ -295,6 +296,7 @@ pub fn verify_detached_relist_normal_layout(
         max_bytes,
         timeout,
         true,
+        check_restore_target_identity,
     )
 }
 
@@ -305,6 +307,7 @@ fn trial_detached_relist_review_transition(
     max_bytes: u64,
     timeout: Duration,
     normal_layout: bool,
+    final_check: impl FnOnce(&OwnedFd, &Path) -> Result<()>,
 ) -> Result<()> {
     with_checked_relist_staging(
         source,
@@ -346,92 +349,125 @@ fn trial_detached_relist_review_transition(
                     .saturating_add(rewrite),
             )?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.pragma_update(None, "user_version", backup.verification.schema_version)?;
-            let result = (|| {
-                let before: ([u8; 32], i64) = tx.query_row(
-                    "SELECT namespace,generation FROM storage_state WHERE singleton=1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                let review = prepare_restore_review_in_transaction(
-                    &tx,
-                    backup.deadline,
-                    &backup.verification.created_at,
-                    report.progress_checked_at.as_deref(),
-                    None::<fn(u64) -> Result<()>>,
-                )?
-                .ok_or(StorageError::Corrupt)?;
-                if state(&tx)? != StartupState::NeedsReview
-                    || !matches!(
-                        check_format(&tx, SqlInspectionBudget::default()),
-                        Err(StorageError::UnsupportedFormat)
-                    )
-                {
-                    return Err(StorageError::Corrupt);
-                }
-                let identity: ([u8; 32], i64) = tx.query_row(
-                    "SELECT namespace,generation FROM storage_state WHERE singleton=1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                let now = Instant::now();
-                let budget = SqlInspectionBudget::default()
-                    .within(now, backup.deadline.saturating_duration_since(now));
-                let foreign_key_error = sql_inspection::run(&tx, budget, || {
-                    Ok(tx.prepare("PRAGMA foreign_key_check")?.exists([])?)
-                })?;
-                if identity != (review.0, review.1)
-                    || identity.0 == before.0
-                    || before.1.checked_add(1) != Some(identity.1)
-                    || foreign_key_error
-                {
-                    return Err(StorageError::Corrupt);
-                }
-                sql_inspection::run(&tx, budget, || {
-                    sql_inspection::run(&original, budget, || {
-                        source_listing::check_reviewed_relist_evidence(
-                            &tx,
-                            &original,
-                            backup.verification.schema_version,
-                            &report,
-                            backup.deadline,
-                        )
-                    })
-                })?;
-                if normal_layout {
-                    source_listing::prepare_relist_normal_layout(&tx, &report, backup.deadline)?;
-                    let now = Instant::now();
-                    let budget = SqlInspectionBudget::default()
-                        .within(now, backup.deadline.saturating_duration_since(now));
-                    sql_inspection::run(&tx, budget, || {
-                        sql_inspection::run(&original, budget, || {
-                            source_listing::check_relist_normal_layout(
-                                &tx,
-                                &original,
-                                &report,
-                                backup.deadline,
-                            )
-                        })
-                    })?;
-                    if !matches!(
-                        check_format(&tx, SqlInspectionBudget::default()),
-                        Err(StorageError::UnsupportedFormat)
-                    ) {
-                        return Err(StorageError::Corrupt);
-                    }
-                }
-                check_reviewed_relist_identity(&tx, &original, backup.deadline)?;
-                disclosures::check_reviewed(&tx, &original, backup.deadline)?;
-                check_reviewed_relist_inheritance(&tx, &original, backup.deadline)?;
-                recheck_original_database(backup)?;
-                check_time(backup.deadline)
-            })();
+            let result = prepare_checked_relist_review_transition(
+                &tx,
+                backup,
+                &original,
+                &report,
+                normal_layout,
+                || final_check(target, destination),
+            );
             tx.rollback()?;
             recheck_detached_relist(conn, &backup.verification, &original, backup.deadline)?;
             recheck_original_database(backup)?;
             result
         },
     )
+}
+
+// 永続化の判断より前に、同一transaction内で更新・全検査を終える。
+// 呼出側だけがtransactionの終端を扱う。失敗も通常利用の許可にはならない。
+fn prepare_checked_relist_review_transition(
+    tx: &Transaction<'_>,
+    backup: &CheckedBackup,
+    original: &Connection,
+    report: &source_listing::CheckedRestoreListings,
+    normal_layout: bool,
+    final_check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    check_time(backup.deadline)?;
+    if source_registry::schema_version(tx)? != RELIST_DETACHED_VERSION {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    tx.pragma_update(None, "user_version", backup.verification.schema_version)?;
+    let before: ([u8; 32], i64) = tx.query_row(
+        "SELECT namespace,generation FROM storage_state WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let review = prepare_restore_review_in_transaction(
+        tx,
+        backup.deadline,
+        &backup.verification.created_at,
+        report.progress_checked_at.as_deref(),
+        None::<fn(u64) -> Result<()>>,
+    )?
+    .ok_or(StorageError::Corrupt)?;
+    if state(tx)? != StartupState::NeedsReview
+        || !matches!(
+            check_format(tx, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        )
+    {
+        return Err(StorageError::Corrupt);
+    }
+    let identity: ([u8; 32], i64) = tx.query_row(
+        "SELECT namespace,generation FROM storage_state WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, backup.deadline.saturating_duration_since(now));
+    let foreign_key_error = sql_inspection::run(tx, budget, || {
+        Ok(tx.prepare("PRAGMA foreign_key_check")?.exists([])?)
+    })?;
+    if identity != (review.0, review.1)
+        || identity.0 == before.0
+        || before.1.checked_add(1) != Some(identity.1)
+        || foreign_key_error
+    {
+        return Err(StorageError::Corrupt);
+    }
+    sql_inspection::run(tx, budget, || {
+        sql_inspection::run(original, budget, || {
+            source_listing::check_reviewed_relist_evidence(
+                tx,
+                original,
+                backup.verification.schema_version,
+                report,
+                backup.deadline,
+            )
+        })
+    })?;
+    if normal_layout {
+        source_listing::prepare_relist_normal_layout(tx, report, backup.deadline)?;
+    }
+    check_ready_relist_review_transition(tx, backup, original, report, normal_layout)?;
+    final_check()?;
+    check_time(backup.deadline)
+}
+
+// 更新処理の戻り値に依存しない確定前の検査。将来の確定後の再openでも
+// 同じ行・構造条件を独立に検査できるよう書込みを含めない。
+fn check_ready_relist_review_transition(
+    conn: &Connection,
+    backup: &CheckedBackup,
+    original: &Connection,
+    report: &source_listing::CheckedRestoreListings,
+    normal_layout: bool,
+) -> Result<()> {
+    if normal_layout {
+        let now = Instant::now();
+        let budget = SqlInspectionBudget::default()
+            .within(now, backup.deadline.saturating_duration_since(now));
+        sql_inspection::run(conn, budget, || {
+            sql_inspection::run(original, budget, || {
+                source_listing::check_relist_normal_layout(conn, original, report, backup.deadline)
+            })
+        })?;
+    }
+    if !matches!(
+        check_format(conn, SqlInspectionBudget::default()),
+        Err(StorageError::UnsupportedFormat)
+    ) {
+        return Err(StorageError::Corrupt);
+    }
+    check_reviewed_relist_identity(conn, original, backup.deadline)?;
+    disclosures::check_reviewed(conn, original, backup.deadline)?;
+    check_reviewed_relist_inheritance(conn, original, backup.deadline)?;
+    recheck_original_database(backup)?;
+    check_time(backup.deadline)
 }
 
 fn recheck_original_database(backup: &CheckedBackup) -> Result<()> {
@@ -1086,12 +1122,17 @@ fn check_reviewed_relist_inheritance(
 fn sync_restore_target(target: &OwnedFd, destination: &Path, deadline: Instant) -> Result<()> {
     blobs::checked_file(target, DB)?.sync_all()?;
     fs::fsync(target)?;
+    check_restore_target_identity(target, destination)?;
+    check_time(deadline)
+}
+
+fn check_restore_target_identity(target: &OwnedFd, destination: &Path) -> Result<()> {
     let held = fs::fstat(target)?;
     let present = fs::fstat(directory(destination)?)?;
     if (held.st_dev, held.st_ino) != (present.st_dev, present.st_ino) {
         return Err(StorageError::UnsafePath);
     }
-    check_time(deadline)
+    Ok(())
 }
 
 fn rebuild_evaluation(
@@ -3024,6 +3065,63 @@ mod tests {
         assert_eq!(stored_identity(&conn), before);
         assert!(!destination.join("lock").exists());
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn restore_relist_normal_layout_final_boundary_failure_rolls_back() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let before = {
+            let conn = open_staging_database_for_check(&destination);
+            let identity = stored_identity(&conn);
+            conn.close().unwrap();
+            identity
+        };
+        // 全行・構造検査後、実際の試行経路で領域同一性検査に失敗させる。
+        let reached = std::cell::Cell::new(false);
+        assert!(matches!(
+            trial_detached_relist_review_transition(
+                &source,
+                &destination,
+                0,
+                MAX_BYTES,
+                TIMEOUT,
+                true,
+                |target, _| {
+                    reached.set(true);
+                    check_restore_target_identity(target, &source)
+                },
+            ),
+            Err(StorageError::UnsafePath)
+        ));
+        assert!(reached.get());
+        verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_staging_database_for_check(&destination);
+        assert_eq!(stored_identity(&conn), before);
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_DETACHED_VERSION
+        );
+        assert!(
+            !conn
+                .prepare("SELECT 1 FROM sqlite_schema WHERE name='restore_relist_resolution'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
