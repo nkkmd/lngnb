@@ -2083,9 +2083,7 @@ mod tests {
             let original_bytes = stdfs::read(source.join(DB)).unwrap();
             verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
-            if version == SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
-                check_normal_layout_trial(&source, &destination);
-            }
+            check_normal_layout_trial(&source, &destination);
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
             let conn = open_readonly_database(&destination);
@@ -2314,6 +2312,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restore_relist_normal_layout_preserves_retained_fetch_ledgers() {
+        let temp = Temp::new();
+        let (source, _, _) = backup_with_fetch_progress_and(&temp, |conn| {
+            // 正常metadataの親探索と再試行を残し、別範囲だけを再照合候補にする。
+            conn.execute_batch(
+                "INSERT INTO replication_listings
+                 SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                        snapshot,expires_at,observed_at,zeroblob(64) FROM replication_listings;",
+            )
+            .unwrap();
+        });
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        check_normal_layout_trial(&source, &destination);
+        verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_readonly_database(&destination);
+        assert_eq!(table_count(&conn, "replication_parent_frontier"), 3);
+        assert_eq!(table_count(&conn, "replication_record_attempts"), 2);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
+    }
+
     fn check_normal_layout_trial(source: &Path, destination: &Path) {
         with_checked_relist_staging(
             source,
@@ -2451,6 +2478,45 @@ mod tests {
                     )?;
                     assert!(matches!(check(), Err(StorageError::Corrupt)));
                     tx.execute_batch("ROLLBACK TO unexpected_schedule; RELEASE unexpected_schedule")?;
+                    check()?;
+                }
+                // 保全側だけでなく、正常範囲の取得台帳の欠損・改変も拒否する。
+                for (table, change) in [
+                    (
+                        "replication_parent_frontier",
+                        "DELETE FROM replication_parent_frontier",
+                    ),
+                    (
+                        "replication_record_attempts",
+                        "UPDATE replication_record_attempts SET last_at=last_at-1",
+                    ),
+                    (
+                        "replication_schedule_attempts",
+                        "UPDATE replication_schedule_attempts SET next_attempt=next_attempt+1",
+                    ),
+                ] {
+                    if table_count(&tx, table) == 0 {
+                        continue;
+                    }
+                    tx.execute_batch("SAVEPOINT changed_retained_ledger")?;
+                    tx.execute_batch(change)?;
+                    assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+                    tx.execute_batch(
+                        "ROLLBACK TO changed_retained_ledger; RELEASE changed_retained_ledger",
+                    )?;
+                    check()?;
+                }
+                if version < SOURCE_EVALUATION_PHASE_SCHEMA_VERSION
+                    && table_count(&tx, "replication_schedule_attempts") != 0
+                {
+                    tx.execute_batch(
+                        "SAVEPOINT unexpected_new_phase;
+                         UPDATE replication_schedule_attempts SET evaluation=1;",
+                    )?;
+                    assert!(matches!(check(), Err(StorageError::Corrupt)));
+                    tx.execute_batch(
+                        "ROLLBACK TO unexpected_new_phase; RELEASE unexpected_new_phase",
+                    )?;
                     check()?;
                 }
                 for version in [
