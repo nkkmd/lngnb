@@ -1157,6 +1157,32 @@ fn check_relist_table_definitions(
     if objects != existing_tables || triggers {
         return Err(StorageError::UnsupportedFormat);
     }
+    if detached {
+        // 表名を別の名前にしたindex・trigger・viewも拒否する。暗黙の
+        // UNIQUE/PRIMARY KEY indexは照合済みの表定義から生成される。
+        // 外部キーはSQLの表記でなくSQLiteが解釈した参照先で調べる。
+        // 許容する三組の列・動作は上の完全な表定義との一致で保証する。
+        let dependent: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                 WHERE type IN ('index','trigger','view') AND sql IS NOT NULL
+                   AND (lower(tbl_name) GLOB 'restore_relist_*'
+                        OR instr(lower(sql),'restore_relist_')>0))
+             OR EXISTS(SELECT 1 FROM main.sqlite_schema s
+                 JOIN pragma_foreign_key_list(s.name, 'main') f
+                 WHERE s.type='table' AND lower(f.[table]) GLOB 'restore_relist_*'
+                   AND NOT ((s.name='restore_relist_candidates'
+                             AND lower(f.[table])='restore_relist_listing_evidence')
+                         OR (s.name='restore_relist_page_evidence'
+                             AND lower(f.[table])='restore_relist_progress_evidence')
+                         OR (s.name='restore_relist_resolution'
+                             AND lower(f.[table])='restore_relist_candidates')))",
+            [],
+            |row| row.get(0),
+        )?;
+        if dependent {
+            return Err(StorageError::UnsupportedFormat);
+        }
+    }
     Ok(())
 }
 
