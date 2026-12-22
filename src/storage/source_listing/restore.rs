@@ -1384,7 +1384,9 @@ fn check_reviewed_relist_evidence_with_layout(
         // 異なり、これらはnamespace更新によって除去されない。
         let active = match (normal_layout, table) {
             (true, "restore_relist_listing_evidence") => Some("replication_listings"),
-            (true, "restore_relist_observation_evidence") => Some("replication_listing_observations"),
+            (true, "restore_relist_observation_evidence") => {
+                Some("replication_listing_observations")
+            }
             _ => None,
         };
         let (expected_query, actual_query) = if let Some(active) = active {
@@ -1450,7 +1452,10 @@ fn check_early_listing_upgrade(conn: &Connection) -> Result<()> {
         [],
         |row| row.get(0),
     )?;
-    let original = SCHEMA.trim().trim_end_matches(';').replace("3200000", "320000");
+    let original = SCHEMA
+        .trim()
+        .trim_end_matches(';')
+        .replace("3200000", "320000");
     if definition != original {
         return Err(StorageError::UnsupportedFormat);
     }
@@ -1479,7 +1484,8 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
     deadline: Instant,
 ) -> Result<()> {
     let version = source_registry::schema_version(tx)?;
-    if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
+    if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+        .contains(&version)
         || state(tx)? != StartupState::NeedsReview
     {
         return Err(StorageError::UnsupportedFormat);
@@ -1566,7 +1572,8 @@ pub(in crate::storage) fn check_relist_normal_layout(
     deadline: Instant,
 ) -> Result<()> {
     let version = source_registry::schema_version(original)?;
-    if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
+    if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+        .contains(&version)
         || source_registry::schema_version(conn)? != RELIST_HISTORY_SCHEMA_VERSION
         || state(conn)? != StartupState::NeedsReview
     {
