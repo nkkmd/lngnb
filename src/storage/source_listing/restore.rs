@@ -1426,9 +1426,7 @@ fn check_reviewed_relist_evidence_with_layout(
                     "{candidates} {retained} WHERE p.{key} NOT IN ({discarded})
                      UNION ALL {select} ORDER BY {order}"
                 ),
-                format!(
-                    "SELECT * FROM main.{table} UNION ALL {retained} ORDER BY {order}"
-                ),
+                format!("SELECT * FROM main.{table} UNION ALL {retained} ORDER BY {order}"),
             )
         } else if let Some(active) = active {
             // 元schema未導入の定期段階列は保全側と同じNULLへ射影する。
