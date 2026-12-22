@@ -287,7 +287,7 @@ pub(super) fn check_reviewed(
     })
 }
 
-fn check_saved_restrictions(
+pub(super) fn check_saved_restrictions(
     conn: &Connection,
     limits: Limits,
     deadline: Instant,

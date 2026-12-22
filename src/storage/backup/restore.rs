@@ -422,6 +422,7 @@ fn trial_detached_relist_review_transition(
                 }
                 check_reviewed_relist_identity(&tx, &original, backup.deadline)?;
                 disclosures::check_reviewed(&tx, &original, backup.deadline)?;
+                check_reviewed_relist_inheritance(&tx, &original, backup.deadline)?;
                 recheck_original_database(backup)?;
                 check_time(backup.deadline)
             })();
@@ -758,6 +759,7 @@ fn compare_original_relist_ledgers(
     for (table, evidence) in [
         ("storage_state", None),
         ("history", None),
+        ("restored_publication_history", None),
         ("disclosure_generations", None),
         ("disclosure_history", None),
         ("retired_disclosure_generations", None),
@@ -969,6 +971,122 @@ fn check_reviewed_relist_identity(
             let mut records = limits.scan_records;
             let mut bytes = limits.scan_bytes;
             compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)
+        })
+    })
+}
+
+// 新namespaceの継承対象を移行処理の戻り値から取得せず、元バックアップの
+// 保存設定・監査から再選択する。旧リンクは全行を保持し、追加は新世代だけとする。
+fn check_reviewed_relist_inheritance(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let mut expected = checked_hold_generations(original, deadline)?;
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(original, budget, || {
+        let (_, policies) = disclosures::check_saved_restrictions(original, limits, deadline)?;
+        expected.extend(policies);
+        if let Some((_, generation)) = admin_config::load_with_generation(original)? {
+            expected.push(generation);
+        }
+        let sources = source_registry::checked_generations(original, deadline)?;
+        expected.extend_from_slice(&sources);
+        expected.extend(source_listing::checked_schedule_generations(
+            original, &sources, deadline,
+        )?);
+        expected.extend(
+            source_listing::checked_public_observations(original, &sources, deadline)?.generations,
+        );
+        let old_generation: i64 = original.query_row(
+            "SELECT generation FROM storage_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let generation = old_generation.checked_add(1).ok_or(StorageError::Corrupt)?;
+        expected.sort_unstable();
+        if expected.windows(2).any(|pair| pair[0] == pair[1])
+            || expected.iter().any(|value| *value < 0 || *value >= generation)
+        {
+            return Err(StorageError::Corrupt);
+        }
+        let mut records = limits.scan_records;
+        let mut bytes = limits.scan_bytes;
+        records = records
+            .checked_sub(expected.len() as u64)
+            .ok_or(StorageError::BudgetExceeded)?;
+        bytes = bytes
+            .checked_sub((expected.len() as u64).saturating_mul(16))
+            .ok_or(StorageError::BudgetExceeded)?;
+
+        sql_inspection::run(conn, budget, || {
+            let actual_generation: i64 = conn.query_row(
+                "SELECT generation FROM storage_state WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?;
+            if generation != actual_generation {
+                return Err(StorageError::Corrupt);
+            }
+            let definition = |db: &Connection| -> Result<Option<String>> {
+                Ok(db
+                    .query_row(
+                        "SELECT sql FROM main.sqlite_schema
+                         WHERE type='table' AND name='restored_publication_history'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?)
+            };
+            let old = definition(original)?;
+            let new = definition(conn)?;
+            if new.is_some() != (old.is_some() || !expected.is_empty())
+                || (old.is_some() && old != new)
+            {
+                return Err(StorageError::Corrupt);
+            }
+            if new.is_none() {
+                return Ok(());
+            }
+            let mut previous = conn.prepare(&format!(
+                "SELECT * FROM restored_publication_history
+                 WHERE restore_generation<>{generation} ORDER BY policy_generation,restore_generation"
+            ))?;
+            if old.is_some() {
+                let mut saved = original.prepare(
+                    "SELECT * FROM restored_publication_history
+                     ORDER BY policy_generation,restore_generation",
+                )?;
+                compare_relist_rows(
+                    &mut saved,
+                    &mut previous,
+                    &mut records,
+                    &mut bytes,
+                    deadline,
+                )?;
+            } else if previous.exists([])? {
+                return Err(StorageError::Corrupt);
+            }
+            let mut statement = conn.prepare(
+                "SELECT policy_generation FROM restored_publication_history
+                 WHERE restore_generation=?1 ORDER BY policy_generation",
+            )?;
+            let mut rows = statement.query([generation])?;
+            for policy in expected {
+                check_time(deadline)?;
+                let row = rows.next()?.ok_or(StorageError::Corrupt)?;
+                if row.get::<_, i64>(0)? != policy {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+            if rows.next()?.is_some() {
+                return Err(StorageError::Corrupt);
+            }
+            check_time(deadline)
         })
     })
 }
@@ -6372,6 +6490,110 @@ mod tests {
         .copy_all_and_complete(TIMEOUT)
         .unwrap();
         (path, id)
+    }
+
+    #[test]
+    fn restore_relist_review_requires_no_unneeded_inheritance_table() {
+        let temp = Temp::new();
+        let (source, _) = completed_backup(&temp);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        let original = open_readonly_database(&source);
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        let check =
+            || check_reviewed_relist_inheritance(&conn, &original, Instant::now() + TIMEOUT);
+        check().unwrap();
+        assert!(
+            conn.prepare("SELECT 1 FROM restored_publication_history")
+                .is_err()
+        );
+        conn.execute_batch(
+            "CREATE TABLE restored_publication_history (
+                policy_generation INTEGER NOT NULL REFERENCES history(generation),
+                restore_generation INTEGER NOT NULL REFERENCES history(generation),
+                CHECK(policy_generation<restore_generation),
+                PRIMARY KEY(policy_generation,restore_generation)
+             ) STRICT, WITHOUT ROWID;",
+        )
+        .unwrap();
+        assert!(matches!(check(), Err(StorageError::Corrupt)));
+    }
+
+    #[test]
+    fn restore_relist_review_rechecks_old_and_new_inheritance_links() {
+        let temp = Temp::new();
+        let (source, _) = backup_with_publication(&temp, true);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = open_readonly_database(&source);
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        check_reviewed_relist_inheritance(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+        assert_eq!(table_count(&conn, "restored_publication_history"), 2);
+
+        // 既に継承済みの設定を再度引き継ぐ。元リンクと新リンクを区別する。
+        let snapshot_path = temp.root.join("second-source.sqlite");
+        conn.execute("VACUUM INTO ?1", [snapshot_path.to_str().unwrap()])
+            .unwrap();
+        let second_original =
+            Connection::open_with_flags(snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let tx = conn.transaction().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        prepare_restore_review_in_transaction(
+            &tx,
+            deadline,
+            TEST_BACKUP_TIME,
+            None,
+            None::<fn(u64) -> Result<()>>,
+        )
+        .unwrap()
+        .unwrap();
+        let check = || check_reviewed_relist_inheritance(&tx, &second_original, deadline);
+        check().unwrap();
+        assert_eq!(table_count(&tx, "restored_publication_history"), 4);
+        for change in [
+            "DROP TRIGGER restored_publication_history_no_delete;
+             DELETE FROM restored_publication_history
+             WHERE restore_generation=(SELECT generation FROM storage_state)",
+            "DROP TRIGGER restored_publication_history_no_delete;
+             DELETE FROM restored_publication_history
+             WHERE restore_generation<>(SELECT generation FROM storage_state)",
+            "INSERT INTO restored_publication_history
+             SELECT generation-1,generation FROM storage_state",
+            "DROP TRIGGER restored_publication_history_no_update;
+             UPDATE restored_publication_history
+             SET policy_generation=(SELECT generation-1 FROM storage_state)
+             WHERE restore_generation=(SELECT generation FROM storage_state)
+               AND policy_generation=(SELECT min(policy_generation) FROM restored_publication_history)",
+            "INSERT INTO restored_publication_history
+             SELECT h.generation,s.generation-1 FROM history h,storage_state s
+             WHERE h.generation<s.generation-1 AND NOT EXISTS(
+                 SELECT 1 FROM restored_publication_history p
+                 WHERE p.policy_generation=h.generation)
+             ORDER BY h.generation LIMIT 1",
+            "DROP TABLE restored_publication_history",
+        ] {
+            tx.execute_batch("SAVEPOINT changed_inheritance_review")
+                .unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch(
+                "ROLLBACK TO changed_inheritance_review; RELEASE changed_inheritance_review",
+            )
+            .unwrap();
+            check().unwrap();
+        }
+        tx.rollback().unwrap();
+        check_reviewed_relist_inheritance(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
