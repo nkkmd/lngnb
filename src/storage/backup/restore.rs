@@ -2658,6 +2658,26 @@ mod tests {
                         )?;
                     }
                 }
+                if version == SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+                    for change in [
+                        "CREATE INDEX extra_index ON restore_relist_listing_evidence(observed_at)",
+                        "CREATE VIEW extra_view AS SELECT * FROM \"RESTORE_RELIST_CANDIDATES\"",
+                        "CREATE TRIGGER extra_trigger AFTER INSERT ON replication_listings
+                         BEGIN DELETE FROM restore_relist_observation_evidence; END;",
+                        "CREATE TABLE extra_child (progress INTEGER
+                         REFERENCES \"RESTORE_RELIST_PROGRESS_EVIDENCE\"(id) ON DELETE CASCADE)",
+                    ] {
+                        tx.execute_batch("SAVEPOINT extra_relist_dependency")?;
+                        tx.execute_batch(change)?;
+                        assert!(matches!(
+                            source_listing::prepare_relist_normal_layout(&tx, &report, backup.deadline),
+                            Err(StorageError::UnsupportedFormat)
+                        ));
+                        tx.execute_batch(
+                            "ROLLBACK TO extra_relist_dependency; RELEASE extra_relist_dependency",
+                        )?;
+                    }
+                }
                 source_listing::prepare_relist_normal_layout(&tx, &report, backup.deadline)?;
                 check_reviewed_relist_identity(&tx, &original, backup.deadline)?;
                 let check = || {
@@ -2861,6 +2881,16 @@ mod tests {
                     "DROP TABLE restore_relist_resolution",
                     "CREATE TRIGGER unknown_resolution BEFORE UPDATE ON restore_relist_resolution
                      BEGIN SELECT RAISE(ABORT,'unknown_resolution'); END;",
+                    "CREATE INDEX extra_resolution_index ON restore_relist_resolution(resolved_at)",
+                    "CREATE VIEW extra_resolution_view AS SELECT * FROM restore_relist_resolution",
+                    "CREATE TRIGGER extra_resolution_trigger AFTER INSERT ON replication_listings
+                     BEGIN DELETE FROM restore_relist_resolution; END;",
+                    "CREATE TABLE extra_resolution_child (
+                         source_generation INTEGER,profile TEXT,knowledge BLOB,genesis BLOB,
+                         scope TEXT,mode TEXT,
+                         FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
+                         REFERENCES restore_relist_resolution(source_generation,profile,knowledge,genesis,scope,mode)
+                     )",
                 ] {
                     tx.execute_batch("SAVEPOINT unknown_layout")?;
                     tx.execute_batch(change)?;
