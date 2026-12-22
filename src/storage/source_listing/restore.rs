@@ -1380,13 +1380,39 @@ fn check_reviewed_relist_evidence_with_layout(
             .map(|index| index.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let expected_query = format!("{candidates} {select} ORDER BY {order}");
+        // 表再作成後も確定一覧・観測の正常範囲を失わない。期限切れ進捗と
+        // 異なり、これらはnamespace更新によって除去されない。
+        let active = match (normal_layout, table) {
+            (true, "restore_relist_listing_evidence") => Some("replication_listings"),
+            (true, "restore_relist_observation_evidence") => {
+                Some("replication_listing_observations")
+            }
+            _ => None,
+        };
+        let (expected_query, actual_query) = if let Some(active) = active {
+            (
+                format!("SELECT *,{version} FROM main.{active} ORDER BY {order}"),
+                format!(
+                    "SELECT * FROM main.{table}
+                     UNION ALL SELECT *,{version} FROM main.{active} ORDER BY {order}"
+                ),
+            )
+        } else {
+            (
+                format!("{candidates} {select} ORDER BY {order}"),
+                format!("SELECT * FROM main.{table} ORDER BY {order}"),
+            )
+        };
         let mut expected = original.prepare(&expected_query)?;
-        let mut actual = conn.prepare(&format!("SELECT * FROM main.{table} ORDER BY {order}"))?;
-        if actual.column_count() != columns {
+        let mut actual = conn.prepare(&actual_query)?;
+        if actual.column_count() != columns || expected.column_count() != columns {
             return Err(StorageError::Corrupt);
         }
-        let mut expected_rows = expected.query(rusqlite::params_from_iter(values.iter()))?;
+        let mut expected_rows = if active.is_some() {
+            expected.query([])?
+        } else {
+            expected.query(rusqlite::params_from_iter(values.iter()))?
+        };
         let mut actual_rows = actual.query([])?;
         loop {
             if Instant::now() >= deadline {
@@ -1418,7 +1444,39 @@ fn check_reviewed_relist_evidence_with_layout(
     Ok(())
 }
 
-// schema 44〜57の手動確認待ち試行領域だけを対象とする。
+// 41の通常移行は一覧表を再作成する。分離後もこの表を参照する
+// 外部キーや未知のtrigger/view/indexがあれば、DDLで書き換えず拒否する。
+fn check_early_listing_upgrade(conn: &Connection) -> Result<()> {
+    let definition: String = conn.query_row(
+        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='replication_listings'",
+        [],
+        |row| row.get(0),
+    )?;
+    let original = SCHEMA
+        .trim()
+        .trim_end_matches(';')
+        .replace("3200000", "320000");
+    if definition != original {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    let dependent: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema s
+             JOIN pragma_foreign_key_list(s.name) f
+             WHERE s.type='table' AND lower(f.[table])='replication_listings')
+         OR EXISTS(SELECT 1 FROM main.sqlite_schema
+             WHERE type IN ('trigger','view','index') AND sql IS NOT NULL
+             AND (lower(tbl_name)='replication_listings'
+                  OR instr(lower(sql),'replication_listings')>0))",
+        [],
+        |row| row.get(0),
+    )?;
+    if dependent {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    Ok(())
+}
+
+// schema 41〜57の手動確認待ち試行領域だけを対象とする。
 // 通常利用を許可する処理ではなく、呼出側が必ず巻き戻す。
 pub(in crate::storage) fn prepare_relist_normal_layout(
     tx: &Transaction<'_>,
@@ -1426,7 +1484,8 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
     deadline: Instant,
 ) -> Result<()> {
     let version = source_registry::schema_version(tx)?;
-    if !(PARENT_FRONTIER_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
+    if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+        .contains(&version)
         || state(tx)? != StartupState::NeedsReview
     {
         return Err(StorageError::UnsupportedFormat);
@@ -1435,7 +1494,11 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(tx, budget, || {
-        check_detached_relist_evidence(tx, version, report, deadline)
+        check_detached_relist_evidence(tx, version, report, deadline)?;
+        if version == COMPLETE_LISTING_SCHEMA_VERSION {
+            check_early_listing_upgrade(tx)?;
+        }
+        Ok(())
     })?;
     // 旧公開許可と監査は維持し、派生集計・未導入の定期設定は空のままとする。
     if version < SOURCE_SCHEDULE_SCHEMA_VERSION {
@@ -1509,7 +1572,8 @@ pub(in crate::storage) fn check_relist_normal_layout(
     deadline: Instant,
 ) -> Result<()> {
     let version = source_registry::schema_version(original)?;
-    if !(PARENT_FRONTIER_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
+    if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+        .contains(&version)
         || source_registry::schema_version(conn)? != RELIST_HISTORY_SCHEMA_VERSION
         || state(conn)? != StartupState::NeedsReview
     {

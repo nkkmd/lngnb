@@ -279,7 +279,7 @@ pub fn verify_detached_relist_review_transition(
     )
 }
 
-/// 元schema 44〜57に限り、新形式の保全範囲と再照合待ちの分離を試行する。
+/// 元schema 41〜57に限り、新形式の保全範囲と再照合待ちの分離を試行する。
 /// 成否によらず巻き戻し、通常起動・復元完了は許可しない。
 pub fn verify_detached_relist_normal_layout(
     source: &Path,
@@ -315,7 +315,7 @@ fn trial_detached_relist_review_transition(
         RELIST_DETACHED_VERSION,
         |conn, backup, target| {
             if normal_layout
-                && !(PARENT_FRONTIER_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+                && !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
                     .contains(&backup.verification.schema_version)
             {
                 return Err(StorageError::UnsupportedFormat);
@@ -329,10 +329,21 @@ fn trial_detached_relist_review_transition(
             } else {
                 0
             };
+            // 41の一覧表再作成分は通常移行の見積り（旧一覧bytesの3倍）を
+            // DB全体のサイズで上から見積もり、従来の確保量へ加える。
+            let rewrite = if normal_layout
+                && backup.verification.schema_version == COMPLETE_LISTING_SCHEMA_VERSION
+            {
+                size.saturating_mul(3)
+            } else {
+                0
+            };
             check_capacity(
                 target,
                 Limits::default(),
-                size.saturating_mul(2).saturating_add(additional),
+                size.saturating_mul(2)
+                    .saturating_add(additional)
+                    .saturating_add(rewrite),
             )?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.pragma_update(None, "user_version", backup.verification.schema_version)?;
@@ -2201,7 +2212,7 @@ mod tests {
     #[test]
     fn restore_relist_normal_layout_upgrades_derived_schemas() {
         // 元schemaを破棄用fixtureで再現し、公開観測の未導入と旧観測を区別する。
-        for version in RECORD_RETRY_SCHEMA_VERSION..=VALIDATION_COVERAGE_SCHEMA_VERSION {
+        for version in COMPLETE_LISTING_SCHEMA_VERSION..=VALIDATION_COVERAGE_SCHEMA_VERSION {
             let temp = Temp::new();
             let mut damage = String::from(
                 "INSERT INTO replication_listings
@@ -2240,10 +2251,28 @@ mod tests {
                     PARENT_FRONTIER_SCHEMA_VERSION,
                     "DROP TABLE replication_parent_frontier;",
                 ),
+                (
+                    RECORD_RETRY_SCHEMA_VERSION,
+                    "DROP TABLE replication_record_attempts;",
+                ),
+                (
+                    LISTING_PROGRESS_SCHEMA_VERSION,
+                    "DROP TABLE replication_listing_pages;
+                     DROP TABLE replication_listing_progress;",
+                ),
             ] {
                 if version < since {
                     damage.push_str(sql);
                 }
+            }
+            if version == COMPLETE_LISTING_SCHEMA_VERSION {
+                // PR #286の実schema 41は掲載ID上限が320000 bytes。
+                damage.push_str("ALTER TABLE replication_listings RENAME TO listing_fixture;");
+                damage.push_str(&source_listing::SCHEMA.replace("3200000", "320000"));
+                damage.push_str(
+                    "INSERT INTO replication_listings SELECT * FROM listing_fixture;
+                     DROP TABLE listing_fixture;",
+                );
             }
             damage.push_str(&format!("PRAGMA user_version={version};"));
             let source = backup_with_listing_damage(&temp, &damage);
@@ -2255,18 +2284,15 @@ mod tests {
             ));
             persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
-            let result =
-                verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT);
-            if version < PARENT_FRONTIER_SCHEMA_VERSION {
-                assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
-            } else {
-                result.unwrap();
-                if matches!(
-                    version,
-                    PARENT_FRONTIER_SCHEMA_VERSION | LISTING_OBSERVATION_SCHEMA_VERSION
-                ) {
-                    check_normal_layout_trial(&source, &destination);
-                }
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            if matches!(
+                version,
+                COMPLETE_LISTING_SCHEMA_VERSION
+                    | PARENT_FRONTIER_SCHEMA_VERSION
+                    | LISTING_OBSERVATION_SCHEMA_VERSION
+            ) {
+                check_normal_layout_trial(&source, &destination);
             }
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             let conn = open_readonly_database(&destination);
@@ -2315,6 +2341,28 @@ mod tests {
                     None::<fn(u64) -> Result<()>>,
                 )?
                 .ok_or(StorageError::Corrupt)?;
+                if version == COMPLETE_LISTING_SCHEMA_VERSION {
+                    for change in [
+                        "CREATE TABLE unexpected_listing_reference (
+                             source_generation INTEGER,profile TEXT,knowledge BLOB,genesis BLOB,
+                             scope TEXT,mode TEXT,
+                             FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
+                             REFERENCES replication_listings(source_generation,profile,knowledge,genesis,scope,mode)
+                         )",
+                        "CREATE TRIGGER unexpected_listing_trigger AFTER INSERT ON replication_listings
+                         BEGIN SELECT RAISE(ABORT,'unexpected'); END;",
+                    ] {
+                        tx.execute_batch("SAVEPOINT unexpected_listing_dependency")?;
+                        tx.execute_batch(change)?;
+                        assert!(matches!(
+                            source_listing::prepare_relist_normal_layout(&tx, &report, backup.deadline),
+                            Err(StorageError::UnsupportedFormat)
+                        ));
+                        tx.execute_batch(
+                            "ROLLBACK TO unexpected_listing_dependency; RELEASE unexpected_listing_dependency",
+                        )?;
+                    }
+                }
                 source_listing::prepare_relist_normal_layout(&tx, &report, backup.deadline)?;
                 let check = || {
                     source_listing::check_relist_normal_layout(
@@ -2352,10 +2400,31 @@ mod tests {
                             )
                         );
                         assert_eq!(table_count(&tx, "restore_relist_observation_evidence"), 1);
+                        tx.execute_batch(
+                            "SAVEPOINT changed_retained_observation;
+                             UPDATE replication_listing_observations
+                             SET last_attempt_at='2000-01-01T00:00:00.000Z'
+                             WHERE mode='with_payloads';",
+                        )?;
+                        assert!(matches!(check(), Err(StorageError::Corrupt)));
+                        tx.execute_batch(
+                            "ROLLBACK TO changed_retained_observation; RELEASE changed_retained_observation",
+                        )?;
+                        check()?;
                     } else {
                         assert_eq!(table_count(&tx, "replication_listing_observations"), 0);
                         assert_eq!(table_count(&tx, "restore_relist_observation_evidence"), 0);
                     }
+                    // 正常範囲の一覧だけの改変も独立照合で拒否する。
+                    tx.execute_batch(
+                        "SAVEPOINT changed_retained_listing;
+                         UPDATE replication_listings SET record_ids=zeroblob(32);",
+                    )?;
+                    assert!(matches!(check(), Err(StorageError::Corrupt)));
+                    tx.execute_batch(
+                        "ROLLBACK TO changed_retained_listing; RELEASE changed_retained_listing",
+                    )?;
+                    check()?;
                     tx.execute_batch(
                         "SAVEPOINT unexpected_public_source;
                          INSERT INTO replication_public_sources
