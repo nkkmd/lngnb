@@ -973,8 +973,7 @@ const RELIST_RESOLUTION_SCHEMA: &str = "CREATE TABLE restore_relist_resolution (
                 REFERENCES restore_relist_candidates(source_generation,profile,knowledge,genesis,scope,mode)
         ) STRICT";
 
-// 元の運用台帳からの射影を保存処理と移行前の再照合で共用する。
-fn relist_evidence_selects(version: i64) -> [(&'static str, i64, String); 7] {
+fn relist_schedule_projection(version: i64) -> String {
     let schedule_snapshot = if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
         "a.record_snapshot"
     } else {
@@ -995,6 +994,15 @@ fn relist_evidence_selects(version: i64) -> [(&'static str, i64, String); 7] {
     } else {
         "NULL"
     };
+    format!(
+        "a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
+         a.last_clock,a.next_attempt,a.outcome,{schedule_snapshot} AS record_snapshot,
+         {parent},{payload},{evaluation}"
+    )
+}
+
+// 元の運用台帳からの射影を保存処理と移行前後の再照合で共用する。
+fn relist_evidence_selects(version: i64) -> [(&'static str, i64, String); 7] {
     [
         (
             "restore_relist_listing_evidence",
@@ -1059,11 +1067,10 @@ fn relist_evidence_selects(version: i64) -> [(&'static str, i64, String); 7] {
             "restore_relist_schedule_evidence",
             SOURCE_ATTEMPT_SCHEMA_VERSION,
             format!(
-                "SELECT a.source_generation,a.profile,a.knowledge,a.genesis,a.scope,a.mode,
-                        a.last_clock,a.next_attempt,a.outcome,{schedule_snapshot} AS record_snapshot,
-                        {parent},{payload},{evaluation},c.original_schema_version
+                "SELECT {},c.original_schema_version
                  FROM replication_schedule_attempts a JOIN restore_relist_candidates c
                       USING(source_generation,profile,knowledge,genesis,scope,mode)",
+                relist_schedule_projection(version),
             ),
         ),
     ]
@@ -1380,21 +1387,32 @@ fn check_reviewed_relist_evidence_with_layout(
             .map(|index| index.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        // 表再作成後も確定一覧・観測の正常範囲を失わない。期限切れ進捗と
-        // 異なり、これらはnamespace更新によって除去されない。
+        // 期限切れの未完了ページと異なり、確定一覧・観測・親探索・取得
+        // 再試行・定期再開の正常範囲はnamespace更新で除去しない。
         let active = match (normal_layout, table) {
             (true, "restore_relist_listing_evidence") => Some("replication_listings"),
             (true, "restore_relist_observation_evidence") => {
                 Some("replication_listing_observations")
             }
+            (true, "restore_relist_frontier_evidence") => Some("replication_parent_frontier"),
+            (true, "restore_relist_attempt_evidence") => Some("replication_record_attempts"),
+            (true, "restore_relist_schedule_evidence") => Some("replication_schedule_attempts"),
             _ => None,
         };
         let (expected_query, actual_query) = if let Some(active) = active {
+            // 元schema未導入の定期段階列は保全側と同じNULLへ射影する。
+            // 運用台帳の新設列自体の初期値は別途検査する。
+            let projection = if active == "replication_schedule_attempts" {
+                relist_schedule_projection(version)
+            } else {
+                "*".to_owned()
+            };
+            let original_rows = format!("SELECT {projection},{version} FROM main.{active} a");
             (
-                format!("SELECT *,{version} FROM main.{active} ORDER BY {order}"),
+                format!("{original_rows} ORDER BY {order}"),
                 format!(
                     "SELECT * FROM main.{table}
-                     UNION ALL SELECT *,{version} FROM main.{active} ORDER BY {order}"
+                     UNION ALL {original_rows} ORDER BY {order}"
                 ),
             )
         } else {
@@ -1598,6 +1616,31 @@ pub(in crate::storage) fn check_relist_normal_layout(
             .exists([])?
     {
         return Err(StorageError::Corrupt);
+    }
+    for (since, predicate) in [
+        (
+            SOURCE_RECORD_PHASE_SCHEMA_VERSION,
+            "record_snapshot IS NOT NULL",
+        ),
+        (
+            SOURCE_PARENT_PHASE_SCHEMA_VERSION,
+            "parent_index IS NOT NULL OR parent_blocked<>0 OR parent_owned IS NOT NULL",
+        ),
+        (
+            SOURCE_PAYLOAD_PHASE_SCHEMA_VERSION,
+            "payload_index IS NOT NULL OR payload_blocked<>0 OR payload_attempts<>0",
+        ),
+        (SOURCE_EVALUATION_PHASE_SCHEMA_VERSION, "evaluation<>0"),
+    ] {
+        if version < since
+            && conn
+                .prepare(&format!(
+                    "SELECT 1 FROM replication_schedule_attempts WHERE {predicate} LIMIT 1"
+                ))?
+                .exists([])?
+        {
+            return Err(StorageError::Corrupt);
+        }
     }
     check_reviewed_relist_evidence_with_layout(conn, original, version, report, deadline, true)?;
     let invalid: bool = conn.query_row(
