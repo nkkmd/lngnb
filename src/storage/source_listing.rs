@@ -39,9 +39,9 @@ pub(super) use restore::{
     check_relist_normal_layout, check_relist_staging_evidence,
     check_relist_staging_evidence_prefix, check_reviewed_relist_evidence,
     checked_public_observations, checked_record_attempts, checked_restore_listings,
-    checked_schedule_attempts, detach_relist_ledgers, discard_restored_coverage,
-    discard_restored_progress, extend_restore_relist_evidence, prepare_relist_normal_layout,
-    stage_restore_relist_candidates,
+    checked_restore_listings_at, checked_schedule_attempts, detach_relist_ledgers,
+    discard_restored_coverage, discard_restored_progress, extend_restore_relist_evidence,
+    prepare_relist_normal_layout, stage_restore_relist_candidates,
 };
 pub(super) use retry::RETRY_SCHEMA;
 pub(super) use schedule::checked_schedule_generations;
@@ -1519,6 +1519,7 @@ mod tests {
                     selection,
                 }],
                 discard_progress: vec![1],
+                progress_checked_at: None,
             },
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             |_| Ok(()),
