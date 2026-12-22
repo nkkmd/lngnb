@@ -982,12 +982,13 @@ fn check_reviewed_relist_inheritance(
     original: &Connection,
     deadline: Instant,
 ) -> Result<()> {
-    let mut expected = checked_hold_generations(original, deadline)?;
     let now = Instant::now();
     let limits = Limits::default();
     let budget = limits
         .sql_inspection
         .within(now, deadline.saturating_duration_since(now));
+    let old = sql_inspection::run(original, budget, || publication_history::check_layout(original))?;
+    let mut expected = checked_hold_generations(original, deadline)?;
     sql_inspection::run(original, budget, || {
         let (_, policies) = disclosures::check_saved_restrictions(original, limits, deadline)?;
         expected.extend(policies);
@@ -1034,31 +1035,18 @@ fn check_reviewed_relist_inheritance(
             if generation != actual_generation {
                 return Err(StorageError::Corrupt);
             }
-            let definition = |db: &Connection| -> Result<Option<String>> {
-                Ok(db
-                    .query_row(
-                        "SELECT sql FROM main.sqlite_schema
-                         WHERE type='table' AND name='restored_publication_history'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .optional()?)
-            };
-            let old = definition(original)?;
-            let new = definition(conn)?;
-            if new.is_some() != (old.is_some() || !expected.is_empty())
-                || (old.is_some() && old != new)
-            {
+            let new = publication_history::check_layout(conn)?;
+            if new != (old || !expected.is_empty()) {
                 return Err(StorageError::Corrupt);
             }
-            if new.is_none() {
+            if !new {
                 return Ok(());
             }
             let mut previous = conn.prepare(&format!(
                 "SELECT * FROM restored_publication_history
                  WHERE restore_generation<>{generation} ORDER BY policy_generation,restore_generation"
             ))?;
-            if old.is_some() {
+            if old {
                 let mut saved = original.prepare(
                     "SELECT * FROM restored_publication_history
                      ORDER BY policy_generation,restore_generation",
@@ -1183,6 +1171,7 @@ fn prepare_restore_review_in_transaction(
     let sql_budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
     let old: String = sql_inspection::run(tx, sql_budget, || {
+        publication_history::check_layout(tx)?;
         // 復元元の追加triggerに、起動印や監査履歴の保存を任せない。
         let unexpected_trigger: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
@@ -6540,14 +6529,19 @@ mod tests {
                 .is_err()
         );
         conn.execute_batch(
-            "CREATE TABLE restored_publication_history (
-                policy_generation INTEGER NOT NULL REFERENCES history(generation),
-                restore_generation INTEGER NOT NULL REFERENCES history(generation),
-                CHECK(policy_generation<restore_generation),
-                PRIMARY KEY(policy_generation,restore_generation)
-             ) STRICT, WITHOUT ROWID;",
+            "CREATE VIEW extra_inheritance_view AS SELECT * FROM restored_publication_history",
         )
         .unwrap();
+        assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+        conn.execute_batch("DROP VIEW extra_inheritance_view").unwrap();
+        check().unwrap();
+        conn.execute_batch(publication_history::INHERITANCE_SCHEMA[0])
+            .unwrap();
+        assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+        for definition in &publication_history::INHERITANCE_SCHEMA[1..] {
+            conn.execute_batch(definition).unwrap();
+        }
+        // 構造が正しくても不要な表は認めない。
         assert!(matches!(check(), Err(StorageError::Corrupt)));
     }
 
@@ -6572,6 +6566,39 @@ mod tests {
             Connection::open_with_flags(snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let tx = conn.transaction().unwrap();
         let deadline = Instant::now() + TIMEOUT;
+        let layout_changes = [
+            "DROP TRIGGER restored_publication_history_no_update",
+            "DROP TRIGGER restored_publication_history_no_delete",
+            "ALTER TABLE restored_publication_history ADD COLUMN extra TEXT",
+            "DROP TRIGGER restored_publication_history_no_update;
+             CREATE TRIGGER restored_publication_history_no_update
+             BEFORE UPDATE ON restored_publication_history BEGIN SELECT 1; END;",
+            "CREATE INDEX extra_inheritance_index ON restored_publication_history(restore_generation)",
+            "CREATE VIEW extra_inheritance_view AS SELECT * FROM restored_publication_history",
+            "CREATE TRIGGER extra_inheritance_trigger AFTER INSERT ON records
+             BEGIN DELETE FROM restored_publication_history; END;",
+            "CREATE TABLE extra_inheritance_child (
+                 policy_generation INTEGER,restore_generation INTEGER,
+                 FOREIGN KEY(policy_generation,restore_generation)
+                 REFERENCES restored_publication_history(policy_generation,restore_generation)
+             )",
+        ];
+        for change in layout_changes {
+            tx.execute_batch("SAVEPOINT inheritance_layout").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(
+                prepare_restore_review_in_transaction(
+                    &tx,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    None,
+                    None::<fn(u64) -> Result<()>>,
+                ),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            tx.execute_batch("ROLLBACK TO inheritance_layout; RELEASE inheritance_layout")
+                .unwrap();
+        }
         prepare_restore_review_in_transaction(
             &tx,
             deadline,
@@ -6584,6 +6611,26 @@ mod tests {
         let check = || check_reviewed_relist_inheritance(&tx, &second_original, deadline);
         check().unwrap();
         assert_eq!(table_count(&tx, "restored_publication_history"), 4);
+        for change in layout_changes {
+            tx.execute_batch("SAVEPOINT inheritance_layout").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+            tx.execute_batch("ROLLBACK TO inheritance_layout; RELEASE inheritance_layout")
+                .unwrap();
+            check().unwrap();
+        }
+        for change in [
+            "UPDATE restored_publication_history SET policy_generation=policy_generation",
+            "DELETE FROM restored_publication_history",
+        ] {
+            let error = tx.execute_batch(change).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("immutable_restored_publication_history")
+            );
+            check().unwrap();
+        }
         for change in [
             "DROP TRIGGER restored_publication_history_no_delete;
              DELETE FROM restored_publication_history
@@ -6608,7 +6655,22 @@ mod tests {
         ] {
             tx.execute_batch("SAVEPOINT changed_inheritance_review")
                 .unwrap();
+            // 構造を戻してから行の独立照合を確認する。
+            let trigger_sql: Option<String> = change
+                .strip_prefix("DROP TRIGGER ")
+                .and_then(|rest| rest.split(';').next())
+                .map(|name| {
+                    tx.query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?1",
+                        [name],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+                });
             tx.execute_batch(change).unwrap();
+            if let Some(sql) = trigger_sql {
+                tx.execute_batch(&sql).unwrap();
+            }
             assert!(
                 !tx.prepare("PRAGMA foreign_key_check")
                     .unwrap()
