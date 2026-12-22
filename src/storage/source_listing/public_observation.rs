@@ -557,6 +557,7 @@ mod tests {
                     selection,
                 }],
                 discard_progress: Vec::new(),
+                progress_checked_at: None,
             },
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             |_| Ok(()),

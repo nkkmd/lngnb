@@ -357,6 +357,7 @@ fn trial_detached_relist_review_transition(
                     &tx,
                     backup.deadline,
                     &backup.verification.created_at,
+                    report.progress_checked_at.as_deref(),
                     None::<fn(u64) -> Result<()>>,
                 )?
                 .ok_or(StorageError::Corrupt)?;
@@ -933,6 +934,7 @@ fn mark_restore_for_review_with_capacity(
         &tx,
         deadline,
         backup_created_at,
+        None,
         Some(check_evidence_capacity),
     )?;
     tx.commit()?;
@@ -945,6 +947,7 @@ fn prepare_restore_review_in_transaction(
     tx: &Transaction<'_>,
     deadline: Instant,
     backup_created_at: &str,
+    progress_checked_at: Option<&str>,
     check_evidence_capacity: Option<impl FnOnce(u64) -> Result<()>>,
 ) -> Result<Option<RestoreReview>> {
     check_time(deadline)?;
@@ -1000,11 +1003,12 @@ fn prepare_restore_review_in_transaction(
     })?;
     policies.extend_from_slice(&public_observations.generations);
     let listings = sql_inspection::run(tx, sql_budget, || {
-        source_listing::checked_restore_listings(
+        source_listing::checked_restore_listings_at(
             tx,
             &source_generations,
             backup_created_at,
             deadline,
+            progress_checked_at,
         )
     })?;
     // 候補でも再試行行の範囲・理由・回数・時刻は検査できる。
@@ -2341,6 +2345,43 @@ mod tests {
         assert!(!destination.join("lock").exists());
     }
 
+    #[test]
+    fn restore_relist_normal_layout_preserves_only_reusable_partial_pages() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "INSERT INTO replication_listings
+             SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                    snapshot,expires_at,observed_at,record_ids FROM replication_listings;
+             UPDATE replication_listings SET record_ids=zeroblob(64) WHERE mode='metadata';
+             INSERT INTO replication_listing_progress
+             SELECT 3,source_generation,profile,knowledge,genesis,'untrusted',mode,
+                    snapshot,expires_at,started_at,page_size
+             FROM replication_listing_progress WHERE id=2;
+             INSERT INTO replication_listing_pages
+             SELECT 3,offset,cursor,ids FROM replication_listing_pages WHERE progress=2;
+             UPDATE replication_listing_progress SET expires_at='9999-01-01T00:00:00.000Z'
+             WHERE id=2;",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        check_normal_layout_trial(&source, &destination);
+        verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_readonly_database(&destination);
+        assert_eq!(table_count(&conn, "restore_relist_progress_evidence"), 1);
+        assert_eq!(table_count(&conn, "restore_relist_page_evidence"), 1);
+        assert_eq!(table_count(&conn, "replication_listing_progress"), 2);
+        assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
+    }
+
     fn check_normal_layout_trial(source: &Path, destination: &Path) {
         with_checked_relist_staging(
             source,
@@ -2365,6 +2406,7 @@ mod tests {
                     &tx,
                     backup.deadline,
                     &backup.verification.created_at,
+                    report.progress_checked_at.as_deref(),
                     None::<fn(u64) -> Result<()>>,
                 )?
                 .ok_or(StorageError::Corrupt)?;
@@ -2479,6 +2521,50 @@ mod tests {
                     assert!(matches!(check(), Err(StorageError::Corrupt)));
                     tx.execute_batch("ROLLBACK TO unexpected_schedule; RELEASE unexpected_schedule")?;
                     check()?;
+                }
+                if table_count(&tx, "replication_listing_progress") != 0 {
+                    // 正常な途中ページを削除・書換えしても復元成功としない。
+                    for change in [
+                        "DELETE FROM replication_listing_pages",
+                        "UPDATE replication_listing_progress SET page_size=
+                         CASE WHEN page_size=1 THEN 2 ELSE 1 END",
+                    ] {
+                        tx.execute_batch("SAVEPOINT changed_retained_progress")?;
+                        tx.execute_batch(change)?;
+                        assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+                        tx.execute_batch(
+                            "ROLLBACK TO changed_retained_progress; RELEASE changed_retained_progress",
+                        )?;
+                        check()?;
+                    }
+                    // 候補とは別の期限切れ進捗を元の値のまま戻しても拒否する。
+                    for id in &report.discard_progress {
+                        if tx
+                            .prepare("SELECT 1 FROM restore_relist_progress_evidence WHERE id=?1")?
+                            .exists([id])?
+                        {
+                            continue;
+                        }
+                        let values = original.query_row(
+                            "SELECT * FROM replication_listing_progress WHERE id=?1",
+                            [id],
+                            |row| {
+                                (0..11)
+                                    .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                                    .collect::<rusqlite::Result<Vec<_>>>()
+                            },
+                        )?;
+                        tx.execute_batch("SAVEPOINT resurrected_expired_progress")?;
+                        tx.execute(
+                            "INSERT INTO replication_listing_progress VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            rusqlite::params_from_iter(values.iter()),
+                        )?;
+                        assert!(matches!(check(), Err(StorageError::Corrupt)));
+                        tx.execute_batch(
+                            "ROLLBACK TO resurrected_expired_progress; RELEASE resurrected_expired_progress",
+                        )?;
+                        check()?;
+                    }
                 }
                 // 保全側だけでなく、正常範囲の取得台帳の欠損・改変も拒否する。
                 for (table, change) in [
@@ -2728,6 +2814,7 @@ mod tests {
                     &tx,
                     backup.deadline,
                     &backup.verification.created_at,
+                    report.progress_checked_at.as_deref(),
                     None::<fn(u64) -> Result<()>>,
                 )?
                 .ok_or(StorageError::Corrupt)?;

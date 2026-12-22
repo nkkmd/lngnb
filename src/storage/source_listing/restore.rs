@@ -837,6 +837,7 @@ pub(in crate::storage) struct UnconfirmedListing {
 pub(in crate::storage) struct CheckedRestoreListings {
     pub unconfirmed: Vec<UnconfirmedListing>,
     pub discard_progress: Vec<i64>,
+    pub progress_checked_at: Option<String>,
 }
 
 const RELIST_STAGING_SCHEMA: &str = "CREATE TABLE restore_relist_candidates (
@@ -1399,7 +1400,37 @@ fn check_reviewed_relist_evidence_with_layout(
             (true, "restore_relist_schedule_evidence") => Some("replication_schedule_attempts"),
             _ => None,
         };
-        let (expected_query, actual_query) = if let Some(active) = active {
+        let partial = match (normal_layout, table) {
+            (true, "restore_relist_progress_evidence") => Some((
+                "replication_listing_progress",
+                "id",
+                format!("p.*,{version}"),
+            )),
+            (true, "restore_relist_page_evidence") => {
+                Some(("replication_listing_pages", "progress", "p.*".to_owned()))
+            }
+            _ => None,
+        };
+        let (expected_query, actual_query) = if let Some((active, key, projection)) = &partial {
+            // 候補の旧行は全て保全し、正常範囲では元DBから独立に判定した
+            // 失効・再利用不能のIDだけを除く。部分ページも同じID集合を使う。
+            if report.progress_checked_at.is_none()
+                || report.discard_progress.len() > MAX_LISTINGS as usize
+            {
+                return Err(StorageError::Corrupt);
+            }
+            let discarded = vec!["?"; report.discard_progress.len()].join(",");
+            let retained = format!("SELECT {projection} FROM main.{active} p");
+            (
+                format!(
+                    "{candidates} {retained} WHERE p.{key} NOT IN ({discarded})
+                     UNION ALL {select} ORDER BY {order}"
+                ),
+                format!(
+                    "SELECT * FROM main.{table} UNION ALL {retained} ORDER BY {order}"
+                ),
+            )
+        } else if let Some(active) = active {
             // 元schema未導入の定期段階列は保全側と同じNULLへ射影する。
             // 運用台帳の新設列自体の初期値は別途検査する。
             let projection = if active == "replication_schedule_attempts" {
@@ -1426,10 +1457,22 @@ fn check_reviewed_relist_evidence_with_layout(
         if actual.column_count() != columns || expected.column_count() != columns {
             return Err(StorageError::Corrupt);
         }
+        let discarded: Vec<Value> = if partial.is_some() {
+            report
+                .discard_progress
+                .iter()
+                .copied()
+                .map(Value::Integer)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut expected_rows = if active.is_some() {
             expected.query([])?
         } else {
-            expected.query(rusqlite::params_from_iter(values.iter()))?
+            expected.query(rusqlite::params_from_iter(
+                values.iter().chain(discarded.iter()),
+            ))?
         };
         let mut actual_rows = actual.query([])?;
         loop {
@@ -2178,6 +2221,18 @@ pub(in crate::storage) fn checked_restore_listings(
     backup_created_at: &str,
     deadline: Instant,
 ) -> Result<CheckedRestoreListings> {
+    checked_restore_listings_at(conn, sources, backup_created_at, deadline, None)
+}
+
+// 移行試行では元バックアップと復元先の失効判定に同じ時点を用いる。
+// 再利用時の現在時刻による検査を置き換えるものではない。
+pub(in crate::storage) fn checked_restore_listings_at(
+    conn: &Connection,
+    sources: &[i64],
+    backup_created_at: &str,
+    deadline: Instant,
+    progress_checked_at: Option<&str>,
+) -> Result<CheckedRestoreListings> {
     let version = source_registry::schema_version(conn)?;
     let mut report = CheckedRestoreListings::default();
     if version < COMPLETE_LISTING_SCHEMA_VERSION {
@@ -2240,7 +2295,11 @@ pub(in crate::storage) fn checked_restore_listings(
     if version < LISTING_PROGRESS_SCHEMA_VERSION {
         return Ok(report);
     }
-    let now = clock(conn)?;
+    let now = match progress_checked_at {
+        Some(at) => at.to_owned(),
+        None => clock(conn)?,
+    };
+    report.progress_checked_at = Some(now.clone());
     let mut stmt = conn.prepare(
         "SELECT source_generation,profile,knowledge,genesis,scope,mode,id
          FROM replication_listing_progress ORDER BY id",
