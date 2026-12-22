@@ -420,6 +420,7 @@ fn trial_detached_relist_review_transition(
                         return Err(StorageError::Corrupt);
                     }
                 }
+                check_reviewed_relist_identity(&tx, &original, backup.deadline)?;
                 recheck_original_database(backup)?;
                 check_time(backup.deadline)
             })();
@@ -750,13 +751,12 @@ fn compare_original_relist_ledgers(
     deadline: Instant,
     detached: bool,
 ) -> Result<()> {
-    use rusqlite::types::ValueRef;
-
     let limits = Limits::default();
     let mut records = limits.scan_records;
     let mut bytes = limits.scan_bytes;
     for (table, evidence) in [
         ("storage_state", None),
+        ("history", None),
         ("replication_sources", None),
         (
             "replication_listings",
@@ -834,37 +834,138 @@ fn compare_original_relist_ledgers(
         let query = format!("{query} ORDER BY {order}");
         let mut left = original.prepare(&query)?;
         let mut right = staging.prepare(&format!("{right_query} ORDER BY {order}"))?;
-        if right.column_count() != columns {
-            return Err(StorageError::Corrupt);
-        }
-        let mut left_rows = left.query([])?;
-        let mut right_rows = right.query([])?;
-        loop {
-            check_time(deadline)?;
-            let (a, b) = match (left_rows.next()?, right_rows.next()?) {
-                (Some(a), Some(b)) => (a, b),
-                (None, None) => break,
-                _ => return Err(StorageError::Corrupt),
+        compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+    }
+    Ok(())
+}
+
+fn compare_relist_rows(
+    left: &mut rusqlite::Statement<'_>,
+    right: &mut rusqlite::Statement<'_>,
+    records: &mut u64,
+    bytes: &mut u64,
+    deadline: Instant,
+) -> Result<()> {
+    use rusqlite::types::ValueRef;
+
+    let columns = left.column_count();
+    if right.column_count() != columns {
+        return Err(StorageError::Corrupt);
+    }
+    let mut left_rows = left.query([])?;
+    let mut right_rows = right.query([])?;
+    loop {
+        check_time(deadline)?;
+        let (a, b) = match (left_rows.next()?, right_rows.next()?) {
+            (Some(a), Some(b)) => (a, b),
+            (None, None) => break,
+            _ => return Err(StorageError::Corrupt),
+        };
+        *records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        for index in 0..columns {
+            let a = a.get_ref(index)?;
+            let b = b.get_ref(index)?;
+            let length = match a {
+                ValueRef::Null => 0,
+                ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+                ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
             };
-            records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
-            for index in 0..columns {
-                let a = a.get_ref(index)?;
-                let b = b.get_ref(index)?;
-                let length = match a {
-                    ValueRef::Null => 0,
-                    ValueRef::Integer(_) | ValueRef::Real(_) => 8,
-                    ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
-                };
-                bytes = bytes
-                    .checked_sub(length)
-                    .ok_or(StorageError::BudgetExceeded)?;
-                if a != b {
-                    return Err(StorageError::Corrupt);
-                }
+            *bytes = bytes
+                .checked_sub(length)
+                .ok_or(StorageError::BudgetExceeded)?;
+            if a != b {
+                return Err(StorageError::Corrupt);
             }
         }
     }
     Ok(())
+}
+
+// 新しい内部namespaceと手動確認待ちの記録を、移行処理の戻り値ではなく
+// 元バックアップと照合する。新しい乱数や監査時刻の真正性を証明するものではない。
+fn check_reviewed_relist_identity(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            for table in ["storage_state", "history"] {
+                let definition = |db: &Connection| -> Result<String> {
+                    Ok(db.query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1",
+                        [table],
+                        |row| row.get(0),
+                    )?)
+                };
+                if definition(conn)? != definition(original)? {
+                    return Err(StorageError::UnsupportedFormat);
+                }
+            }
+            let identity = |db: &Connection| -> Result<([u8; 32], i64, String, String)> {
+                Ok(db.query_row(
+                    "SELECT namespace,generation,state,implementation FROM storage_state
+                     WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?)
+            };
+            let (old_namespace, old_generation, old_state, implementation) = identity(original)?;
+            let (namespace, generation, state, restored_implementation) = identity(conn)?;
+            if namespace == old_namespace
+                || old_generation.checked_add(1) != Some(generation)
+                || state != "running"
+                || implementation != restored_implementation
+                || conn.query_row("SELECT count(*) FROM storage_state", [], |row| {
+                    row.get::<_, u64>(0)
+                })? != 1
+                || conn.query_row(
+                    "SELECT count(*) FROM history WHERE generation=?1",
+                    [generation],
+                    |row| row.get::<_, u64>(0),
+                )? != 1
+                || original
+                    .prepare("SELECT 1 FROM history WHERE namespace=?1 OR generation>=?2")?
+                    .exists(params![namespace, generation])?
+            {
+                return Err(StorageError::Corrupt);
+            }
+
+            // 新世代は正しい手動確認待ちの監査一件だけ。過去の全行は別途比較する。
+            let entry: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT actor,at FROM history
+                     WHERE generation=?1 AND namespace=?2 AND target IS NULL
+                     AND old_state=?3 AND new_state='running'
+                     AND reason='restore_pending_review' AND rules='lngnb-validation-1'
+                     AND length(actor) BETWEEN 5 AND 14 AND length(at)=24",
+                    params![generation, namespace, old_state],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let (actor, at) = entry.ok_or(StorageError::Corrupt)?;
+            if !actor
+                .strip_prefix("uid:")
+                .and_then(|uid| uid.parse::<u32>().ok())
+                .is_some_and(|uid| format!("uid:{uid}") == actor)
+                || !crate::replication::listing::valid_expiry(&at)
+            {
+                return Err(StorageError::Corrupt);
+            }
+            let mut left = original.prepare("SELECT * FROM history ORDER BY generation")?;
+            let mut right = conn.prepare(&format!(
+                "SELECT * FROM history WHERE generation<>{generation} ORDER BY generation"
+            ))?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)
+        })
+    })
 }
 
 fn sync_restore_target(target: &OwnedFd, destination: &Path, deadline: Instant) -> Result<()> {
@@ -2433,6 +2534,7 @@ mod tests {
                     }
                 }
                 source_listing::prepare_relist_normal_layout(&tx, &report, backup.deadline)?;
+                check_reviewed_relist_identity(&tx, &original, backup.deadline)?;
                 let check = || {
                     source_listing::check_relist_normal_layout(
                         &tx,
@@ -2810,6 +2912,16 @@ mod tests {
                 let version = backup.verification.schema_version;
                 let tx = conn.transaction().unwrap();
                 tx.pragma_update(None, "user_version", version).unwrap();
+                tx.execute_batch(
+                    "SAVEPOINT changed_old_history;
+                     UPDATE history SET actor=actor||':changed'
+                     WHERE generation=(SELECT min(generation) FROM history);",
+                )?;
+                assert!(matches!(
+                    compare_original_relist_ledgers(&original, &tx, backup.deadline, true),
+                    Err(StorageError::Corrupt)
+                ));
+                tx.execute_batch("ROLLBACK TO changed_old_history; RELEASE changed_old_history")?;
                 prepare_restore_review_in_transaction(
                     &tx,
                     backup.deadline,
@@ -2819,6 +2931,39 @@ mod tests {
                 )?
                 .ok_or(StorageError::Corrupt)?;
                 assert_ne!(stored_identity(&tx), before);
+                let check_identity =
+                    || check_reviewed_relist_identity(&tx, &original, backup.deadline);
+                check_identity()?;
+                // 新世代の監査が形式上正常でも、元の履歴と一致しなければ拒否する。
+                for change in [
+                    "UPDATE history SET actor=actor||':changed'
+                     WHERE generation=(SELECT min(generation) FROM history)",
+                    "UPDATE history SET reason='changed'
+                     WHERE generation=(SELECT generation FROM storage_state)",
+                    "UPDATE history SET actor='uid:0001'
+                     WHERE generation=(SELECT generation FROM storage_state)",
+                    "UPDATE history SET at='2000-99-01T00:00:00.000Z'
+                     WHERE generation=(SELECT generation FROM storage_state)",
+                    "UPDATE storage_state SET state='clean'",
+                    "UPDATE storage_state SET implementation='changed'",
+                    "UPDATE storage_state SET generation=generation+1",
+                    "UPDATE storage_state SET namespace=(
+                         SELECT namespace FROM history ORDER BY generation LIMIT 1)",
+                    "INSERT INTO history
+                     SELECT generation+1,namespace,target,old_state,new_state,actor,reason,rules,at
+                     FROM history WHERE generation=(SELECT generation FROM storage_state)",
+                ] {
+                    tx.execute_batch("SAVEPOINT changed_review_identity")?;
+                    tx.execute_batch(change)?;
+                    assert!(
+                        matches!(check_identity(), Err(StorageError::Corrupt)),
+                        "{change}"
+                    );
+                    tx.execute_batch(
+                        "ROLLBACK TO changed_review_identity; RELEASE changed_review_identity",
+                    )?;
+                    check_identity()?;
+                }
                 // 候補外の期限切れ進捗は復元処理で除去されても、旧保全は一致する。
                 assert_eq!(table_count(&tx, "replication_listing_progress"), 0);
                 assert_eq!(table_count(&tx, "restore_relist_progress_evidence"), 1);
