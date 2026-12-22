@@ -2931,9 +2931,8 @@ mod tests {
                 )?
                 .ok_or(StorageError::Corrupt)?;
                 assert_ne!(stored_identity(&tx), before);
-                let check_identity = || {
-                    check_reviewed_relist_identity(&tx, &original, backup.deadline)
-                };
+                let check_identity =
+                    || check_reviewed_relist_identity(&tx, &original, backup.deadline);
                 check_identity()?;
                 // 新世代の監査が形式上正常でも、元の履歴と一致しなければ拒否する。
                 for change in [
@@ -2956,7 +2955,10 @@ mod tests {
                 ] {
                     tx.execute_batch("SAVEPOINT changed_review_identity")?;
                     tx.execute_batch(change)?;
-                    assert!(matches!(check_identity(), Err(StorageError::Corrupt)), "{change}");
+                    assert!(
+                        matches!(check_identity(), Err(StorageError::Corrupt)),
+                        "{change}"
+                    );
                     tx.execute_batch(
                         "ROLLBACK TO changed_review_identity; RELEASE changed_review_identity",
                     )?;
