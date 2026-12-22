@@ -20,6 +20,7 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<(usize,
         .sql_inspection
         .within(now, deadline.saturating_duration_since(now));
     let (scopes, policies) = sql_inspection::run(tx, budget, || {
+        check_archive_layout(tx, false)?;
         let (mut remaining_bytes, policies) = check_saved_restrictions(tx, limits, deadline)?;
         let mut statement = tx.prepare(
             "SELECT knowledge_id,scope_genesis,namespace FROM disclosure_generations
@@ -50,7 +51,8 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<(usize,
         Ok((scopes, policies))
     })?;
     tx.execute_batch(TABLE)?;
-    create_archive(tx)?;
+    tx.execute_batch(ARCHIVE_SCHEMA)?;
+    sql_inspection::run(tx, budget, || check_archive_layout(tx, true))?;
     for (knowledge, scope, source_namespace) in &scopes {
         check_time(deadline)?;
         let mut namespace = [0u8; 32];
@@ -70,8 +72,7 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<(usize,
     Ok((scopes.len(), policies))
 }
 
-fn create_archive(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch("
+const ARCHIVE_SCHEMA: &str = "
         CREATE TABLE IF NOT EXISTS retired_disclosure_generations (
             namespace BLOB PRIMARY KEY NOT NULL CHECK(length(namespace)=32),
             knowledge_id BLOB NOT NULL CHECK(length(knowledge_id)=32),
@@ -98,7 +99,70 @@ fn create_archive(tx: &Transaction<'_>) -> Result<()> {
         BEFORE UPDATE ON retired_disclosure_generations BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;
         CREATE TRIGGER IF NOT EXISTS retired_disclosure_generations_no_delete
         BEFORE DELETE ON retired_disclosure_generations BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;
-    ")?;
+    ";
+
+// IF NOT EXISTSで旧形式の欠損を暗黙に補修しない。SQLiteが保存する
+// DDL（IF NOT EXISTSと文末のセミコロンを除く）を共通の作成DDLから得る。
+fn check_archive_layout(conn: &Connection, required: bool) -> Result<()> {
+    let count: usize = conn.query_row(
+        "SELECT count(*) FROM main.sqlite_schema WHERE lower(name) GLOB 'retired_disclosure_*'",
+        [],
+        |row| row.get(0),
+    )?;
+    if count != 6 && (required || count != 0) {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    if count != 0 {
+        let entries = ARCHIVE_SCHEMA.split("\n        CREATE ").skip(1);
+        if entries.clone().count() != count {
+            return Err(StorageError::Corrupt);
+        }
+        for entry in entries {
+            let definition = format!(
+                "CREATE {}",
+                entry
+                    .trim()
+                    .trim_end_matches(';')
+                    .replacen(" IF NOT EXISTS", "", 1)
+            );
+            let mut words = definition.split_whitespace().skip(1);
+            let kind = words
+                .next()
+                .ok_or(StorageError::Corrupt)?
+                .to_ascii_lowercase();
+            let name = words.next().ok_or(StorageError::Corrupt)?;
+            let saved: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE type=?1 AND name=?2",
+                    params![kind, name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if saved.as_deref() != Some(definition.as_str()) {
+                return Err(StorageError::UnsupportedFormat);
+            }
+        }
+    }
+    let dependent: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+             WHERE type IN ('index','trigger','view') AND sql IS NOT NULL
+               AND (lower(tbl_name) GLOB 'retired_disclosure_*'
+                    OR instr(lower(sql),'retired_disclosure_')>0)
+               AND name NOT IN ('retired_disclosure_history_no_update',
+                                'retired_disclosure_history_no_delete',
+                                'retired_disclosure_generations_no_update',
+                                'retired_disclosure_generations_no_delete'))
+         OR EXISTS(SELECT 1 FROM main.sqlite_schema s
+             JOIN pragma_foreign_key_list(s.name, 'main') f
+             WHERE s.type='table' AND lower(f.[table]) GLOB 'retired_disclosure_*'
+               AND NOT (s.name='retired_disclosure_history'
+                        AND lower(f.[table])='retired_disclosure_generations'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if dependent {
+        return Err(StorageError::UnsupportedFormat);
+    }
     Ok(())
 }
 
@@ -197,6 +261,8 @@ pub(super) fn check_reviewed(
         .within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(conn, budget, || {
         sql_inspection::run(original, budget, || {
+            check_archive_layout(original, false)?;
+            check_archive_layout(conn, true)?;
             let definition = |db: &Connection, table: &str| -> Result<Option<String>> {
                 Ok(db
                     .query_row(

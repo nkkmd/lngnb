@@ -6650,11 +6650,54 @@ mod tests {
             Connection::open_with_flags(snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let tx = conn.transaction().unwrap();
         let deadline = Instant::now() + TIMEOUT;
+        let layout_changes = [
+            "DROP TRIGGER retired_disclosure_history_no_update",
+            "DROP TRIGGER retired_disclosure_generations_no_delete",
+            "ALTER TABLE retired_disclosure_history ADD COLUMN extra TEXT",
+            "DROP TRIGGER retired_disclosure_history_no_delete;
+             CREATE TRIGGER retired_disclosure_history_no_delete
+             BEFORE DELETE ON retired_disclosure_history BEGIN SELECT 1; END;",
+            "CREATE INDEX extra_archive_index ON retired_disclosure_generations(generation)",
+            "CREATE VIEW extra_archive_view AS SELECT * FROM retired_disclosure_history",
+            "CREATE TRIGGER extra_archive_trigger AFTER INSERT ON records
+             BEGIN DELETE FROM retired_disclosure_history; END;",
+            "CREATE TABLE extra_archive_child (
+                 namespace BLOB REFERENCES retired_disclosure_generations(namespace)
+             )",
+        ];
+        for change in layout_changes {
+            tx.execute_batch("SAVEPOINT archive_layout").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(
+                disclosures::prepare(&tx, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            tx.execute_batch("ROLLBACK TO archive_layout; RELEASE archive_layout")
+                .unwrap();
+        }
         let (scopes, _) = disclosures::prepare(&tx, deadline).unwrap();
         disclosures::apply(&tx, scopes, deadline).unwrap();
         let check = || disclosures::check_reviewed(&tx, &second_original, deadline);
+        for change in layout_changes {
+            tx.execute_batch("SAVEPOINT archive_layout").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+            tx.execute_batch("ROLLBACK TO archive_layout; RELEASE archive_layout")
+                .unwrap();
+            check().unwrap();
+        }
         check().unwrap();
         assert_eq!(table_count(&tx, "retired_disclosure_generations"), 4);
+        for change in [
+            "UPDATE retired_disclosure_generations SET generation=generation",
+            "DELETE FROM retired_disclosure_generations",
+            "UPDATE retired_disclosure_history SET rules=rules",
+            "DELETE FROM retired_disclosure_history",
+        ] {
+            let error = tx.execute_batch(change).unwrap_err();
+            assert!(error.to_string().contains("immutable_disclosure_history"));
+            check().unwrap();
+        }
         for change in [
             "UPDATE disclosure_generations SET generation=2",
             "UPDATE disclosure_generations SET namespace=(
@@ -6675,7 +6718,23 @@ mod tests {
         ] {
             tx.execute_batch("SAVEPOINT changed_disclosure_review")
                 .unwrap();
+            // 行の検査は不変triggerを復元してから行い、構造検査だけで
+            // 拒否されたことを行の照合成功と取り違えない。
+            let trigger_sql: Option<String> = change
+                .strip_prefix("DROP TRIGGER ")
+                .and_then(|rest| rest.split(';').next())
+                .map(|name| {
+                    tx.query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?1",
+                        [name],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+                });
             tx.execute_batch(change).unwrap();
+            if let Some(sql) = trigger_sql {
+                tx.execute_batch(&sql).unwrap();
+            }
             assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
             tx.execute_batch(
                 "ROLLBACK TO changed_disclosure_review; RELEASE changed_disclosure_review",
