@@ -183,6 +183,110 @@ pub(super) fn apply(tx: &Transaction<'_>, scopes: usize, deadline: Instant) -> R
     check_time(deadline)
 }
 
+// 元バックアップの現系列と退役系列を合算し、更新後の退役台帳と
+// 全行・全列で独立に照合する。新系列は元の範囲だけを非開示で開始する。
+pub(super) fn check_reviewed(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let definition = |db: &Connection, table: &str| -> Result<Option<String>> {
+                Ok(db
+                    .query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1",
+                        [table],
+                        |row| row.get(0),
+                    )
+                    .optional()?)
+            };
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            let mut compare = |left: &str, right: &str| -> Result<()> {
+                compare_relist_rows(
+                    &mut original.prepare(left)?,
+                    &mut conn.prepare(right)?,
+                    &mut records,
+                    &mut bytes,
+                    deadline,
+                )
+            };
+            let mut old_archive = None;
+            for (table, archive, columns, order) in [
+                (
+                    "disclosure_generations",
+                    "retired_disclosure_generations",
+                    "namespace,knowledge_id,scope_genesis,generation",
+                    "1,2,3,4",
+                ),
+                (
+                    "disclosure_history",
+                    "retired_disclosure_history",
+                    "namespace,generation,record_id,genesis,visible,payload,reason,rules",
+                    "1,2,3,4,5,6,7,8",
+                ),
+            ] {
+                check_time(deadline)?;
+                let current = definition(original, table)?;
+                let retired = definition(original, archive)?;
+                let new_retired = definition(conn, archive)?;
+                if current.is_none()
+                    || definition(conn, table)? != current
+                    || new_retired.is_none()
+                    || (retired.is_some() && retired != new_retired)
+                    || old_archive.is_some_and(|present| present != retired.is_some())
+                {
+                    return Err(StorageError::UnsupportedFormat);
+                }
+                old_archive = Some(retired.is_some());
+                let mut expected = format!("SELECT {columns} FROM main.{table}");
+                if retired.is_some() {
+                    expected.push_str(&format!(" UNION ALL SELECT {columns} FROM main.{archive}"));
+                }
+                compare(
+                    &format!("{expected} ORDER BY {order}"),
+                    &format!("SELECT {columns} FROM main.{archive} ORDER BY {order}"),
+                )?;
+            }
+            compare(
+                "SELECT knowledge_id,scope_genesis FROM disclosure_generations ORDER BY 1,2",
+                "SELECT knowledge_id,scope_genesis FROM disclosure_generations ORDER BY 1,2",
+            )?;
+            // 退役台帳は元系列との全件一致を確認済みなので、新namespaceとの
+            // 交差を拒否すれば、元の現系列・既退役系列のどちらも再利用できない。
+            let invalid: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM disclosure_generations g
+                          WHERE generation<>1 OR typeof(namespace)<>'blob' OR length(namespace)<>32
+                             OR EXISTS(SELECT 1 FROM retired_disclosure_generations r
+                                       WHERE r.namespace=g.namespace))
+                     OR EXISTS(SELECT namespace FROM disclosure_generations
+                               GROUP BY namespace HAVING count(*)<>1)
+                     OR EXISTS(SELECT 1 FROM disclosure_history)
+                     OR EXISTS(SELECT 1 FROM metadata_search_index)
+                     OR EXISTS(SELECT 1 FROM disclosure_heads)
+                     OR EXISTS(SELECT 1 FROM disclosure_records
+                               WHERE visible_scope IS NOT NULL OR visible_payload IS NOT NULL
+                                  OR visible_reason IS NOT NULL)
+                     OR (SELECT count(*) FROM evaluation_state WHERE singleton=1 AND dirty=1)<>1
+                     OR EXISTS(SELECT 1 FROM main.sqlite_schema
+                               WHERE name='restore_disclosure_namespaces')",
+                [],
+                |row| row.get(0),
+            )?;
+            if invalid {
+                return Err(StorageError::Corrupt);
+            }
+            check_time(deadline)
+        })
+    })
+}
+
 fn check_saved_restrictions(
     conn: &Connection,
     limits: Limits,
