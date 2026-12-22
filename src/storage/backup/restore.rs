@@ -421,6 +421,7 @@ fn trial_detached_relist_review_transition(
                     }
                 }
                 check_reviewed_relist_identity(&tx, &original, backup.deadline)?;
+                disclosures::check_reviewed(&tx, &original, backup.deadline)?;
                 recheck_original_database(backup)?;
                 check_time(backup.deadline)
             })();
@@ -757,6 +758,10 @@ fn compare_original_relist_ledgers(
     for (table, evidence) in [
         ("storage_state", None),
         ("history", None),
+        ("disclosure_generations", None),
+        ("disclosure_history", None),
+        ("retired_disclosure_generations", None),
+        ("retired_disclosure_history", None),
         ("replication_sources", None),
         (
             "replication_listings",
@@ -6367,6 +6372,67 @@ mod tests {
         .copy_all_and_complete(TIMEOUT)
         .unwrap();
         (path, id)
+    }
+
+    #[test]
+    fn restore_relist_review_rechecks_current_and_already_retired_disclosures() {
+        let temp = Temp::new();
+        let (source, _) = backup_with_publication(&temp, true);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = open_readonly_database(&source);
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        disclosures::check_reviewed(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+        assert_eq!(table_count(&conn, "retired_disclosure_generations"), 2);
+        assert!(table_count(&conn, "retired_disclosure_history") > 0);
+
+        // 次の更新では、既退役行と今回退役する現系列の両方を比較する。
+        let snapshot_path = temp.root.join("second-source.sqlite");
+        conn.execute("VACUUM INTO ?1", [snapshot_path.to_str().unwrap()])
+            .unwrap();
+        let second_original =
+            Connection::open_with_flags(snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let tx = conn.transaction().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let (scopes, _) = disclosures::prepare(&tx, deadline).unwrap();
+        disclosures::apply(&tx, scopes, deadline).unwrap();
+        let check = || disclosures::check_reviewed(&tx, &second_original, deadline);
+        check().unwrap();
+        assert_eq!(table_count(&tx, "retired_disclosure_generations"), 4);
+        for change in [
+            "UPDATE disclosure_generations SET generation=2",
+            "UPDATE disclosure_generations SET namespace=(
+                 SELECT namespace FROM retired_disclosure_generations LIMIT 1)
+             WHERE scope_genesis=X''",
+            "UPDATE disclosure_generations SET knowledge_id=zeroblob(32)
+             WHERE scope_genesis=X''",
+            "DELETE FROM disclosure_generations WHERE scope_genesis=X''",
+            "DROP TRIGGER retired_disclosure_history_no_update;
+             UPDATE retired_disclosure_history SET rules='changed'",
+            "DROP TRIGGER retired_disclosure_history_no_delete;
+             DELETE FROM retired_disclosure_history WHERE visible=0",
+            "DROP TRIGGER retired_disclosure_generations_no_update;
+             UPDATE retired_disclosure_generations SET generation=generation+1",
+            "INSERT INTO retired_disclosure_generations
+             VALUES(zeroblob(32),zeroblob(32),X'',1)",
+            "UPDATE evaluation_state SET dirty=0",
+        ] {
+            tx.execute_batch("SAVEPOINT changed_disclosure_review")
+                .unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch(
+                "ROLLBACK TO changed_disclosure_review; RELEASE changed_disclosure_review",
+            )
+            .unwrap();
+            check().unwrap();
+        }
+        tx.rollback().unwrap();
+        disclosures::check_reviewed(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
