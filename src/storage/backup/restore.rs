@@ -1010,7 +1010,9 @@ fn check_reviewed_relist_inheritance(
         let generation = old_generation.checked_add(1).ok_or(StorageError::Corrupt)?;
         expected.sort_unstable();
         if expected.windows(2).any(|pair| pair[0] == pair[1])
-            || expected.iter().any(|value| *value < 0 || *value >= generation)
+            || expected
+                .iter()
+                .any(|value| *value < 0 || *value >= generation)
         {
             return Err(StorageError::Corrupt);
         }
