@@ -987,7 +987,9 @@ fn check_reviewed_relist_inheritance(
     let budget = limits
         .sql_inspection
         .within(now, deadline.saturating_duration_since(now));
-    let old = sql_inspection::run(original, budget, || publication_history::check_layout(original))?;
+    let old = sql_inspection::run(original, budget, || {
+        publication_history::check_layout(original)
+    })?;
     let mut expected = checked_hold_generations(original, deadline)?;
     sql_inspection::run(original, budget, || {
         let (_, policies) = disclosures::check_saved_restrictions(original, limits, deadline)?;
@@ -6533,7 +6535,8 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
-        conn.execute_batch("DROP VIEW extra_inheritance_view").unwrap();
+        conn.execute_batch("DROP VIEW extra_inheritance_view")
+            .unwrap();
         check().unwrap();
         conn.execute_batch(publication_history::INHERITANCE_SCHEMA[0])
             .unwrap();
