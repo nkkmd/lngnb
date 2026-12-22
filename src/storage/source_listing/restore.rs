@@ -1418,7 +1418,7 @@ fn check_reviewed_relist_evidence_with_layout(
     Ok(())
 }
 
-// schema 52〜57の手動確認待ち試行領域だけを対象とする。
+// schema 49〜57の手動確認待ち試行領域だけを対象とする。
 // 通常利用を許可する処理ではなく、呼出側が必ず巻き戻す。
 pub(in crate::storage) fn prepare_relist_normal_layout(
     tx: &Transaction<'_>,
@@ -1426,7 +1426,7 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
     deadline: Instant,
 ) -> Result<()> {
     let version = source_registry::schema_version(tx)?;
-    if !(SOURCE_SCHEDULE_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
+    if !(SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
         || state(tx)? != StartupState::NeedsReview
     {
         return Err(StorageError::UnsupportedFormat);
@@ -1437,13 +1437,43 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
     sql_inspection::run(tx, budget, || {
         check_detached_relist_evidence(tx, version, report, deadline)
     })?;
-    if version < SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+    // 旧公開許可と監査は維持し、派生集計・未導入の定期設定は空のままとする。
+    if version < SOURCE_SCHEDULE_SCHEMA_VERSION {
+        let (sources, before) = sql_inspection::run(tx, budget, || {
+            let sources = source_registry::checked_generations(tx, deadline)?;
+            let before = checked_public_observations(tx, &sources, deadline)?;
+            Ok((sources, before))
+        })?;
+        schedule::prepare_schedule_schema(tx, version)?;
+        let now = Instant::now();
+        let budget =
+            SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+        sql_inspection::run(tx, budget, || {
+            check_operational_schema(tx, SOURCE_SCHEDULE_SCHEMA_VERSION)?;
+            check_detached_coverage_empty(tx, SOURCE_SCHEDULE_SCHEMA_VERSION, deadline)?;
+            let after = checked_public_observations(tx, &sources, deadline)?;
+            if before != after
+                || !checked_schedule_generations(tx, &sources, deadline)?.is_empty()
+                || tx
+                    .prepare("SELECT 1 FROM replication_schedules LIMIT 1")?
+                    .exists([])?
+            {
+                return Err(StorageError::Corrupt);
+            }
+            Ok(())
+        })?;
+    }
+    let phase_version = source_registry::schema_version(tx)?;
+    if phase_version < SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+        let now = Instant::now();
+        let budget =
+            SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
         let (sources, before) = sql_inspection::run(tx, budget, || {
             let sources = source_registry::checked_generations(tx, deadline)?;
             let before = checked_schedule_attempts(tx, &sources, &[], deadline)?;
             Ok((sources, before))
         })?;
-        schedule::prepare_schedule_phase_schema(tx, version)?;
+        schedule::prepare_schedule_phase_schema(tx, phase_version)?;
         let now = Instant::now();
         let budget =
             SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -1479,7 +1509,7 @@ pub(in crate::storage) fn check_relist_normal_layout(
     deadline: Instant,
 ) -> Result<()> {
     let version = source_registry::schema_version(original)?;
-    if !(SOURCE_SCHEDULE_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
+    if !(SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version)
         || source_registry::schema_version(conn)? != RELIST_HISTORY_SCHEMA_VERSION
         || state(conn)? != StartupState::NeedsReview
     {
@@ -1487,6 +1517,14 @@ pub(in crate::storage) fn check_relist_normal_layout(
     }
     source_registry::check_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
     check_operational_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
+    check_detached_coverage_empty(conn, RELIST_HISTORY_SCHEMA_VERSION, deadline)?;
+    if version < SOURCE_SCHEDULE_SCHEMA_VERSION
+        && conn
+            .prepare("SELECT 1 FROM replication_schedules LIMIT 1")?
+            .exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
     check_reviewed_relist_evidence_with_layout(conn, original, version, report, deadline, true)?;
     let invalid: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM restore_relist_resolution

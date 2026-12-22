@@ -55,10 +55,20 @@ pub use validation_coverage::ValidationCoverageProgress;
 
 // 復元fixtureでも通常の公開用集計のschema移行を使う。
 #[cfg(test)]
-pub(super) fn prepare_public_coverage_schema_for_test(conn: &mut Connection) -> Result<()> {
+pub(super) fn prepare_public_coverage_schema_for_test(
+    conn: &mut Connection,
+    target: i64,
+) -> Result<()> {
     let version = source_registry::schema_version(conn)?;
     let tx = conn.transaction()?;
-    public_observation::prepare_record_schema(&tx, version)?;
+    if target == PUBLIC_RECORD_SCHEMA_VERSION {
+        public_observation::prepare_record_schema(&tx, version)?;
+    } else if target == PUBLIC_PAYLOAD_SCHEMA_VERSION && version < target {
+        tx.execute_batch(public_observation::LARGE_PUBLIC_PAYLOAD_SCHEMA)?;
+        tx.pragma_update(None, "user_version", target)?;
+    } else if target != version {
+        return Err(StorageError::UnsupportedFormat);
+    }
     tx.commit()?;
     Ok(())
 }

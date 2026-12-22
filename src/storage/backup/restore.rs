@@ -279,7 +279,7 @@ pub fn verify_detached_relist_review_transition(
     )
 }
 
-/// 元schema 52〜57に限り、新形式の保全範囲と再照合待ちの分離を試行する。
+/// 元schema 49〜57に限り、新形式の保全範囲と再照合待ちの分離を試行する。
 /// 成否によらず巻き戻し、通常起動・復元完了は許可しない。
 pub fn verify_detached_relist_normal_layout(
     source: &Path,
@@ -315,7 +315,7 @@ fn trial_detached_relist_review_transition(
         RELIST_DETACHED_VERSION,
         |conn, backup, target| {
             if normal_layout
-                && !(SOURCE_SCHEDULE_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+                && !(SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
                     .contains(&backup.verification.schema_version)
             {
                 return Err(StorageError::UnsupportedFormat);
@@ -2116,6 +2116,104 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restore_relist_normal_layout_upgrades_public_coverage_schemas() {
+        use crate::replication::listing::{Mode, Scope, Selection};
+
+        for version in VALIDATION_COVERAGE_SCHEMA_VERSION..=PUBLIC_RECORD_SCHEMA_VERSION {
+            let temp = Temp::new();
+            let genesis = crate::storage::tests::fixture();
+            let (source, _, _) = backup_with_fetch_progress_and(&temp, |conn| {
+                if version < SCHEMA_VERSION {
+                    conn.execute_batch(
+                        "DROP TABLE replication_public_scopes;
+                         DROP TABLE replication_public_sources;",
+                    )
+                    .unwrap();
+                    conn.pragma_update(None, "user_version", version).unwrap();
+                } else {
+                    let selection = Selection {
+                        knowledge: Id {
+                            kind: Kind::Knowledge,
+                            bytes: genesis.identity().knowledge,
+                        },
+                        genesis: genesis.id(),
+                        scope: Scope::Public,
+                        mode: Mode::Metadata,
+                    };
+                    for (name, allowed) in [("first", true), ("second", true), ("second", false)] {
+                        assert_eq!(
+                            RecordStore::set_source_freshness_disclosure(
+                                &temp.data(),
+                                &SourceName::parse(name).unwrap(),
+                                selection,
+                                allowed,
+                            )
+                            .unwrap(),
+                            Some(true)
+                        );
+                    }
+                    if version == SCHEMA_VERSION {
+                        // 旧許可を詳細監査済みに変更しない。
+                        conn.execute_batch(
+                            "UPDATE history SET reason=substr(reason,1,instr(reason,':')-1)
+                             WHERE reason GLOB 'source_freshness_*'",
+                        )
+                        .unwrap();
+                    }
+                    source_listing::prepare_public_coverage_schema_for_test(conn, version).unwrap();
+                }
+                conn.execute_batch("UPDATE replication_listings SET record_ids=zeroblob(64)")
+                    .unwrap();
+            });
+            let original_bytes = stdfs::read(source.join(DB)).unwrap();
+            let destination = temp.root.join("restore");
+            assert!(matches!(
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::RestoreRelistPending)
+            ));
+            persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            let result =
+                verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT);
+            if version < SCHEMA_VERSION {
+                assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
+            } else {
+                result.unwrap();
+                if version == SCHEMA_VERSION {
+                    check_normal_layout_trial(&source, &destination);
+                }
+            }
+            verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let conn = open_readonly_database(&destination);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_DETACHED_VERSION
+            );
+            for table in [
+                "replication_schedules",
+                "replication_schedule_attempts",
+                "restore_relist_resolution",
+            ] {
+                assert!(
+                    !conn
+                        .prepare("SELECT 1 FROM sqlite_schema WHERE name=?1")
+                        .unwrap()
+                        .exists([table])
+                        .unwrap()
+                );
+            }
+            if version >= SCHEMA_VERSION {
+                let original = open_readonly_database(&source);
+                assert_eq!(public_source_scope(&conn), public_source_scope(&original));
+                assert_eq!(table_count(&conn, "replication_public_sources"), 2);
+                assert_eq!(table_count(&conn, "replication_public_scopes"), 1);
+            }
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+            assert!(!destination.join("lock").exists());
+        }
+    }
+
     fn check_normal_layout_trial(source: &Path, destination: &Path) {
         with_checked_relist_staging(
             source,
@@ -2134,11 +2232,8 @@ mod tests {
                 )?;
                 let before = stored_identity(conn);
                 let tx = conn.transaction()?;
-                tx.pragma_update(
-                    None,
-                    "user_version",
-                    SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
-                )?;
+                let version = backup.verification.schema_version;
+                tx.pragma_update(None, "user_version", version)?;
                 prepare_restore_review_in_transaction(
                     &tx,
                     backup.deadline,
@@ -2162,7 +2257,23 @@ mod tests {
                 );
                 assert_eq!(table_count(&tx, "restore_relist_resolution"), 1);
                 assert_eq!(table_count(&tx, "restore_relist_candidates"), 1);
-                assert_eq!(table_count(&tx, "restore_relist_schedule_evidence"), 1);
+                let has_schedule = version >= SOURCE_ATTEMPT_SCHEMA_VERSION;
+                assert_eq!(
+                    table_count(&tx, "restore_relist_schedule_evidence"),
+                    if has_schedule { 1 } else { 0 }
+                );
+                if version < SOURCE_SCHEDULE_SCHEMA_VERSION {
+                    tx.execute_batch(
+                        "SAVEPOINT unexpected_schedule;
+                         INSERT INTO replication_schedules
+                         SELECT source_generation,profile,knowledge,genesis,scope,mode,120,
+                                '2000-01-01T00:00:00.000Z'
+                         FROM restore_relist_candidates;",
+                    )?;
+                    assert!(matches!(check(), Err(StorageError::Corrupt)));
+                    tx.execute_batch("ROLLBACK TO unexpected_schedule; RELEASE unexpected_schedule")?;
+                    check()?;
+                }
                 for version in [
                     SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
                     RELIST_HISTORY_SCHEMA_VERSION,
@@ -2179,6 +2290,9 @@ mod tests {
                      SET resolved_snapshot=printf('%056d',1),resolved_at='2000-01-01T00:00:00.000Z'",
                     "UPDATE restore_relist_schedule_evidence SET next_attempt=next_attempt+1",
                 ] {
+                    if !has_schedule && change.contains("restore_relist_schedule_evidence") {
+                        continue;
+                    }
                     tx.execute_batch("SAVEPOINT damaged_layout")?;
                     tx.execute_batch(change)?;
                     assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
@@ -2247,10 +2361,7 @@ mod tests {
         verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         verify_detached_relist_review_transition(&source, &destination, 0, MAX_BYTES, TIMEOUT)
             .unwrap();
-        assert!(matches!(
-            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
-            Err(StorageError::UnsupportedFormat)
-        ));
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         {
             let conn = Connection::open(destination.join(DB)).unwrap();
             conn.execute_batch(
@@ -3557,7 +3668,8 @@ mod tests {
                  INSERT INTO replication_validation_coverage_evidence VALUES(1,zeroblob(32),0,'old stamp');",
             )
             .unwrap();
-            source_listing::prepare_public_coverage_schema_for_test(conn).unwrap();
+            source_listing::prepare_public_coverage_schema_for_test(conn, PUBLIC_RECORD_SCHEMA_VERSION)
+                .unwrap();
             conn.execute_batch(
                 "INSERT INTO replication_public_payload_steps
                  (id,source_generation,profile,knowledge,genesis,scope,mode,namespace,position,missing)
