@@ -977,7 +977,7 @@ pub use backup::{
     prepare_backup_restore_for_review, rebuild_backup_restore_for_review,
     upgrade_legacy_relist_staging, verify_backup, verify_detached_relist_normal_layout,
     verify_detached_relist_review_transition, verify_detached_relist_staging,
-    verify_relist_staging_detachment,
+    verify_relist_staging_detachment, verify_reviewed_relist_normal_layout,
 };
 pub mod admin_transport;
 pub mod management;
