@@ -84,19 +84,7 @@ pub(super) fn check_backup(
         &conn,
         SqlInspectionBudget::default().within(start, timeout),
         || {
-            let mut check = conn.prepare("PRAGMA integrity_check(1)")?;
-            let mut rows = check.query([])?;
-            if rows
-                .next()?
-                .map(|r| r.get::<_, String>(0))
-                .transpose()?
-                .as_deref()
-                != Some("ok")
-                || rows.next()?.is_some()
-                || conn.prepare("PRAGMA foreign_key_check")?.exists([])?
-            {
-                return Err(StorageError::Corrupt);
-            }
+            check_database_integrity(&conn)?;
             check_evidence_inventory(&conn)?;
             let (inventory, total_bytes) = inventory(&conn, budget, database_size, deadline)?;
             Ok((BackupMetadata::read(&conn)?, inventory, total_bytes))
@@ -175,6 +163,24 @@ pub(super) fn check_backup(
         total_bytes,
         deadline,
     })
+}
+
+// 読取り照合のSQL予算内で呼び出す。破損や外部キー違反は補修しない。
+pub(super) fn check_database_integrity(conn: &Connection) -> Result<()> {
+    let mut check = conn.prepare("PRAGMA integrity_check(1)")?;
+    let mut rows = check.query([])?;
+    if rows
+        .next()?
+        .map(|r| r.get::<_, String>(0))
+        .transpose()?
+        .as_deref()
+        != Some("ok")
+        || rows.next()?.is_some()
+        || conn.prepare("PRAGMA foreign_key_check")?.exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
 }
 
 fn check_root(root: &OwnedFd) -> Result<()> {

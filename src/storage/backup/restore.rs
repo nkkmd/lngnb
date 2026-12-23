@@ -300,6 +300,95 @@ pub fn verify_detached_relist_normal_layout(
     )
 }
 
+/// 新形式58として保存済みの領域を再openし、元バックアップと独立再照合する。
+/// 通常利用・復元完了の許可ではない。未確定形式や中断残存物を補修しない。
+pub fn verify_reviewed_relist_normal_layout(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<()> {
+    let backup = verify::check_backup(source, max_blobs, max_bytes, timeout)?;
+    let target = directory(destination)?;
+    check_separate_destination(&backup.root, &target)?;
+    check_area(&target)?;
+    fs::flock(&target, FlockOperation::NonBlockingLockExclusive)?;
+    check_reopened_relist_review(&target, destination, &backup)
+}
+
+// 呼出側が同じdirectory fdの排他保持を継続する。SQLiteのWAL読取りに
+// 必要な補助ファイルを扱うためRW接続とするが、論理書込みは禁止する。
+// 既存のWAL/SHM等は受け入れず、明示close後にも残存物を検査する。
+fn check_reopened_relist_review(
+    target: &OwnedFd,
+    destination: &Path,
+    backup: &CheckedBackup,
+) -> Result<()> {
+    check_time(backup.deadline)?;
+    check_restore_target_identity(target, destination)?;
+    check_files(target)?;
+    if blobs::entries(target, &mut 2)? != ["blobs", DB] {
+        return Err(StorageError::UnsafePath);
+    }
+    let database = blobs::checked_file(target, DB)?;
+    let before = fingerprint(&database.metadata()?);
+    let target_blobs = blobs::blob_directory(target, "blobs")?;
+    let blobs_before = fingerprint(&std::fs::metadata(anchored(&target_blobs, "."))?);
+    check_blob_inventory(&target_blobs, &backup.inventory, backup.deadline, false)?;
+    let mut conn = connection(target, false)?;
+    conn.pragma_update(None, "query_only", true)?;
+    configure_local(&conn)?;
+    if conn.pragma_query_value(None, "query_only", |row| row.get::<_, i64>(0))? != 1 {
+        return Err(StorageError::Corrupt);
+    }
+    check_reopened_relist_identity(target, destination, &database, &before)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let result = (|| {
+        if source_registry::schema_version(&tx)? != RELIST_HISTORY_SCHEMA_VERSION {
+            return Err(StorageError::UnsupportedFormat);
+        }
+        let now = Instant::now();
+        let budget = SqlInspectionBudget::default()
+            .within(now, backup.deadline.saturating_duration_since(now));
+        sql_inspection::run(&tx, budget, || verify::check_database_integrity(&tx))?;
+        let original = verify::open_database(&backup.database)?;
+        check_independent_relist_review_transition(&tx, backup, &original)?;
+        Ok(())
+    })();
+    tx.rollback()?;
+    conn.close()
+        .map_err(|(_, error)| StorageError::Sql(error))?;
+    check_reopened_relist_identity(target, destination, &database, &before)?;
+    check_files(target)?;
+    if blobs::entries(target, &mut 2)? != ["blobs", DB] {
+        return Err(StorageError::UnsafePath);
+    }
+    let present_blobs = blobs::blob_directory(target, "blobs")?;
+    if fingerprint(&std::fs::metadata(anchored(&present_blobs, "."))?) != blobs_before {
+        return Err(StorageError::UnsafePath);
+    }
+    result?;
+    check_time(backup.deadline)
+}
+
+// DBの検査対象を保持し、再open前後でパスや保存状態の変化を拒否する。
+// 非協調的な外部書込みや一時的に差し替えて戻す操作の完全な証明ではない。
+fn check_reopened_relist_identity(
+    target: &OwnedFd,
+    destination: &Path,
+    database: &File,
+    before: &str,
+) -> Result<()> {
+    check_restore_target_identity(target, destination)?;
+    if fingerprint(&database.metadata()?) != before
+        || fingerprint(&std::fs::symlink_metadata(anchored(target, DB))?) != before
+    {
+        return Err(StorageError::UnsafePath);
+    }
+    Ok(())
+}
+
 fn trial_detached_relist_review_transition(
     source: &Path,
     destination: &Path,
@@ -3163,6 +3252,110 @@ mod tests {
         assert_eq!(stored_identity(&conn), before);
         assert!(!destination.join("lock").exists());
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn restore_relist_reviewed_layout_reopens_for_independent_inspection() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+
+        // 破棄可能な試験領域だけで確定。製品の永続化経路はまだ接続しない。
+        with_checked_relist_staging(
+            &source,
+            &destination,
+            0,
+            MAX_BYTES,
+            TIMEOUT,
+            RELIST_DETACHED_VERSION,
+            |conn, backup, target| {
+                let original = verify::open_database(&backup.database)?;
+                let report = recheck_detached_relist(
+                    conn,
+                    &backup.verification,
+                    &original,
+                    backup.deadline,
+                )?;
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                prepare_checked_relist_review_transition(
+                    &tx,
+                    backup,
+                    &original,
+                    &report,
+                    true,
+                    || check_restore_target_identity(target, &destination),
+                )?;
+                tx.commit()?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        for _ in 0..2 {
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        }
+        let target = directory(&destination).unwrap();
+        assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+        fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .is_err()
+        );
+        fs::flock(&target, FlockOperation::Unlock).unwrap();
+        let mut leftover = create_file(&target, "database.sqlite-wal").unwrap();
+        leftover.write_all(b"preserve").unwrap();
+        drop(leftover);
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::UnsafePath | StorageError::BudgetExceeded)
+        ));
+        assert_eq!(
+            stdfs::read(destination.join("database.sqlite-wal"))
+                .unwrap()
+                .as_slice(),
+            b"preserve"
+        );
+        stdfs::remove_file(destination.join("database.sqlite-wal")).unwrap();
+
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute("DELETE FROM restore_relist_resolution", []).unwrap();
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
+
+        // 内容が同じでも、保持中のDBと異なるinodeへの置換は拒否する。
+        let held = blobs::checked_file(&target, DB).unwrap();
+        let before = fingerprint(&held.metadata().unwrap());
+        let replaced = temp.root.join("held.sqlite");
+        stdfs::rename(destination.join(DB), &replaced).unwrap();
+        stdfs::copy(&replaced, destination.join(DB)).unwrap();
+        assert!(matches!(
+            check_reopened_relist_identity(&target, &destination, &held, &before),
+            Err(StorageError::UnsafePath)
+        ));
     }
 
     #[test]
