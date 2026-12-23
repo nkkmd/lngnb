@@ -833,7 +833,7 @@ pub(in crate::storage) struct UnconfirmedListing {
     pub selection: Selection,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::storage) struct CheckedRestoreListings {
     pub unconfirmed: Vec<UnconfirmedListing>,
     pub discard_progress: Vec<i64>,
@@ -1009,6 +1009,22 @@ fn read_relist_review_clock(conn: &Connection, version: i64) -> Result<Option<St
         return Err(StorageError::Corrupt);
     }
     Ok(saved)
+}
+
+// 独立再検査では現在時刻に置き換えず、検査済みの保存時点だけを使う。
+pub(in crate::storage) fn checked_relist_review_clock(
+    conn: &Connection,
+    version: i64,
+) -> Result<Option<String>> {
+    if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+        .contains(&version)
+        || source_registry::schema_version(conn)? != RELIST_HISTORY_SCHEMA_VERSION
+        || state(conn)? != StartupState::NeedsReview
+    {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    check_relist_table_definitions(conn, 10, true)?;
+    read_relist_review_clock(conn, version)
 }
 
 fn relist_schedule_projection(version: i64) -> String {
