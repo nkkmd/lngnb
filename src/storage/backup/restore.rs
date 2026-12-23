@@ -3290,7 +3290,8 @@ mod tests {
                     &original,
                     backup.deadline,
                 )?;
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 prepare_checked_relist_review_transition(
                     &tx,
                     backup,
@@ -3334,7 +3335,8 @@ mod tests {
         stdfs::remove_file(destination.join("database.sqlite-wal")).unwrap();
 
         let conn = Connection::open(destination.join(DB)).unwrap();
-        conn.execute("DELETE FROM restore_relist_resolution", []).unwrap();
+        conn.execute("DELETE FROM restore_relist_resolution", [])
+            .unwrap();
         conn.close().unwrap();
         let damaged = stdfs::read(destination.join(DB)).unwrap();
         assert!(matches!(
