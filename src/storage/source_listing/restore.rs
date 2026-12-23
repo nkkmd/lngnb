@@ -974,6 +974,43 @@ const RELIST_RESOLUTION_SCHEMA: &str = "CREATE TABLE restore_relist_resolution (
                 REFERENCES restore_relist_candidates(source_generation,profile,knowledge,genesis,scope,mode)
         ) STRICT";
 
+// 初回の58への移行で使った失効判定時点。同期の成功時刻ではない。
+const RELIST_REVIEW_CLOCK_SCHEMA: &str = "CREATE TABLE restore_relist_review_clock (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            progress_checked_at TEXT CHECK(progress_checked_at IS NULL OR length(progress_checked_at)=24)
+        ) STRICT";
+
+fn check_relist_review_clock_value(version: i64, at: Option<&str>) -> Result<()> {
+    if (version >= LISTING_PROGRESS_SCHEMA_VERSION) != at.is_some()
+        || at.is_some_and(|value| !listing::valid_expiry(value))
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
+// 呼出側で表定義を照合した後に読む。欠損行はNULLの行と区別する。
+fn read_relist_review_clock(conn: &Connection, version: i64) -> Result<Option<String>> {
+    let saved: Option<Option<String>> = conn
+        .query_row(
+            "SELECT progress_checked_at FROM restore_relist_review_clock WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let saved = saved.ok_or(StorageError::Corrupt)?;
+    check_relist_review_clock_value(version, saved.as_deref())?;
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM restore_relist_review_clock",
+        [],
+        |row| row.get(0),
+    )?;
+    if count != 1 {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(saved)
+}
+
 fn relist_schedule_projection(version: i64) -> String {
     let schedule_snapshot = if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
         "a.record_snapshot"
@@ -1134,17 +1171,21 @@ fn check_relist_table_definitions(
         }
         tables += 1;
     }
-    if existing_tables == 9 {
-        let saved: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM main.sqlite_schema WHERE type='table'
-                 AND name='restore_relist_resolution'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if !detached || saved.as_deref() != Some(RELIST_RESOLUTION_SCHEMA) {
-            return Err(StorageError::UnsupportedFormat);
+    if existing_tables == 10 {
+        for (name, definition) in [
+            ("restore_relist_resolution", RELIST_RESOLUTION_SCHEMA),
+            ("restore_relist_review_clock", RELIST_REVIEW_CLOCK_SCHEMA),
+        ] {
+            let saved: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if !detached || saved.as_deref() != Some(definition) {
+                return Err(StorageError::UnsupportedFormat);
+            }
         }
     }
     let (objects, triggers): (usize, bool) = conn.query_row(
@@ -1255,7 +1296,7 @@ fn check_detached_relist_evidence_with_layout(
     deadline: Instant,
     normal_layout: bool,
 ) -> Result<()> {
-    check_relist_table_definitions(conn, if normal_layout { 9 } else { 8 }, true)?;
+    check_relist_table_definitions(conn, if normal_layout { 10 } else { 8 }, true)?;
     check_relist_candidate_rows(
         conn,
         version,
@@ -1634,6 +1675,15 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
             Ok(())
         })?;
     }
+    check_relist_review_clock_value(version, report.progress_checked_at.as_deref())?;
+    tx.execute_batch(RELIST_REVIEW_CLOCK_SCHEMA)?;
+    if tx.execute(
+        "INSERT INTO restore_relist_review_clock VALUES(1,?1)",
+        [report.progress_checked_at.as_deref()],
+    )? != 1
+    {
+        return Err(StorageError::Corrupt);
+    }
     tx.execute_batch(RELIST_RESOLUTION_SCHEMA)?;
     if tx.execute(
         "INSERT INTO restore_relist_resolution
@@ -1710,6 +1760,9 @@ pub(in crate::storage) fn check_relist_normal_layout(
         }
     }
     check_reviewed_relist_evidence_with_layout(conn, original, version, report, deadline, true)?;
+    if read_relist_review_clock(conn, version)? != report.progress_checked_at {
+        return Err(StorageError::Corrupt);
+    }
     let invalid: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM restore_relist_resolution
                         WHERE resolved_snapshot IS NOT NULL OR resolved_at IS NOT NULL)
