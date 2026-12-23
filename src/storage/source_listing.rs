@@ -123,7 +123,7 @@ pub(super) fn check_schema(conn: &Connection, version: i64) -> Result<()> {
                                'restore_relist_observation_evidence','restore_relist_progress_evidence',
                                'restore_relist_page_evidence','restore_relist_frontier_evidence',
                                'restore_relist_attempt_evidence','restore_relist_schedule_evidence',
-                               'restore_relist_resolution'))",
+                               'restore_relist_resolution','restore_relist_review_clock'))",
         [],
         |row| row.get(0),
     )?;

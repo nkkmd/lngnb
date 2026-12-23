@@ -328,7 +328,10 @@ fn trial_detached_relist_review_transition(
                 recheck_detached_relist(conn, &backup.verification, &original, backup.deadline)?;
             let size = blobs::checked_file(target, DB)?.metadata()?.len();
             let additional = if normal_layout {
-                (report.unconfirmed.len() as u64).saturating_mul(4096)
+                // 待機行とは別に、失効判定時点の単一行を保存する表の分も加える。
+                (report.unconfirmed.len() as u64)
+                    .saturating_add(1)
+                    .saturating_mul(4096)
             } else {
                 0
             };
@@ -2727,6 +2730,31 @@ mod tests {
                 );
                 assert_eq!(table_count(&tx, "restore_relist_resolution"), 1);
                 assert_eq!(table_count(&tx, "restore_relist_candidates"), 1);
+                assert_eq!(table_count(&tx, "restore_relist_review_clock"), 1);
+                let saved: Option<String> = tx.query_row(
+                    "SELECT progress_checked_at FROM restore_relist_review_clock WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(saved, report.progress_checked_at);
+                assert_eq!(saved.is_some(), version >= LISTING_PROGRESS_SCHEMA_VERSION);
+                // 更新処理の判定結果を使わず、保存時点を読み出して元DBを再分類する。
+                let sources = source_registry::checked_generations(&original, backup.deadline)?;
+                let replay = source_listing::checked_restore_listings_at(
+                    &original,
+                    &sources,
+                    &backup.verification.created_at,
+                    backup.deadline,
+                    saved.as_deref(),
+                )?;
+                assert_eq!(replay.unconfirmed, report.unconfirmed);
+                assert_eq!(replay.discard_progress, report.discard_progress);
+                source_listing::check_relist_normal_layout(
+                    &tx,
+                    &original,
+                    &replay,
+                    backup.deadline,
+                )?;
                 if version < SCHEMA_VERSION {
                     assert_eq!(table_count(&tx, "replication_public_sources"), 0);
                     assert_eq!(table_count(&tx, "replication_public_scopes"), 0);
@@ -2802,6 +2830,25 @@ mod tests {
                     check()?;
                 }
                 if table_count(&tx, "replication_listing_progress") != 0 {
+                    // 再検査を後日の時計でやり直すと分類が変わり得る。
+                    let later = source_listing::checked_restore_listings_at(
+                        &original,
+                        &sources,
+                        &backup.verification.created_at,
+                        backup.deadline,
+                        Some("9999-12-31T23:59:59.999Z"),
+                    )?;
+                    assert_ne!(later.discard_progress, replay.discard_progress);
+                    assert!(matches!(
+                        source_listing::check_relist_normal_layout(
+                            &tx,
+                            &original,
+                            &later,
+                            backup.deadline,
+                        ),
+                        Err(StorageError::Corrupt)
+                    ));
+                    check()?;
                     // 正常な途中ページを削除・書換えしても復元成功としない。
                     for change in [
                         "DELETE FROM replication_listing_pages",
@@ -2895,6 +2942,14 @@ mod tests {
                     ));
                 }
                 for change in [
+                    "DELETE FROM restore_relist_review_clock",
+                    "UPDATE restore_relist_review_clock SET progress_checked_at=
+                     CASE WHEN progress_checked_at IS NULL THEN '2000-01-01T00:00:00.000Z'
+                          ELSE NULL END",
+                    "UPDATE restore_relist_review_clock SET progress_checked_at=
+                     CASE WHEN progress_checked_at='2000-01-01T00:00:00.000Z'
+                          THEN '2001-01-01T00:00:00.000Z' ELSE '2000-01-01T00:00:00.000Z' END",
+                    "UPDATE restore_relist_review_clock SET progress_checked_at='2000-02-30T00:00:00.000Z'",
                     "DELETE FROM restore_relist_resolution",
                     "UPDATE restore_relist_resolution
                      SET resolved_snapshot=printf('%056d',1),resolved_at='2000-01-01T00:00:00.000Z'",
@@ -2910,6 +2965,13 @@ mod tests {
                     check()?;
                 }
                 for change in [
+                    "DROP TABLE restore_relist_review_clock",
+                    "CREATE INDEX extra_clock_index ON restore_relist_review_clock(progress_checked_at)",
+                    "CREATE VIEW extra_clock_view AS SELECT * FROM restore_relist_review_clock",
+                    "CREATE TRIGGER extra_clock_trigger AFTER INSERT ON replication_listings
+                     BEGIN DELETE FROM restore_relist_review_clock; END;",
+                    "CREATE TABLE extra_clock_child (id INTEGER
+                     REFERENCES restore_relist_review_clock(singleton))",
                     "DROP TABLE restore_relist_resolution",
                     "CREATE TRIGGER unknown_resolution BEFORE UPDATE ON restore_relist_resolution
                      BEGIN SELECT RAISE(ABORT,'unknown_resolution'); END;",
@@ -2932,6 +2994,11 @@ mod tests {
                 }
                 tx.rollback()?;
                 assert_eq!(stored_identity(conn), before);
+                assert!(
+                    !conn
+                        .prepare("SELECT 1 FROM sqlite_schema WHERE name='restore_relist_review_clock'")?
+                        .exists([])?
+                );
                 assert_eq!(
                     source_registry::schema_version(conn)?,
                     RELIST_DETACHED_VERSION
@@ -3114,7 +3181,10 @@ mod tests {
         );
         assert!(
             !conn
-                .prepare("SELECT 1 FROM sqlite_schema WHERE name='restore_relist_resolution'")
+                .prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE name IN
+                     ('restore_relist_resolution','restore_relist_review_clock')",
+                )
                 .unwrap()
                 .exists([])
                 .unwrap()
