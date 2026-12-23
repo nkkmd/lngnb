@@ -435,31 +435,55 @@ fn prepare_checked_relist_review_transition(
     })?;
     if normal_layout {
         source_listing::prepare_relist_normal_layout(tx, report, backup.deadline)?;
+        let independent = check_independent_relist_review_transition(tx, backup, original)?;
+        // 確定前は初回判定結果とも一致させる。確定後の独立検査には依存させない。
+        if &independent != report {
+            return Err(StorageError::Corrupt);
+        }
+    } else {
+        check_ready_relist_review_transition(tx, backup, original)?;
     }
-    check_ready_relist_review_transition(tx, backup, original, report, normal_layout)?;
     final_check()?;
     check_time(backup.deadline)
 }
 
-// 更新処理の戻り値に依存しない確定前の検査。将来の確定後の再openでも
-// 同じ行・構造条件を独立に検査できるよう書込みを含めない。
+// 新形式の保存時点を検査し、更新処理の戻り値も保存済み候補も使わず
+// 元バックアップから再分類する。呼出側は同じ検査対象を保持する。
+// この処理は書込み・確定・通常利用の許可を行わない。
+fn check_independent_relist_review_transition(
+    conn: &Connection,
+    backup: &CheckedBackup,
+    original: &Connection,
+) -> Result<source_listing::CheckedRestoreListings> {
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, backup.deadline.saturating_duration_since(now));
+    let saved = sql_inspection::run(conn, budget, || {
+        source_listing::checked_relist_review_clock(conn, backup.verification.schema_version)
+    })?;
+    let report = checked_original_relist_report(
+        original,
+        &backup.verification,
+        backup.deadline,
+        saved.as_deref(),
+    )?;
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, backup.deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            source_listing::check_relist_normal_layout(conn, original, &report, backup.deadline)
+        })
+    })?;
+    check_ready_relist_review_transition(conn, backup, original)?;
+    Ok(report)
+}
+
 fn check_ready_relist_review_transition(
     conn: &Connection,
     backup: &CheckedBackup,
     original: &Connection,
-    report: &source_listing::CheckedRestoreListings,
-    normal_layout: bool,
 ) -> Result<()> {
-    if normal_layout {
-        let now = Instant::now();
-        let budget = SqlInspectionBudget::default()
-            .within(now, backup.deadline.saturating_duration_since(now));
-        sql_inspection::run(conn, budget, || {
-            sql_inspection::run(original, budget, || {
-                source_listing::check_relist_normal_layout(conn, original, report, backup.deadline)
-            })
-        })?;
-    }
     if !matches!(
         check_format(conn, SqlInspectionBudget::default()),
         Err(StorageError::UnsupportedFormat)
@@ -738,6 +762,31 @@ fn recheck_detached_relist(
 ) -> Result<source_listing::CheckedRestoreListings> {
     check_time(deadline)?;
     let version = backup.schema_version;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if source_registry::schema_version(&tx)? != RELIST_DETACHED_VERSION {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    let report = checked_original_relist_report(original, backup, deadline, None)?;
+    tx.pragma_update(None, "user_version", version)?;
+    let result = audit_detached_relist(&tx, backup, original, &report, deadline);
+    tx.rollback()?;
+    if source_registry::schema_version(conn)? != RELIST_DETACHED_VERSION {
+        return Err(StorageError::Corrupt);
+    }
+    result?;
+    Ok(report)
+}
+
+// 初回の分類と新形式からの独立再検査で同じ元DB検査を使う。
+// 保存時点の有無は新形式側で確認し、初回だけ現在時刻を取得する。
+fn checked_original_relist_report(
+    original: &Connection,
+    backup: &BackupVerification,
+    deadline: Instant,
+    progress_checked_at: Option<&str>,
+) -> Result<source_listing::CheckedRestoreListings> {
+    check_time(deadline)?;
+    let version = backup.schema_version;
     if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
         .contains(&version)
         || !crate::replication::listing::valid_expiry(&backup.created_at)
@@ -745,25 +794,22 @@ fn recheck_detached_relist(
     {
         return Err(StorageError::UnsupportedFormat);
     }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if source_registry::schema_version(&tx)? != RELIST_DETACHED_VERSION {
-        return Err(StorageError::UnsupportedFormat);
-    }
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
     // 候補表から候補分類を推測せず、元バックアップの旧一覧から再分類する。
-    let report = sql_inspection::run(original, budget, || {
+    sql_inspection::run(original, budget, || {
         source_registry::check_schema(original, version)?;
         source_listing::check_operational_schema(original, version)?;
         let sources = source_registry::checked_generations(original, deadline)?;
         source_listing::checked_schedule_generations(original, &sources, deadline)?;
         source_listing::checked_public_observations(original, &sources, deadline)?;
-        let report = source_listing::checked_restore_listings(
+        let report = source_listing::checked_restore_listings_at(
             original,
             &sources,
             &backup.created_at,
             deadline,
+            progress_checked_at,
         )?;
         source_listing::checked_record_attempts(original, &sources, deadline)?;
         source_listing::checked_schedule_attempts(
@@ -773,15 +819,7 @@ fn recheck_detached_relist(
             deadline,
         )?;
         Ok(report)
-    })?;
-    tx.pragma_update(None, "user_version", version)?;
-    let result = audit_detached_relist(&tx, backup, original, &report, deadline);
-    tx.rollback()?;
-    if source_registry::schema_version(conn)? != RELIST_DETACHED_VERSION {
-        return Err(StorageError::Corrupt);
-    }
-    result?;
-    Ok(report)
+    })
 }
 
 // 追加する履歴の元台帳は、準備領域内の自己照合だけでなく、読取り専用の
@@ -2738,23 +2776,11 @@ mod tests {
                 )?;
                 assert_eq!(saved, report.progress_checked_at);
                 assert_eq!(saved.is_some(), version >= LISTING_PROGRESS_SCHEMA_VERSION);
-                // 更新処理の判定結果を使わず、保存時点を読み出して元DBを再分類する。
-                let sources = source_registry::checked_generations(&original, backup.deadline)?;
-                let replay = source_listing::checked_restore_listings_at(
-                    &original,
-                    &sources,
-                    &backup.verification.created_at,
-                    backup.deadline,
-                    saved.as_deref(),
-                )?;
-                assert_eq!(replay.unconfirmed, report.unconfirmed);
-                assert_eq!(replay.discard_progress, report.discard_progress);
-                source_listing::check_relist_normal_layout(
-                    &tx,
-                    &original,
-                    &replay,
-                    backup.deadline,
-                )?;
+                // 独立再検査の実経路には、更新時の判定結果を渡さない。
+                let independent =
+                    || check_independent_relist_review_transition(&tx, backup, &original);
+                let replay = independent()?;
+                assert_eq!(replay, report);
                 if version < SCHEMA_VERSION {
                     assert_eq!(table_count(&tx, "replication_public_sources"), 0);
                     assert_eq!(table_count(&tx, "replication_public_scopes"), 0);
@@ -2831,23 +2857,16 @@ mod tests {
                 }
                 if table_count(&tx, "replication_listing_progress") != 0 {
                     // 再検査を後日の時計でやり直すと分類が変わり得る。
-                    let later = source_listing::checked_restore_listings_at(
-                        &original,
-                        &sources,
-                        &backup.verification.created_at,
-                        backup.deadline,
-                        Some("9999-12-31T23:59:59.999Z"),
+                    tx.execute_batch(
+                        "SAVEPOINT changed_review_clock;
+                         UPDATE restore_relist_review_clock
+                         SET progress_checked_at='9999-12-31T23:59:59.999Z';",
                     )?;
-                    assert_ne!(later.discard_progress, replay.discard_progress);
-                    assert!(matches!(
-                        source_listing::check_relist_normal_layout(
-                            &tx,
-                            &original,
-                            &later,
-                            backup.deadline,
-                        ),
-                        Err(StorageError::Corrupt)
-                    ));
+                    assert!(matches!(independent(), Err(StorageError::Corrupt)));
+                    tx.execute_batch(
+                        "ROLLBACK TO changed_review_clock; RELEASE changed_review_clock",
+                    )?;
+                    assert_eq!(independent()?, report);
                     check()?;
                     // 正常な途中ページを削除・書換えしても復元成功としない。
                     for change in [
@@ -2961,6 +2980,17 @@ mod tests {
                     tx.execute_batch("SAVEPOINT damaged_layout")?;
                     tx.execute_batch(change)?;
                     assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+                    if matches!(
+                        change,
+                        "DELETE FROM restore_relist_review_clock"
+                            | "UPDATE restore_relist_review_clock SET progress_checked_at='2000-02-30T00:00:00.000Z'"
+                            | "DELETE FROM restore_relist_resolution"
+                    ) {
+                        assert!(
+                            matches!(independent(), Err(StorageError::Corrupt)),
+                            "{change}"
+                        );
+                    }
                     tx.execute_batch("ROLLBACK TO damaged_layout; RELEASE damaged_layout")?;
                     check()?;
                 }
@@ -2989,6 +3019,7 @@ mod tests {
                     tx.execute_batch("SAVEPOINT unknown_layout")?;
                     tx.execute_batch(change)?;
                     assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+                    assert!(matches!(independent(), Err(StorageError::UnsupportedFormat)));
                     tx.execute_batch("ROLLBACK TO unknown_layout; RELEASE unknown_layout")?;
                     check()?;
                 }
