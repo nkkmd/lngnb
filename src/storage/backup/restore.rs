@@ -495,8 +495,8 @@ fn with_reopened_relist_database(
             return Err(StorageError::UnsupportedFormat);
         }
         let now = Instant::now();
-        let budget = SqlInspectionBudget::default()
-            .within(now, deadline.saturating_duration_since(now));
+        let budget =
+            SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
         sql_inspection::run(&tx, budget, || verify::check_database_integrity(&tx))?;
         inspect(&tx)
     })();
