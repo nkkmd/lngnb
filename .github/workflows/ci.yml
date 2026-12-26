@@ -37,12 +37,72 @@ jobs:
           uname -srmo
           df -T "$RUNNER_TEMP"
           stat -f -c 'filesystem=%T block_size=%S' "$RUNNER_TEMP"
-      - name: Test
+      - name: Test remaining targets
         env:
           TMPDIR: ${{ runner.temp }}
+        run: python3 tests/run-regression-shard.py core "$CLEANUP_TESTS" "$RESUME_TESTS"
+      - name: No tracked changes or runtime data
         run: |
-          cargo test --locked --offline --all-targets -- \
-            --skip "$CLEANUP_TESTS" --skip "$RESUME_TESTS"
+          git diff --exit-code
+          test ! -e lngnb-data
+  regression_cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal --component rustfmt --component clippy
+          rustc --version --verbose
+          cargo --version
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Prepare independent reference checker
+        run: |
+          python3 -m venv /tmp/lngnb-reference
+          /tmp/lngnb-reference/bin/pip install -r tests/requirements.txt
+          echo "LNGNB_REFERENCE_PYTHON=/tmp/lngnb-reference/bin/python" >> "$GITHUB_ENV"
+      - name: Storage test environment
+        run: |
+          uname -srmo
+          df -T "$RUNNER_TEMP"
+          stat -f -c 'filesystem=%T block_size=%S' "$RUNNER_TEMP"
+      - name: Test key and document CLI targets
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: python3 tests/run-regression-shard.py cli "$CLEANUP_TESTS" "$RESUME_TESTS"
+      - name: No tracked changes or runtime data
+        run: |
+          git diff --exit-code
+          test ! -e lngnb-data
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal --component rustfmt --component clippy
+          rustc --version --verbose
+          cargo --version
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Prepare independent reference checker
+        run: |
+          python3 -m venv /tmp/lngnb-reference
+          /tmp/lngnb-reference/bin/pip install -r tests/requirements.txt
+          echo "LNGNB_REFERENCE_PYTHON=/tmp/lngnb-reference/bin/python" >> "$GITHUB_ENV"
+      - name: Storage test environment
+        run: |
+          uname -srmo
+          df -T "$RUNNER_TEMP"
+          stat -f -c 'filesystem=%T block_size=%S' "$RUNNER_TEMP"
+      - name: Compile test targets before isolated storage qualification
+        run: cargo test --locked --offline --all-targets --no-run
       - name: Isolated ext4 storage qualification
         run: bash tests/qualify-ext4.sh
       - name: Release build
@@ -104,12 +164,16 @@ jobs:
           git diff --exit-code
           test ! -e lngnb-data
   rust:
-    needs: [regression, focused]
+    needs: [regression, regression_cli, qualification, focused]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
       - name: Require every suite
         env:
           REGRESSION: ${{ needs.regression.result }}
+          REGRESSION_CLI: ${{ needs.regression_cli.result }}
+          QUALIFICATION: ${{ needs.qualification.result }}
           FOCUSED: ${{ needs.focused.result }}
-        run: test "$REGRESSION" = success && test "$FOCUSED" = success
+        run: |
+          test "$REGRESSION" = success && test "$REGRESSION_CLI" = success && \
+            test "$QUALIFICATION" = success && test "$FOCUSED" = success
