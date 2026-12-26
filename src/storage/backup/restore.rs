@@ -1880,6 +1880,13 @@ mod tests {
 
     fn backup_with_listing_damage(temp: &Temp, damage: &str) -> std::path::PathBuf {
         register_sources(temp);
+        backup_registered_sources_with_listing_damage(temp, damage)
+    }
+
+    fn backup_registered_sources_with_listing_damage(
+        temp: &Temp,
+        damage: &str,
+    ) -> std::path::PathBuf {
         let conn = Connection::open(temp.data().join(DB)).unwrap();
         let snapshot = format!("st1_{}", "a".repeat(52));
         let cursor = format!("cu1_{}", "a".repeat(52));
@@ -7346,8 +7353,8 @@ mod tests {
         assert!(!destination.join("lock").exists());
     }
 
-    fn backup_with_publication(temp: &Temp, revoke: bool) -> (std::path::PathBuf, Id) {
-        let mut writer = temp.store().begin().unwrap();
+    fn save_fixture_publication(store: RecordStore, revoke: bool) -> Id {
+        let mut writer = store.begin().unwrap();
         let record = crate::storage::tests::fixture();
         let id = record.id();
         let knowledge = Id {
@@ -7381,6 +7388,11 @@ mod tests {
                 .unwrap();
         }
         writer.finish().unwrap();
+        id
+    }
+
+    fn backup_with_publication(temp: &Temp, revoke: bool) -> (std::path::PathBuf, Id) {
+        let id = save_fixture_publication(temp.store(), revoke);
         let path = temp.root.join("backup");
         RecordStore::begin_stopped_backup(
             &temp.data(),
@@ -7573,6 +7585,186 @@ mod tests {
         tx.rollback().unwrap();
         check_reviewed_relist_inheritance(&conn, &original, Instant::now() + TIMEOUT).unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_initial_disclosure_checks_local_archive_and_suppression() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        let store = RecordStore::open(&temp.data(), Limits::default()).unwrap();
+        save_fixture_publication(store, true);
+        let source = backup_registered_sources_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        let backup = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = verify::open_database(&backup.database).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        configure(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let local = || {
+            sql_inspection::run(&tx, SqlInspectionBudget::default(), || {
+                disclosures::check_initial_reviewed(&tx, Instant::now() + TIMEOUT)
+            })
+        };
+        local().unwrap();
+        assert_eq!(table_count(&tx, "disclosure_generations"), 2);
+        assert_eq!(table_count(&tx, "retired_disclosure_generations"), 2);
+        assert!(table_count(&tx, "retired_disclosure_history") > 0);
+        for change in [
+            "UPDATE disclosure_generations SET generation=2",
+            "UPDATE disclosure_generations SET namespace=(
+                 SELECT namespace FROM retired_disclosure_generations LIMIT 1)
+             WHERE scope_genesis=X''",
+            "UPDATE disclosure_generations SET knowledge_id=zeroblob(32)
+             WHERE scope_genesis=X''",
+            "DELETE FROM disclosure_generations WHERE scope_genesis=X''",
+            "INSERT INTO disclosure_generations VALUES(zeroblob(32),X'',randomblob(32),1)",
+            "INSERT INTO retired_disclosure_generations
+             VALUES(zeroblob(32),zeroblob(32),X'',1)",
+            "INSERT INTO retired_disclosure_history
+             SELECT h.namespace,r.generation+1,h.record_id,h.genesis,h.visible,h.payload,
+                    h.reason,h.rules FROM retired_disclosure_history h
+             JOIN retired_disclosure_generations r USING(namespace) LIMIT 1",
+            "INSERT INTO disclosure_history
+             SELECT g.namespace,1,h.record_id,h.genesis,h.visible,h.payload,h.reason,h.rules
+             FROM retired_disclosure_history h
+             JOIN retired_disclosure_generations r USING(namespace)
+             JOIN disclosure_generations g USING(knowledge_id,scope_genesis) LIMIT 1",
+            "UPDATE evaluation_state SET dirty=0",
+            "CREATE TABLE restore_disclosure_namespaces(unexpected INTEGER)",
+        ] {
+            tx.execute_batch("SAVEPOINT damaged_disclosure").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO damaged_disclosure; RELEASE damaged_disclosure")
+                .unwrap();
+            local().unwrap();
+        }
+        // 公開取消しにより現行の開示対象行は存在しない。各派生状態の異常系
+        // だけ、旧履歴の実在Recordから非開示の行を一件作り、書込み件数も確認する。
+        assert_eq!(table_count(&tx, "disclosure_records"), 0);
+        for change in [
+            "INSERT INTO disclosure_heads
+             SELECT g.knowledge_id,g.scope_genesis,r.record_id
+             FROM disclosure_generations g JOIN disclosure_records r USING(knowledge_id) LIMIT 1",
+            "INSERT INTO metadata_search_index
+             SELECT r.record_id,g.scope_genesis,g.namespace,1,'lngnb-validation-1','{}',zeroblob(32)
+             FROM disclosure_generations g JOIN disclosure_records r USING(knowledge_id) LIMIT 1",
+            "UPDATE disclosure_records SET visible_scope=X''",
+        ] {
+            tx.execute_batch("SAVEPOINT damaged_projection").unwrap();
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO disclosure_records(record_id,knowledge_id,genesis)
+                     SELECT h.record_id,r.knowledge_id,h.genesis
+                     FROM retired_disclosure_history h
+                     JOIN retired_disclosure_generations r USING(namespace) LIMIT 1",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+            local().unwrap();
+            assert_eq!(tx.execute(change, []).unwrap(), 1, "{change}");
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO damaged_projection; RELEASE damaged_projection")
+                .unwrap();
+            assert_eq!(table_count(&tx, "disclosure_records"), 0);
+            local().unwrap();
+        }
+        tx.execute_batch(
+            "SAVEPOINT damaged_archive_layout; DROP TRIGGER retired_disclosure_history_no_update",
+        )
+        .unwrap();
+        assert!(matches!(local(), Err(StorageError::UnsupportedFormat)));
+        tx.execute_batch("ROLLBACK TO damaged_archive_layout; RELEASE damaged_archive_layout")
+            .unwrap();
+        assert!(matches!(
+            disclosures::check_initial_reviewed(&tx, Instant::now()),
+            Err(StorageError::BudgetExceeded)
+        ));
+
+        let history_trigger: String = tx
+            .query_row(
+                "SELECT sql FROM main.sqlite_schema
+                 WHERE name='retired_disclosure_history_no_update'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        tx.execute_batch(
+            "SAVEPOINT damaged_scope; DROP TRIGGER retired_disclosure_history_no_update",
+        )
+        .unwrap();
+        assert!(
+            tx.execute(
+                "UPDATE retired_disclosure_history SET genesis=zeroblob(32)
+                 WHERE namespace IN (SELECT namespace FROM retired_disclosure_generations
+                                     WHERE length(scope_genesis)=32)",
+                [],
+            )
+            .unwrap()
+                > 0
+        );
+        tx.execute_batch(&history_trigger).unwrap();
+        assert!(matches!(local(), Err(StorageError::Corrupt)));
+        tx.execute_batch("ROLLBACK TO damaged_scope; RELEASE damaged_scope")
+            .unwrap();
+        local().unwrap();
+
+        // 局所の範囲・世代関係は正常でも、退役した旧値の全件保全は元DBで確認する。
+        let trigger: String = tx
+            .query_row(
+                "SELECT sql FROM main.sqlite_schema
+                 WHERE name='retired_disclosure_generations_no_update'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        tx.execute_batch(
+            "DROP TRIGGER retired_disclosure_generations_no_update;
+             UPDATE retired_disclosure_generations SET generation=generation+1",
+        )
+        .unwrap();
+        tx.execute_batch(&trigger).unwrap();
+        local().unwrap();
+        assert!(matches!(
+            disclosures::check_reviewed(&tx, &original, backup.deadline),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            check_format(&tx, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
         assert!(!destination.join("lock").exists());
     }
 
