@@ -7659,8 +7659,10 @@ mod tests {
                 .unwrap();
             local().unwrap();
         }
-        tx.execute_batch("SAVEPOINT damaged_archive_layout; DROP TRIGGER retired_disclosure_history_no_update")
-            .unwrap();
+        tx.execute_batch(
+            "SAVEPOINT damaged_archive_layout; DROP TRIGGER retired_disclosure_history_no_update",
+        )
+        .unwrap();
         assert!(matches!(local(), Err(StorageError::UnsupportedFormat)));
         tx.execute_batch("ROLLBACK TO damaged_archive_layout; RELEASE damaged_archive_layout")
             .unwrap();
@@ -7677,8 +7679,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        tx.execute_batch("SAVEPOINT damaged_scope; DROP TRIGGER retired_disclosure_history_no_update")
-            .unwrap();
+        tx.execute_batch(
+            "SAVEPOINT damaged_scope; DROP TRIGGER retired_disclosure_history_no_update",
+        )
+        .unwrap();
         assert!(
             tx.execute(
                 "UPDATE retired_disclosure_history SET genesis=zeroblob(32)
