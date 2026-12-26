@@ -487,7 +487,11 @@ pub fn verify_initial_relist_local_contents(
 
 // Recordの署名・形式・期待IDと隔離コピーの本文参照を通常起動検査と共用する。
 // 依存関係の再評価、全件保全の証明、公開許可ではない。
-fn check_initial_relist_records(conn: &Connection, limits: Limits, deadline: Instant) -> Result<()> {
+fn check_initial_relist_records(
+    conn: &Connection,
+    limits: Limits,
+    deadline: Instant,
+) -> Result<()> {
     let now = Instant::now();
     let budget = limits
         .sql_inspection
@@ -3762,7 +3766,8 @@ mod tests {
         let tx = conn.transaction().unwrap();
         assert_eq!(table_count(&tx, "records"), 1);
         assert_eq!(table_count(&tx, "quarantine_records"), 1);
-        let local = || check_initial_relist_records(&tx, Limits::default(), Instant::now() + TIMEOUT);
+        let local =
+            || check_initial_relist_records(&tx, Limits::default(), Instant::now() + TIMEOUT);
         local().unwrap();
         for limits in [
             Limits {
