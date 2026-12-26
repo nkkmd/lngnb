@@ -3523,10 +3523,8 @@ mod tests {
             tx.execute_batch("SAVEPOINT damaged_local_layout").unwrap();
             tx.execute_batch(change).unwrap();
             assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
-            tx.execute_batch(
-                "ROLLBACK TO damaged_local_layout; RELEASE damaged_local_layout",
-            )
-            .unwrap();
+            tx.execute_batch("ROLLBACK TO damaged_local_layout; RELEASE damaged_local_layout")
+                .unwrap();
             assert!(local().is_ok());
         }
         for change in [
@@ -3535,9 +3533,13 @@ mod tests {
             "PRAGMA user_version=57",
             "UPDATE storage_state SET state='clean'",
         ] {
-            tx.execute_batch("SAVEPOINT unexpected_local_layout").unwrap();
+            tx.execute_batch("SAVEPOINT unexpected_local_layout")
+                .unwrap();
             tx.execute_batch(change).unwrap();
-            assert!(matches!(local(), Err(StorageError::UnsupportedFormat)), "{change}");
+            assert!(
+                matches!(local(), Err(StorageError::UnsupportedFormat)),
+                "{change}"
+            );
             tx.execute_batch(
                 "ROLLBACK TO unexpected_local_layout; RELEASE unexpected_local_layout",
             )
@@ -3565,8 +3567,7 @@ mod tests {
         tx.rollback().unwrap();
         conn.close().unwrap();
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
-        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
-            .unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
         assert!(!destination.join("lock").exists());
     }
