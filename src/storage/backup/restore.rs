@@ -1189,7 +1189,9 @@ fn check_initial_review_identity(conn: &Connection) -> Result<([u8; 32], i64, St
             |row| row.get::<_, u64>(0),
         )? != 1
         || conn
-            .prepare("SELECT 1 FROM history WHERE generation>?2 OR (generation<>?2 AND namespace=?1)")?
+            .prepare(
+                "SELECT 1 FROM history WHERE generation>?2 OR (generation<>?2 AND namespace=?1)",
+            )?
             .exists(params![namespace, generation])?
     {
         return Err(StorageError::Corrupt);
