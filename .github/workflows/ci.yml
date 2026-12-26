@@ -64,7 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [publication, cleanup, resume]
+        suite: [publication, cleanup, resume, resume-passphrase-state, resume-passphrase-update-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -94,7 +94,10 @@ jobs:
               cargo test --locked --offline --test record_cli -- https
               ;;
             cleanup) cargo test --locked --offline --all-targets -- "$CLEANUP_TESTS" ;;
-            resume) cargo test --locked --offline --all-targets -- "$RESUME_TESTS" ;;
+            resume|resume-passphrase-state|resume-passphrase-update-release)
+              python3 tests/run-resume-shard.py "$SUITE" "$RESUME_TESTS"
+              ;;
+            *) echo "Unknown focused suite: $SUITE" >&2; exit 1 ;;
           esac
       - name: No tracked changes or runtime data
         run: |
