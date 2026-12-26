@@ -15,8 +15,8 @@ pub use restore::{
     persist_relist_staging_detachment, prepare_backup_restore, prepare_backup_restore_for_review,
     rebuild_backup_restore_for_review, upgrade_legacy_relist_staging,
     verify_detached_relist_normal_layout, verify_detached_relist_review_transition,
-    verify_detached_relist_staging, verify_relist_staging_detachment,
-    verify_reviewed_relist_normal_layout,
+    verify_detached_relist_staging, verify_initial_relist_local_layout,
+    verify_relist_staging_detachment, verify_reviewed_relist_normal_layout,
 };
 mod verify;
 pub use verify::{BackupVerification, verify_backup};
