@@ -493,6 +493,8 @@ pub enum StorageError {
     Corrupt,
     NeedsReview,
     RestoreRelistPending,
+    RestoreRelistCommitUnconfirmed(Box<StorageError>),
+    RestoreRelistCommittedUnverified(Box<StorageError>),
     BudgetExceeded,
     Capacity,
     UnresolvedFailure,
@@ -520,6 +522,8 @@ impl std::fmt::Display for StorageError {
             Self::Corrupt => "storage_corruption",
             Self::NeedsReview => "manual_review_required",
             Self::RestoreRelistPending => "restore_relist_pending",
+            Self::RestoreRelistCommitUnconfirmed(_) => "restore_relist_commit_unconfirmed",
+            Self::RestoreRelistCommittedUnverified(_) => "restore_relist_committed_unverified",
             Self::BudgetExceeded => "policy_limit",
             Self::Capacity => "storage_pressure",
             Self::UnresolvedFailure => "unresolved_storage_failure",
@@ -544,6 +548,9 @@ impl std::error::Error for StorageError {
         match self {
             Self::Io(e) => Some(e),
             Self::Sql(e) => Some(e),
+            Self::RestoreRelistCommitUnconfirmed(e) | Self::RestoreRelistCommittedUnverified(e) => {
+                Some(e.as_ref())
+            }
             _ => None,
         }
     }
@@ -973,8 +980,8 @@ mod admin_config;
 mod backup;
 pub use backup::{
     BackupBlob, BackupBudget, BackupSnapshot, BackupVerification, LegacyRelistStagingFormat,
-    PreparedRestoreReview, persist_relist_staging_detachment, prepare_backup_restore,
-    prepare_backup_restore_for_review, rebuild_backup_restore_for_review,
+    PreparedRestoreReview, persist_detached_relist_normal_layout, persist_relist_staging_detachment,
+    prepare_backup_restore, prepare_backup_restore_for_review, rebuild_backup_restore_for_review,
     upgrade_legacy_relist_staging, verify_backup, verify_detached_relist_normal_layout,
     verify_detached_relist_review_transition, verify_detached_relist_staging,
     verify_relist_staging_detachment, verify_reviewed_relist_normal_layout,
