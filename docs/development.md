@@ -30,9 +30,11 @@ cargo build --locked --offline --release
 
 ## CIと専用ext4検証
 
-自動検査は[CI定義](../.github/workflows/ci.yml)にあります。通常検査の後、[専用ext4スクリプト](../tests/qualify-ext4.sh)で使い捨て96 MiB loop ext4上の必須試験と既存回帰を実行します。通常検査で専用環境待ちになる試験を、未実行のまま合格にはしません。別枠の実行件数や再実行を通常件数へ重複加算しません。
+自動検査は[CI定義](../.github/workflows/ci.yml)にあります。通常検査とは別のrunnerで、[専用ext4スクリプト](../tests/qualify-ext4.sh)で使い捨て96 MiB loop ext4上の必須試験と既存回帰を実行します。通常検査で専用環境待ちになる試験を、未実行のまま合格にはしません。別枠の実行件数や再実行を通常件数へ重複加算しません。
 
 CIでは通常回帰から鍵整理・鍵再開試験を分離し、鍵再開試験をさらに三つの独立したrunnerで実行します。[分割用スクリプト](../tests/run-resume-shard.py)は従来の全ターゲット・鍵再開フィルターが列挙する試験名をそのまま分割し、重複・空の分割・過不足を拒否します。各runnerで選択した完全な試験名を出力し、同じdebugビルド条件・既定試験thread数で実行して成功した試験名を選択集合と照合します。通常の一括試験コマンド、鍵整理、公開・HTTPS、隔離ext4、releaseビルド、CLI検査は維持し、集約ジョブ `rust` は全分割の成功を要求します。
+
+通常回帰も二つのrunnerに分けます。[通常回帰の分割スクリプト](../tests/run-regression-shard.py)は鍵・資料CLIの二つの試験targetと、残りの全targetを実行します。従来の全targetの試験名（ignoredを含む）と、分割した両側の試験名を多重集合として照合し、名前filterの過不足・空の分割を拒否します。新しいtargetは残りの全targetに含まれます。隔離ext4とrelease/CLI検査は別のrunnerで行い、ext4作成前に従来と同じdebug試験targetをコンパイルしておきます。隔離環境・試験本体・thread数は変更しません。集約ジョブは通常回帰の両側と専用検証、全focusedジョブの成功を要求します。
 
 専用検証はLinuxのloop mount、`mkfs.ext4`、非対話sudo等を必要とします。手順・前提はスクリプトを確認し、実デバイスや利用中の保存領域へ置き換えないでください。環境不足やEPERMは未実行・失敗として記録し、権限・製品条件・検査を緩めません。実ENOSPC、I/Oフック、process killの結果を、実デバイスEIOや電源断相当の合格へ読み替えません。
 
