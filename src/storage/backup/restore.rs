@@ -407,15 +407,71 @@ pub fn verify_reviewed_relist_normal_layout(
     check_reopened_relist_review(&target, destination, &backup)
 }
 
-// 呼出側が同じdirectory fdの排他保持を継続する。SQLiteのWAL読取りに
-// 必要な補助ファイルを扱うためRW接続とするが、論理書込みは禁止する。
-// 既存のWAL/SHM等は受け入れず、明示close後にも残存物を検査する。
 fn check_reopened_relist_review(
     target: &OwnedFd,
     destination: &Path,
     backup: &CheckedBackup,
 ) -> Result<()> {
-    check_time(backup.deadline)?;
+    with_reopened_relist_database(
+        target,
+        destination,
+        backup.deadline,
+        |blobs| check_blob_inventory(blobs, &backup.inventory, backup.deadline, false),
+        |conn| {
+            let original = verify::open_database(&backup.database)?;
+            check_independent_relist_review_transition(conn, backup, &original)?;
+            Ok(())
+        },
+    )
+}
+
+/// 新形式58の初回手動確認待ちDBを局所検査する。元バックアップとの全件比較、
+/// Blob実体照合や通常利用の許可ではない。検査結果を保存しない。
+pub fn verify_initial_relist_local_layout(destination: &Path, timeout: Duration) -> Result<()> {
+    let deadline = deadline_after(timeout)?;
+    let target = directory(destination)?;
+    check_area(&target)?;
+    fs::flock(&target, FlockOperation::NonBlockingLockExclusive)?;
+    with_reopened_relist_database(
+        &target,
+        destination,
+        deadline,
+        |_| Ok(()),
+        |conn| check_initial_relist_review(conn, deadline),
+    )
+}
+
+// 同一の読取りtransaction内で初回の四つの局所条件を確認する。
+// 元DBの照合を省略してよいことや、復元完了を示す結果ではない。
+fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<()> {
+    let budget = || {
+        let now = Instant::now();
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now))
+    };
+    sql_inspection::run(conn, budget(), || {
+        source_listing::check_initial_relist_layout(conn, deadline)
+    })?;
+    sql_inspection::run(conn, budget(), || check_initial_review_identity(conn))?;
+    sql_inspection::run(conn, budget(), || {
+        disclosures::check_initial_reviewed(conn, deadline)
+    })?;
+    // 継承の対象選択には保持検査等の専用SQL予算があるため、handlerを重ねない。
+    check_initial_relist_inheritance(conn, deadline)?;
+    check_time(deadline)
+}
+
+// 呼出側が同じdirectory fdの排他保持を継続する。SQLiteのWAL読取りに
+// 必要な補助ファイルを扱うためRW接続とするが、論理書込みは禁止する。
+// 既存のWAL/SHM等は受け入れず、明示close後にも残存物を検査する。
+// Blob実体照合の有無は呼出側が区別する。
+fn with_reopened_relist_database(
+    target: &OwnedFd,
+    destination: &Path,
+    deadline: Instant,
+    inspect_blobs: impl FnOnce(&OwnedFd) -> Result<()>,
+    inspect: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    check_time(deadline)?;
     check_restore_target_identity(target, destination)?;
     check_files(target)?;
     if blobs::entries(target, &mut 2)? != ["blobs", DB] {
@@ -425,7 +481,7 @@ fn check_reopened_relist_review(
     let before = fingerprint(&database.metadata()?);
     let target_blobs = blobs::blob_directory(target, "blobs")?;
     let blobs_before = fingerprint(&std::fs::metadata(anchored(&target_blobs, "."))?);
-    check_blob_inventory(&target_blobs, &backup.inventory, backup.deadline, false)?;
+    inspect_blobs(&target_blobs)?;
     let mut conn = connection(target, false)?;
     conn.pragma_update(None, "query_only", true)?;
     configure_local(&conn)?;
@@ -440,11 +496,9 @@ fn check_reopened_relist_review(
         }
         let now = Instant::now();
         let budget = SqlInspectionBudget::default()
-            .within(now, backup.deadline.saturating_duration_since(now));
+            .within(now, deadline.saturating_duration_since(now));
         sql_inspection::run(&tx, budget, || verify::check_database_integrity(&tx))?;
-        let original = verify::open_database(&backup.database)?;
-        check_independent_relist_review_transition(&tx, backup, &original)?;
-        Ok(())
+        inspect(&tx)
     })();
     tx.rollback()?;
     conn.close()
@@ -459,7 +513,7 @@ fn check_reopened_relist_review(
         return Err(StorageError::UnsafePath);
     }
     result?;
-    check_time(backup.deadline)
+    check_time(deadline)
 }
 
 // DBの検査対象を保持し、再open前後でパスや保存状態の変化を拒否する。
@@ -3521,6 +3575,10 @@ mod tests {
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
             Err(StorageError::UnsupportedFormat)
         ));
+        assert!(matches!(
+            verify_initial_relist_local_layout(&destination, TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
         verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
 
         persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
@@ -3534,6 +3592,7 @@ mod tests {
         for _ in 0..2 {
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
+            verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
             assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
         }
         let target = directory(&destination).unwrap();
@@ -3543,12 +3602,17 @@ mod tests {
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .is_err()
         );
+        assert!(verify_initial_relist_local_layout(&destination, TIMEOUT).is_err());
         fs::flock(&target, FlockOperation::Unlock).unwrap();
         let mut leftover = create_file(&target, "database.sqlite-wal").unwrap();
         leftover.write_all(b"preserve").unwrap();
         drop(leftover);
         assert!(matches!(
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::UnsafePath | StorageError::BudgetExceeded)
+        ));
+        assert!(matches!(
+            verify_initial_relist_local_layout(&destination, TIMEOUT),
             Err(StorageError::UnsafePath | StorageError::BudgetExceeded)
         ));
         assert_eq!(
@@ -3568,6 +3632,10 @@ mod tests {
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
             Err(StorageError::Corrupt)
         ));
+        assert!(matches!(
+            verify_initial_relist_local_layout(&destination, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
         assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
@@ -3583,6 +3651,68 @@ mod tests {
             check_reopened_relist_identity(&target, &destination, &held, &before),
             Err(StorageError::UnsafePath)
         ));
+    }
+
+    #[test]
+    fn restore_relist_initial_gate_checks_each_component_without_original() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        save_fixture_publication(
+            RecordStore::open(&temp.data(), Limits::default()).unwrap(),
+            true,
+        );
+        let source = backup_registered_sources_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        configure(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let local = || check_initial_relist_review(&tx, Instant::now() + TIMEOUT);
+        local().unwrap();
+        for change in [
+            "DELETE FROM restore_relist_resolution",
+            "UPDATE history SET actor='uid:0001'
+             WHERE generation=(SELECT generation FROM storage_state)",
+            "UPDATE evaluation_state SET dirty=0",
+            "INSERT INTO restored_publication_history
+             SELECT min(h.generation),s.generation FROM history h,storage_state s",
+        ] {
+            tx.execute_batch("SAVEPOINT damaged_gate").unwrap();
+            assert_eq!(tx.execute(change, []).unwrap(), 1, "{change}");
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO damaged_gate; RELEASE damaged_gate")
+                .unwrap();
+            local().unwrap();
+        }
+        assert!(matches!(
+            check_format(&tx, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
@@ -3675,6 +3805,7 @@ mod tests {
         tx.execute_batch("UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(96)")
             .unwrap();
         assert!(local().is_ok());
+        check_initial_relist_review(&tx, Instant::now() + TIMEOUT).unwrap();
         assert!(matches!(
             check_independent_relist_review_transition(&tx, &backup, &original),
             Err(StorageError::Corrupt)
