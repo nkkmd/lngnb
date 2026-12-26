@@ -72,6 +72,8 @@ Blobの明示保持・本文参照・既知不正根拠に加え、期限付き�
 
 内部API `verify_initial_relist_local_layout` は初回手動確認待ちの58について、元バックアップを入力とせず、上記四つの局所検査を独立再検査と共用する一つの読取りtransaction内で行います。directory排他、SQLite完全性・外部キー、対象DB同一性、明示close後の残存物検査を維持します。DBのみの局所検査であり、Blob実体照合や元DBとの全件比較は別の独立再検査で行います。検査結果は保存せず、通常利用を許可しません。
 
+内部API `verify_initial_relist_local_contents` は、初回の局所DB検査に現DBの保持Blob台帳・既知不正根拠・Blob実体の照合を加えます。DBとBlobの合計bytes、Blob件数、SQL・時間予算を適用し、欠損・余分な実体・IDや長さの不一致を補修せず拒否します。元バックアップとの全件比較や通常利用許可の代替ではありません。
+
 ## 鍵管理の内部APIと未接続範囲
 
 ここからは内部APIの説明です。CLIの操作手順は[ローカル操作](local-operations.md#鍵操作)を参照してください。最新の工程区分は[計画書§11](implementation-plan.md#11-現在地と次の作業)、各契約・受入はリンク先の節を参照してください。
