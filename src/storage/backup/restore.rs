@@ -300,6 +300,96 @@ pub fn verify_detached_relist_normal_layout(
     )
 }
 
+/// 分離済み形式-2だけを新形式58へ永続化し、同じ領域排他の下で独立再検査する。
+/// 成功しても通常起動・配信・同期・復元完了の許可ではない。
+/// commit以降の失敗は旧形式への復帰を意味しない。再移行せず保全・再検査する。
+pub fn persist_detached_relist_normal_layout(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<()> {
+    persist_relist_layout(
+        source,
+        destination,
+        max_blobs,
+        max_bytes,
+        timeout,
+        |_| Ok(()),
+        || Ok(()),
+    )
+}
+
+fn persist_relist_layout(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+    before_commit: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    after_close: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let (backup, target) =
+        checked_relist_staging_target(source, destination, max_blobs, max_bytes, timeout)?;
+    // 正当な更新で変化するmtime・サイズではなく、保持したDBのinodeを束縛する。
+    let database = blobs::checked_file(&target, DB)?;
+    let mut conn = connection(&target, false)?;
+    if source_registry::schema_version(&conn)? != RELIST_DETACHED_VERSION {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    configure(&conn)?;
+    check_relist_database_inode(&target, destination, &database)?;
+    let original = verify::open_database(&backup.database)?;
+    let report = checked_detached_relist_transition(&mut conn, &backup, &target, &original, true)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let result =
+        prepare_checked_relist_review_transition(&tx, &backup, &original, &report, true, || {
+            before_commit(&tx)?;
+            check_relist_database_inode(&target, destination, &database)
+        });
+    if let Err(error) = result {
+        tx.rollback()?;
+        return Err(error);
+    }
+    // SQLiteがcommit失敗を返した場合も、旧状態の永続性をここでは断定しない。
+    tx.commit().map_err(|error| {
+        StorageError::RestoreRelistCommitUnconfirmed(Box::new(StorageError::Sql(error)))
+    })?;
+
+    // commit成功後は自動巻戻し・再移行を行わない。close、fsync、再openの
+    // いずれかに失敗しても、独立検査未完了として区別する。
+    (|| {
+        conn.close()
+            .map_err(|(_, error)| StorageError::Sql(error))?;
+        after_close()?;
+        check_relist_database_inode(&target, destination, &database)?;
+        database.sync_all()?;
+        fs::fsync(&target)?;
+        let before = fingerprint(&database.metadata()?);
+        check_reopened_relist_identity(&target, destination, &database, &before)?;
+        check_reopened_relist_review(&target, destination, &backup)?;
+        check_reopened_relist_identity(&target, destination, &database, &before)?;
+        check_time(backup.deadline)
+    })()
+    .map_err(|error| StorageError::RestoreRelistCommittedUnverified(Box::new(error)))
+}
+
+fn check_relist_database_inode(
+    target: &OwnedFd,
+    destination: &Path,
+    database: &File,
+) -> Result<()> {
+    check_restore_target_identity(target, destination)?;
+    let held = database.metadata()?;
+    check_files(target)?;
+    let present = std::fs::symlink_metadata(anchored(target, DB))?;
+    if (held.dev(), held.ino()) != (present.dev(), present.ino()) {
+        return Err(StorageError::UnsafePath);
+    }
+    Ok(())
+}
+
 /// 新形式58として保存済みの領域を再openし、元バックアップと独立再照合する。
 /// 通常利用・復元完了の許可ではない。未確定形式や中断残存物を補修しない。
 pub fn verify_reviewed_relist_normal_layout(
@@ -406,40 +496,9 @@ fn trial_detached_relist_review_transition(
         timeout,
         RELIST_DETACHED_VERSION,
         |conn, backup, target| {
-            if normal_layout
-                && !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
-                    .contains(&backup.verification.schema_version)
-            {
-                return Err(StorageError::UnsupportedFormat);
-            }
             let original = verify::open_database(&backup.database)?;
             let report =
-                recheck_detached_relist(conn, &backup.verification, &original, backup.deadline)?;
-            let size = blobs::checked_file(target, DB)?.metadata()?.len();
-            let additional = if normal_layout {
-                // 待機行とは別に、失効判定時点の単一行を保存する表の分も加える。
-                (report.unconfirmed.len() as u64)
-                    .saturating_add(1)
-                    .saturating_mul(4096)
-            } else {
-                0
-            };
-            // 41の一覧表再作成分は通常移行の見積り（旧一覧bytesの3倍）を
-            // DB全体のサイズで上から見積もり、従来の確保量へ加える。
-            let rewrite = if normal_layout
-                && backup.verification.schema_version == COMPLETE_LISTING_SCHEMA_VERSION
-            {
-                size.saturating_mul(3)
-            } else {
-                0
-            };
-            check_capacity(
-                target,
-                Limits::default(),
-                size.saturating_mul(2)
-                    .saturating_add(additional)
-                    .saturating_add(rewrite),
-            )?;
+                checked_detached_relist_transition(conn, backup, target, &original, normal_layout)?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let result = prepare_checked_relist_review_transition(
                 &tx,
@@ -455,6 +514,48 @@ fn trial_detached_relist_review_transition(
             result
         },
     )
+}
+
+// 巻戻し試行と永続化で同じ元形式・保全・容量の事前検査を使う。
+fn checked_detached_relist_transition(
+    conn: &mut Connection,
+    backup: &CheckedBackup,
+    target: &OwnedFd,
+    original: &Connection,
+    normal_layout: bool,
+) -> Result<source_listing::CheckedRestoreListings> {
+    if normal_layout
+        && !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+            .contains(&backup.verification.schema_version)
+    {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    let report = recheck_detached_relist(conn, &backup.verification, original, backup.deadline)?;
+    let size = blobs::checked_file(target, DB)?.metadata()?.len();
+    let additional = if normal_layout {
+        // 待機行とは別に、失効判定時点の単一行を保存する表の分も加える。
+        (report.unconfirmed.len() as u64)
+            .saturating_add(1)
+            .saturating_mul(4096)
+    } else {
+        0
+    };
+    // 41の一覧表再作成分は通常移行の見積り（旧一覧bytesの3倍）を
+    // DB全体のサイズで上から見積もり、従来の確保量へ加える。
+    let rewrite =
+        if normal_layout && backup.verification.schema_version == COMPLETE_LISTING_SCHEMA_VERSION {
+            size.saturating_mul(3)
+        } else {
+            0
+        };
+    check_capacity(
+        target,
+        Limits::default(),
+        size.saturating_mul(2)
+            .saturating_add(additional)
+            .saturating_add(rewrite),
+    )?;
+    Ok(report)
 }
 
 // 永続化の判断より前に、同一transaction内で更新・全検査を終える。
@@ -604,6 +705,26 @@ fn with_checked_relist_staging(
     expected_version: i64,
     work: impl FnOnce(&mut Connection, &CheckedBackup, &OwnedFd) -> Result<()>,
 ) -> Result<()> {
+    let (backup, target) =
+        checked_relist_staging_target(source, destination, max_blobs, max_bytes, timeout)?;
+    let mut conn = connection(&target, false)?;
+    if source_registry::schema_version(&conn)? != expected_version {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    configure(&conn)?;
+    work(&mut conn, &backup, &target)?;
+    conn.close()
+        .map_err(|(_, error)| StorageError::Sql(error))?;
+    sync_restore_target(&target, destination, backup.deadline)
+}
+
+fn checked_relist_staging_target(
+    source: &Path,
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<(CheckedBackup, OwnedFd)> {
     let backup = verify::check_backup(source, max_blobs, max_bytes, timeout)?;
     let target = directory(destination)?;
     check_separate_destination(&backup.root, &target)?;
@@ -616,15 +737,8 @@ fn with_checked_relist_staging(
     }
     let target_blobs = blobs::blob_directory(&target, "blobs")?;
     check_blob_inventory(&target_blobs, &backup.inventory, backup.deadline, false)?;
-    let mut conn = connection(&target, false)?;
-    if source_registry::schema_version(&conn)? != expected_version {
-        return Err(StorageError::UnsupportedFormat);
-    }
-    configure(&conn)?;
-    work(&mut conn, &backup, &target)?;
-    conn.close()
-        .map_err(|(_, error)| StorageError::Sql(error))?;
-    sync_restore_target(&target, destination, backup.deadline)
+    check_restore_target_identity(&target, destination)?;
+    Ok((backup, target))
 }
 
 // 専用形式の保存内容から元schemaや候補を信頼しない。元バックアップの
@@ -2478,7 +2592,7 @@ mod tests {
             check_normal_layout_trial(&source, &destination);
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
-            let conn = open_readonly_database(&destination);
+            let conn = open_staging_database_for_check(&destination);
             assert_eq!(
                 source_registry::schema_version(&conn).unwrap(),
                 RELIST_DETACHED_VERSION
@@ -2513,6 +2627,11 @@ mod tests {
                 evidence_count
             );
             assert_eq!(table_count(&conn, "replication_schedules"), 2);
+            assert!(!destination.join("lock").exists());
+            conn.close().unwrap();
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
             assert!(!destination.join("lock").exists());
         }
     }
@@ -2572,7 +2691,7 @@ mod tests {
                 check_normal_layout_trial(&source, &destination);
             }
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
-            let conn = open_readonly_database(&destination);
+            let conn = open_staging_database_for_check(&destination);
             assert_eq!(
                 source_registry::schema_version(&conn).unwrap(),
                 RELIST_DETACHED_VERSION
@@ -2594,6 +2713,12 @@ mod tests {
             assert_eq!(public_source_scope(&conn), public_source_scope(&original));
             assert_eq!(table_count(&conn, "replication_public_sources"), 2);
             assert_eq!(table_count(&conn, "replication_public_scopes"), 1);
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+            assert!(!destination.join("lock").exists());
+            original.close().unwrap();
+            conn.close().unwrap();
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
             assert!(!destination.join("lock").exists());
         }
@@ -2685,7 +2810,7 @@ mod tests {
                 check_normal_layout_trial(&source, &destination);
             }
             verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
-            let conn = open_readonly_database(&destination);
+            let conn = open_staging_database_for_check(&destination);
             assert_eq!(
                 source_registry::schema_version(&conn).unwrap(),
                 RELIST_DETACHED_VERSION
@@ -2699,6 +2824,11 @@ mod tests {
                 }
             );
             assert_eq!(table_count(&conn, "replication_listings"), 1);
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+            assert!(!destination.join("lock").exists());
+            conn.close().unwrap();
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
             assert!(!destination.join("lock").exists());
         }
@@ -3274,38 +3404,14 @@ mod tests {
         ));
         verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
 
-        // 破棄可能な試験領域だけで確定。製品の永続化経路はまだ接続しない。
-        with_checked_relist_staging(
-            &source,
-            &destination,
-            0,
-            MAX_BYTES,
-            TIMEOUT,
-            RELIST_DETACHED_VERSION,
-            |conn, backup, target| {
-                let original = verify::open_database(&backup.database)?;
-                let report = recheck_detached_relist(
-                    conn,
-                    &backup.verification,
-                    &original,
-                    backup.deadline,
-                )?;
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                prepare_checked_relist_review_transition(
-                    &tx,
-                    backup,
-                    &original,
-                    &report,
-                    true,
-                    || check_restore_target_identity(target, &destination),
-                )?;
-                tx.commit()?;
-                Ok(())
-            },
-        )
-        .unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
         let saved = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
         for _ in 0..2 {
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
@@ -3358,6 +3464,161 @@ mod tests {
             check_reopened_relist_identity(&target, &destination, &held, &before),
             Err(StorageError::UnsafePath)
         ));
+    }
+
+    #[test]
+    fn restore_relist_persistence_distinguishes_commit_boundaries() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let before = {
+            let conn = open_staging_database_for_check(&destination);
+            let identity = stored_identity(&conn);
+            conn.close().unwrap();
+            identity
+        };
+        let assert_detached = || {
+            verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let conn = open_staging_database_for_check(&destination);
+            assert_eq!(stored_identity(&conn), before);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_DETACHED_VERSION
+            );
+            conn.close().unwrap();
+        };
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, 1, TIMEOUT),
+            Err(StorageError::BudgetExceeded)
+        ));
+        assert_detached();
+        assert!(matches!(
+            persist_relist_layout(
+                &source,
+                &destination,
+                0,
+                MAX_BYTES,
+                TIMEOUT,
+                |_| Err(StorageError::Capacity),
+                || panic!("commit前の失敗後に進んだ"),
+            ),
+            Err(StorageError::Capacity)
+        ));
+        assert_detached();
+        assert!(matches!(
+            persist_relist_layout(
+                &source,
+                &destination,
+                0,
+                MAX_BYTES,
+                TIMEOUT,
+                |tx| {
+                    tx.commit_hook(Some(|| true));
+                    Ok(())
+                },
+                || panic!("commit失敗後に進んだ"),
+            ),
+            Err(StorageError::RestoreRelistCommitUnconfirmed(_))
+        ));
+        assert_detached();
+        let reached = std::cell::Cell::new(false);
+        let result = persist_relist_layout(
+            &source,
+            &destination,
+            0,
+            MAX_BYTES,
+            TIMEOUT,
+            |_| Ok(()),
+            || {
+                // commit・close後にも独立したdirectory fdは排他を取得できない。
+                let other = directory(&destination)?;
+                assert!(fs::flock(&other, FlockOperation::NonBlockingLockExclusive).is_err());
+                reached.set(true);
+                Err(StorageError::Capacity)
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::RestoreRelistCommittedUnverified(error))
+                if matches!(*error, StorageError::Capacity)
+        ));
+        assert!(reached.get());
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_staging_database_for_check(&destination);
+        let after = stored_identity(&conn);
+        assert_ne!(after.0, before.0);
+        assert_eq!(after.1, before.1 + 1);
+        assert_eq!(after.2, "running");
+        assert_eq!(table_count(&conn, "restore_relist_resolution"), 1);
+        assert!(matches!(
+            check_format(&conn, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_persistence_does_not_succeed_without_independent_recheck() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let result = persist_relist_layout(
+            &source,
+            &destination,
+            0,
+            MAX_BYTES,
+            TIMEOUT,
+            |_| Ok(()),
+            || {
+                // 非協調的な書込みを破棄可能な領域だけで模擬する。
+                let conn = Connection::open(destination.join(DB))?;
+                conn.execute("DELETE FROM restore_relist_resolution", [])?;
+                conn.close()
+                    .map_err(|(_, error)| StorageError::Sql(error))?;
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::RestoreRelistCommittedUnverified(error))
+                if matches!(*error, StorageError::Corrupt)
+        ));
+        let conn = open_staging_database_for_check(&destination);
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_HISTORY_SCHEMA_VERSION
+        );
+        assert_eq!(table_count(&conn, "restore_relist_resolution"), 0);
+        assert_eq!(table_count(&conn, "restore_relist_listing_evidence"), 1);
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
