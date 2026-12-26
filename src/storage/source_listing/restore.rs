@@ -1246,7 +1246,7 @@ fn check_relist_table_definitions(
 fn check_relist_candidate_rows(
     conn: &Connection,
     version: i64,
-    report: &CheckedRestoreListings,
+    unconfirmed: &[UnconfirmedListing],
     deadline: Instant,
     listing_table: &str,
 ) -> Result<()> {
@@ -1255,10 +1255,10 @@ fn check_relist_candidate_rows(
         [],
         |row| row.get(0),
     )?;
-    if count != report.unconfirmed.len() {
+    if count != unconfirmed.len() {
         return Err(StorageError::Corrupt);
     }
-    for item in &report.unconfirmed {
+    for item in unconfirmed {
         if Instant::now() >= deadline {
             return Err(StorageError::BudgetExceeded);
         }
@@ -1302,25 +1302,26 @@ pub(in crate::storage) fn check_detached_relist_evidence(
     report: &CheckedRestoreListings,
     deadline: Instant,
 ) -> Result<()> {
-    check_detached_relist_evidence_with_layout(conn, version, report, deadline, false)
+    check_relist_table_definitions(conn, 8, true)?;
+    check_detached_relist_rows(conn, version, &report.unconfirmed, deadline, false)
 }
 
-fn check_detached_relist_evidence_with_layout(
+// 表定義を検査した後に限り呼び出す。元DBとの全行照合は別に行う。
+fn check_detached_relist_rows(
     conn: &Connection,
     version: i64,
-    report: &CheckedRestoreListings,
+    unconfirmed: &[UnconfirmedListing],
     deadline: Instant,
     normal_layout: bool,
 ) -> Result<()> {
-    check_relist_table_definitions(conn, if normal_layout { 10 } else { 8 }, true)?;
     check_relist_candidate_rows(
         conn,
         version,
-        report,
+        unconfirmed,
         deadline,
         "restore_relist_listing_evidence",
     )?;
-    if report.unconfirmed.is_empty() || report.unconfirmed.len() > MAX_LISTINGS as usize {
+    if unconfirmed.is_empty() || unconfirmed.len() > MAX_LISTINGS as usize {
         return Err(StorageError::Corrupt);
     }
     for ((table, since, _), active) in relist_evidence_selects(version).into_iter().zip([
@@ -1421,10 +1422,11 @@ pub(in crate::storage) fn check_reviewed_relist_evidence(
     report: &CheckedRestoreListings,
     deadline: Instant,
 ) -> Result<()> {
-    check_reviewed_relist_evidence_with_layout(conn, original, version, report, deadline, false)
+    check_detached_relist_evidence(conn, version, report, deadline)?;
+    compare_reviewed_relist_evidence(conn, original, version, report, deadline, false)
 }
 
-fn check_reviewed_relist_evidence_with_layout(
+fn compare_reviewed_relist_evidence(
     conn: &Connection,
     original: &Connection,
     version: i64,
@@ -1434,7 +1436,6 @@ fn check_reviewed_relist_evidence_with_layout(
 ) -> Result<()> {
     use rusqlite::types::{Value, ValueRef};
 
-    check_detached_relist_evidence_with_layout(conn, version, report, deadline, normal_layout)?;
     // 元DBへ表を作らず、元DBから独立に得た候補を値の束縛だけで与える。
     let mut values = Vec::new();
     for item in &report.unconfirmed {
@@ -1714,24 +1715,89 @@ pub(in crate::storage) fn prepare_relist_normal_layout(
     Ok(())
 }
 
-// 新形式の初期状態では全保全範囲が待機中でなければならない。
-// 解決済み行の許可条件と新一覧確定は後続の接続で実装する。
-pub(in crate::storage) fn check_relist_normal_layout(
+// 保存済みの初期状態だけを局所検査する。解決済みの58、通常運用、
+// 元バックアップからの全行照合や真正性証明には用いない。
+pub(in crate::storage) struct InitialRelistLayout {
+    version: i64,
+    unconfirmed: Vec<UnconfirmedListing>,
+    progress_checked_at: Option<String>,
+}
+
+// 呼出側の読取りtransaction・SQL検査予算内で実行する。
+// 候補と待機行を信頼せず、保全一覧から局所的に期待する範囲を得る。
+pub(in crate::storage) fn check_initial_relist_layout(
     conn: &Connection,
-    original: &Connection,
-    report: &CheckedRestoreListings,
     deadline: Instant,
-) -> Result<()> {
-    let version = source_registry::schema_version(original)?;
-    if !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
-        .contains(&version)
-        || source_registry::schema_version(conn)? != RELIST_HISTORY_SCHEMA_VERSION
+) -> Result<InitialRelistLayout> {
+    if source_registry::schema_version(conn)? != RELIST_HISTORY_SCHEMA_VERSION
         || state(conn)? != StartupState::NeedsReview
     {
         return Err(StorageError::UnsupportedFormat);
     }
+    check_relist_table_definitions(conn, 10, true)?;
     source_registry::check_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
     check_operational_schema(conn, RELIST_HISTORY_SCHEMA_VERSION)?;
+    // 不整合な旧一覧・旧進捗の値を正当な取得情報として解析し直さない。
+    // ただし保全側の行数・bytesを合算して制限する。
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    for (table, _, _) in relist_evidence_selects(RELIST_HISTORY_SCHEMA_VERSION) {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
+        let columns = stmt.column_count();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if Instant::now() >= deadline {
+                return Err(StorageError::BudgetExceeded);
+            }
+            records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+            for index in 0..columns {
+                use rusqlite::types::ValueRef;
+                let length = match row.get_ref(index)? {
+                    ValueRef::Null => 0,
+                    ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+                    ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
+                };
+                bytes = bytes
+                    .checked_sub(length)
+                    .ok_or(StorageError::BudgetExceeded)?;
+            }
+        }
+    }
+
+    publication_history::check_layout(conn)?;
+    let sources = source_registry::checked_generations(conn, deadline)?;
+    let mut statement = conn.prepare(
+        "SELECT source_generation,profile,knowledge,genesis,scope,mode,
+                observed_at,original_schema_version FROM restore_relist_listing_evidence
+         ORDER BY source_generation,profile,knowledge,genesis,scope,mode",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut version = None;
+    let mut unconfirmed = Vec::new();
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline || unconfirmed.len() >= MAX_LISTINGS as usize {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let key = scope_key(row, &sources)?;
+        let observed: String = row.get(6)?;
+        let saved: i64 = row.get(7)?;
+        if !listing::valid_expiry(&observed)
+            || !(COMPLETE_LISTING_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION)
+                .contains(&saved)
+            || version.is_some_and(|old| old != saved)
+        {
+            return Err(StorageError::Corrupt);
+        }
+        version = Some(saved);
+        unconfirmed.push(UnconfirmedListing {
+            source_generation: key.source_generation,
+            selection: key.selection,
+        });
+    }
+    let version = version.ok_or(StorageError::Corrupt)?;
+    let progress_checked_at = read_relist_review_clock(conn, version)?;
+    check_detached_relist_rows(conn, version, &unconfirmed, deadline, true)?;
     check_detached_coverage_empty(conn, RELIST_HISTORY_SCHEMA_VERSION, deadline)?;
     if version < SCHEMA_VERSION
         && conn.query_row(
@@ -1775,10 +1841,6 @@ pub(in crate::storage) fn check_relist_normal_layout(
             return Err(StorageError::Corrupt);
         }
     }
-    check_reviewed_relist_evidence_with_layout(conn, original, version, report, deadline, true)?;
-    if read_relist_review_clock(conn, version)? != report.progress_checked_at {
-        return Err(StorageError::Corrupt);
-    }
     let invalid: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM restore_relist_resolution
                         WHERE resolved_snapshot IS NOT NULL OR resolved_at IS NOT NULL)
@@ -1801,7 +1863,30 @@ pub(in crate::storage) fn check_relist_normal_layout(
     if Instant::now() >= deadline {
         return Err(StorageError::BudgetExceeded);
     }
-    Ok(())
+    Ok(InitialRelistLayout {
+        version,
+        unconfirmed,
+        progress_checked_at,
+    })
+}
+
+// 元DBの独立分類と局所検査結果の一致を要求してから、全保全・残存行を照合する。
+// 局所検査が成功しても、元DBとの照合を省略できない。
+pub(in crate::storage) fn check_relist_normal_layout(
+    conn: &Connection,
+    original: &Connection,
+    report: &CheckedRestoreListings,
+    deadline: Instant,
+) -> Result<()> {
+    let local = check_initial_relist_layout(conn, deadline)?;
+    let version = source_registry::schema_version(original)?;
+    if version != local.version
+        || report.unconfirmed != local.unconfirmed
+        || report.progress_checked_at != local.progress_checked_at
+    {
+        return Err(StorageError::Corrupt);
+    }
+    compare_reviewed_relist_evidence(conn, original, version, report, deadline, true)
 }
 
 // 旧版の形式は呼出側が明示する。末尾表の欠損を旧版と自動判定しない。
@@ -1823,7 +1908,13 @@ pub(in crate::storage) fn check_relist_staging_evidence_prefix(
         return Err(StorageError::Corrupt);
     }
     check_relist_table_definitions(conn, existing_tables, false)?;
-    check_relist_candidate_rows(conn, version, report, deadline, "replication_listings")?;
+    check_relist_candidate_rows(
+        conn,
+        version,
+        &report.unconfirmed,
+        deadline,
+        "replication_listings",
+    )?;
     let limits = Limits::default();
     let mut records = limits.scan_records;
     let mut bytes = limits.scan_bytes;

@@ -3467,6 +3467,111 @@ mod tests {
     }
 
     #[test]
+    fn restore_relist_initial_layout_checks_local_evidence_and_pending_rows() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "INSERT INTO replication_listings
+             SELECT source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                    snapshot,expires_at,observed_at,record_ids FROM replication_listings;
+             UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        let backup = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = verify::open_database(&backup.database).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        configure(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let local = || {
+            sql_inspection::run(&tx, SqlInspectionBudget::default(), || {
+                source_listing::check_initial_relist_layout(&tx, Instant::now() + TIMEOUT)
+            })
+        };
+        assert!(local().is_ok());
+        assert_eq!(table_count(&tx, "restore_relist_candidates"), 2);
+        assert_eq!(table_count(&tx, "restore_relist_resolution"), 2);
+        for change in [
+            "DELETE FROM restore_relist_resolution WHERE mode='metadata'",
+            "UPDATE restore_relist_resolution SET
+                resolved_snapshot=(SELECT snapshot FROM restore_relist_listing_evidence LIMIT 1),
+                resolved_at='2000-01-01T00:00:00.000Z'",
+            "DELETE FROM restore_relist_resolution WHERE mode='metadata';
+             DELETE FROM restore_relist_candidates WHERE mode='metadata';",
+            "UPDATE restore_relist_candidates SET observed_at='2000-01-02T00:00:00.000Z'",
+            "UPDATE restore_relist_listing_evidence SET observed_at='2000-99-01T00:00:00.000Z';
+             UPDATE restore_relist_candidates SET observed_at='2000-99-01T00:00:00.000Z';",
+            "UPDATE restore_relist_listing_evidence SET original_schema_version=48
+                WHERE mode='metadata';
+             UPDATE restore_relist_candidates SET original_schema_version=48
+                WHERE mode='metadata';",
+            "UPDATE restore_relist_observation_evidence SET original_schema_version=48",
+            "DELETE FROM restore_relist_review_clock",
+            "INSERT INTO replication_listings
+             SELECT source_generation,profile,knowledge,genesis,scope,mode,
+                    snapshot,expires_at,observed_at,record_ids
+             FROM restore_relist_listing_evidence;",
+        ] {
+            tx.execute_batch("SAVEPOINT damaged_local_layout").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch(
+                "ROLLBACK TO damaged_local_layout; RELEASE damaged_local_layout",
+            )
+            .unwrap();
+            assert!(local().is_ok());
+        }
+        for change in [
+            "CREATE INDEX unknown_index ON restore_relist_listing_evidence(observed_at)",
+            "DROP TABLE restore_relist_review_clock",
+            "PRAGMA user_version=57",
+            "UPDATE storage_state SET state='clean'",
+        ] {
+            tx.execute_batch("SAVEPOINT unexpected_local_layout").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(local(), Err(StorageError::UnsupportedFormat)), "{change}");
+            tx.execute_batch(
+                "ROLLBACK TO unexpected_local_layout; RELEASE unexpected_local_layout",
+            )
+            .unwrap();
+            assert!(local().is_ok());
+        }
+        assert!(matches!(
+            source_listing::check_initial_relist_layout(&tx, Instant::now()),
+            Err(StorageError::BudgetExceeded)
+        ));
+
+        // 局所検査は保存された候補と保全行の対応を見るだけで、元の不正値
+        // 自体の真正性は証明しない。同じ範囲内の改変は元DBとの照合で拒否する。
+        tx.execute_batch("UPDATE restore_relist_listing_evidence SET record_ids=zeroblob(96)")
+            .unwrap();
+        assert!(local().is_ok());
+        assert!(matches!(
+            check_independent_relist_review_transition(&tx, &backup, &original),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            check_format(&tx, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
     fn restore_relist_persistence_distinguishes_commit_boundaries() {
         let temp = Temp::new();
         let source = backup_with_listing_damage(

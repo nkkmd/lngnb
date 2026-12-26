@@ -34,6 +34,8 @@ pub use public_observation::PublicRecordProgress;
 pub(super) use record_coverage::RECORD_COVERAGE_SCHEMA;
 pub use record_coverage::{MAX_RECORD_COVERAGE_STEP_IDS, RecordCoverageProgress};
 pub use restore::LegacyPublicObservationReview;
+#[cfg(test)]
+pub(super) use restore::check_initial_relist_layout;
 pub(super) use restore::{
     CheckedRestoreListings, check_detached_coverage_empty, check_detached_relist_evidence,
     check_relist_normal_layout, check_relist_staging_evidence,
