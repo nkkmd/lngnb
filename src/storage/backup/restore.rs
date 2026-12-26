@@ -441,7 +441,7 @@ pub fn verify_initial_relist_local_layout(destination: &Path, timeout: Duration)
     )
 }
 
-/// 初回手動確認待ちの局所DB検査と、現在のBlob台帳に対する実体照合。
+/// 初回手動確認待ちの局所DB・全保存Record・現在のBlob台帳に対する実体照合。
 /// 元バックアップとの全件比較や通常利用の許可ではない。
 pub fn verify_initial_relist_local_contents(
     destination: &Path,
@@ -470,6 +470,7 @@ pub fn verify_initial_relist_local_contents(
         },
         |conn, blobs, db_bytes| {
             check_initial_relist_review(conn, deadline)?;
+            check_initial_relist_records(conn, Limits::default(), deadline)?;
             let now = Instant::now();
             let (expected, _) = sql_inspection::run(
                 conn,
@@ -482,6 +483,26 @@ pub fn verify_initial_relist_local_contents(
             check_blob_inventory(blobs, &expected, deadline, false)
         },
     )
+}
+
+// Recordの署名・形式・期待IDと隔離コピーの本文参照を通常起動検査と共用する。
+// 依存関係の再評価、全件保全の証明、公開許可ではない。
+fn check_initial_relist_records(conn: &Connection, limits: Limits, deadline: Instant) -> Result<()> {
+    let now = Instant::now();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        // 派生viewの置換で検査対象を減らさず、通常と隔離の各コピーを列挙する。
+        RecordStore::check_stored_records(
+            conn,
+            limits,
+            "SELECT id AS scan_key,length(bytes) AS size FROM records
+             UNION ALL SELECT CAST(id || x'01' AS BLOB),length(bytes) FROM quarantine_records
+             ORDER BY scan_key",
+            || check_time(deadline),
+        )
+    })
 }
 
 // 同一の読取りtransaction内で初回の四つの局所条件を確認する。
@@ -3704,6 +3725,111 @@ mod tests {
             check_reopened_relist_identity(&target, &destination, &held, &before),
             Err(StorageError::UnsafePath)
         ));
+    }
+
+    #[test]
+    fn restore_relist_initial_contents_checks_all_record_copies() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let normal = crate::storage::tests::fixture();
+        let quarantined = crate::storage::evaluation::tests::rev(&[], 14, "initial quarantine");
+        writer.insert(&normal).unwrap();
+        writer.receive_record(&quarantined).unwrap();
+        writer.finish().unwrap();
+        let source = backup_registered_sources_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        let check = || verify_initial_relist_local_contents(&destination, 0, MAX_BYTES, TIMEOUT);
+        check().unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        configure(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(table_count(&tx, "records"), 1);
+        assert_eq!(table_count(&tx, "quarantine_records"), 1);
+        let local = || check_initial_relist_records(&tx, Limits::default(), Instant::now() + TIMEOUT);
+        local().unwrap();
+        for limits in [
+            Limits {
+                scan_records: 1,
+                ..Limits::default()
+            },
+            Limits {
+                scan_bytes: 1,
+                ..Limits::default()
+            },
+        ] {
+            assert!(matches!(
+                check_initial_relist_records(&tx, limits, Instant::now() + TIMEOUT),
+                Err(StorageError::BudgetExceeded)
+            ));
+        }
+        assert!(matches!(
+            check_initial_relist_records(&tx, Limits::default(), Instant::now()),
+            Err(StorageError::BudgetExceeded)
+        ));
+        for change in [
+            "DROP TRIGGER records_no_update;
+             UPDATE records SET bytes=zeroblob(length(bytes))",
+            "UPDATE quarantine_records SET bytes=zeroblob(length(bytes))",
+            "UPDATE quarantine_records SET declared_length=declared_length+1",
+            "DROP VIEW stored_record_sizes;
+             CREATE VIEW stored_record_sizes AS
+             SELECT id AS scan_key,length(bytes) AS size FROM records WHERE 0;
+             UPDATE quarantine_records SET bytes=zeroblob(length(bytes))",
+        ] {
+            tx.execute_batch("SAVEPOINT damaged_record").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO damaged_record; RELEASE damaged_record")
+                .unwrap();
+            local().unwrap();
+        }
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        check().unwrap();
+
+        // 永続済みの破損も再open経路で拒否し、DBを補修・更新しない。
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE quarantine_records SET bytes=zeroblob(length(bytes))",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(check(), Err(StorageError::Corrupt)));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert_eq!(
+            blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
+            ["blobs", DB]
+        );
     }
 
     #[test]
