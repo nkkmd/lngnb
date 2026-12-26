@@ -7642,6 +7642,26 @@ mod tests {
              FROM retired_disclosure_history h
              JOIN retired_disclosure_generations r USING(namespace)
              JOIN disclosure_generations g USING(knowledge_id,scope_genesis) LIMIT 1",
+            "UPDATE evaluation_state SET dirty=0",
+            "CREATE TABLE restore_disclosure_namespaces(unexpected INTEGER)",
+        ] {
+            tx.execute_batch("SAVEPOINT damaged_disclosure").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO damaged_disclosure; RELEASE damaged_disclosure")
+                .unwrap();
+            local().unwrap();
+        }
+        // 公開取消しにより現行の開示対象行は存在しない。各派生状態の異常系
+        // だけ、旧履歴の実在Recordから非開示の行を一件作り、書込み件数も確認する。
+        assert_eq!(table_count(&tx, "disclosure_records"), 0);
+        for change in [
             "INSERT INTO disclosure_heads
              SELECT g.knowledge_id,g.scope_genesis,r.record_id
              FROM disclosure_generations g JOIN disclosure_records r USING(knowledge_id) LIMIT 1",
@@ -7649,14 +7669,31 @@ mod tests {
              SELECT r.record_id,g.scope_genesis,g.namespace,1,'lngnb-validation-1','{}',zeroblob(32)
              FROM disclosure_generations g JOIN disclosure_records r USING(knowledge_id) LIMIT 1",
             "UPDATE disclosure_records SET visible_scope=X''",
-            "UPDATE evaluation_state SET dirty=0",
-            "CREATE TABLE restore_disclosure_namespaces(unexpected INTEGER)",
         ] {
-            tx.execute_batch("SAVEPOINT damaged_disclosure").unwrap();
-            tx.execute_batch(change).unwrap();
+            tx.execute_batch("SAVEPOINT damaged_projection").unwrap();
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO disclosure_records(record_id,knowledge_id,genesis)
+                     SELECT h.record_id,r.knowledge_id,h.genesis
+                     FROM retired_disclosure_history h
+                     JOIN retired_disclosure_generations r USING(namespace) LIMIT 1",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+            local().unwrap();
+            assert_eq!(tx.execute(change, []).unwrap(), 1, "{change}");
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
             assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
-            tx.execute_batch("ROLLBACK TO damaged_disclosure; RELEASE damaged_disclosure")
+            tx.execute_batch("ROLLBACK TO damaged_projection; RELEASE damaged_projection")
                 .unwrap();
+            assert_eq!(table_count(&tx, "disclosure_records"), 0);
             local().unwrap();
         }
         tx.execute_batch(
