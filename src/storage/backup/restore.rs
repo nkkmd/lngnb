@@ -343,17 +343,11 @@ fn persist_relist_layout(
     let original = verify::open_database(&backup.database)?;
     let report = checked_detached_relist_transition(&mut conn, &backup, &target, &original, true)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let result = prepare_checked_relist_review_transition(
-        &tx,
-        &backup,
-        &original,
-        &report,
-        true,
-        || {
+    let result =
+        prepare_checked_relist_review_transition(&tx, &backup, &original, &report, true, || {
             before_commit(&tx)?;
             check_relist_database_inode(&target, destination, &database)
-        },
-    );
+        });
     if let Err(error) = result {
         tx.rollback()?;
         return Err(error);
@@ -381,7 +375,11 @@ fn persist_relist_layout(
     .map_err(|error| StorageError::RestoreRelistCommittedUnverified(Box::new(error)))
 }
 
-fn check_relist_database_inode(target: &OwnedFd, destination: &Path, database: &File) -> Result<()> {
+fn check_relist_database_inode(
+    target: &OwnedFd,
+    destination: &Path,
+    database: &File,
+) -> Result<()> {
     check_restore_target_identity(target, destination)?;
     let held = database.metadata()?;
     check_files(target)?;
@@ -544,13 +542,12 @@ fn checked_detached_relist_transition(
     };
     // 41の一覧表再作成分は通常移行の見積り（旧一覧bytesの3倍）を
     // DB全体のサイズで上から見積もり、従来の確保量へ加える。
-    let rewrite = if normal_layout
-        && backup.verification.schema_version == COMPLETE_LISTING_SCHEMA_VERSION
-    {
-        size.saturating_mul(3)
-    } else {
-        0
-    };
+    let rewrite =
+        if normal_layout && backup.verification.schema_version == COMPLETE_LISTING_SCHEMA_VERSION {
+            size.saturating_mul(3)
+        } else {
+            0
+        };
     check_capacity(
         target,
         Limits::default(),

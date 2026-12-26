@@ -980,11 +980,12 @@ mod admin_config;
 mod backup;
 pub use backup::{
     BackupBlob, BackupBudget, BackupSnapshot, BackupVerification, LegacyRelistStagingFormat,
-    PreparedRestoreReview, persist_detached_relist_normal_layout, persist_relist_staging_detachment,
-    prepare_backup_restore, prepare_backup_restore_for_review, rebuild_backup_restore_for_review,
-    upgrade_legacy_relist_staging, verify_backup, verify_detached_relist_normal_layout,
-    verify_detached_relist_review_transition, verify_detached_relist_staging,
-    verify_relist_staging_detachment, verify_reviewed_relist_normal_layout,
+    PreparedRestoreReview, persist_detached_relist_normal_layout,
+    persist_relist_staging_detachment, prepare_backup_restore, prepare_backup_restore_for_review,
+    rebuild_backup_restore_for_review, upgrade_legacy_relist_staging, verify_backup,
+    verify_detached_relist_normal_layout, verify_detached_relist_review_transition,
+    verify_detached_relist_staging, verify_relist_staging_detachment,
+    verify_reviewed_relist_normal_layout,
 };
 pub mod admin_transport;
 pub mod management;

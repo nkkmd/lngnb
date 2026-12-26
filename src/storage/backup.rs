@@ -13,10 +13,10 @@ mod restore;
 pub use restore::{
     LegacyRelistStagingFormat, PreparedRestoreReview, persist_detached_relist_normal_layout,
     persist_relist_staging_detachment, prepare_backup_restore, prepare_backup_restore_for_review,
-    rebuild_backup_restore_for_review,
-    upgrade_legacy_relist_staging, verify_detached_relist_normal_layout,
-    verify_detached_relist_review_transition, verify_detached_relist_staging,
-    verify_relist_staging_detachment, verify_reviewed_relist_normal_layout,
+    rebuild_backup_restore_for_review, upgrade_legacy_relist_staging,
+    verify_detached_relist_normal_layout, verify_detached_relist_review_transition,
+    verify_detached_relist_staging, verify_relist_staging_detachment,
+    verify_reviewed_relist_normal_layout,
 };
 mod verify;
 pub use verify::{BackupVerification, verify_backup};
