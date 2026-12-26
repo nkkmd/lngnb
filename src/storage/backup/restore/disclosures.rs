@@ -247,6 +247,75 @@ pub(super) fn apply(tx: &Transaction<'_>, scopes: usize, deadline: Instant) -> R
     check_time(deadline)
 }
 
+// 初回の開示系列と退役台帳の局所関係。元DBとの全行比較とは区別する。
+// 呼出側の読取りtransactionとSQL検査予算内で実行する。
+pub(super) fn check_initial_reviewed(conn: &Connection, deadline: Instant) -> Result<()> {
+    check_time(deadline)?;
+    check_archive_layout(conn, true)?;
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    for table in [
+        "disclosure_generations",
+        "retired_disclosure_generations",
+        "retired_disclosure_history",
+    ] {
+        let mut statement = conn.prepare(&format!("SELECT * FROM {table}"))?;
+        let columns = statement.column_count();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            check_time(deadline)?;
+            records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+            for index in 0..columns {
+                use rusqlite::types::ValueRef;
+                let length = match row.get_ref(index)? {
+                    ValueRef::Null => 0,
+                    ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+                    ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
+                };
+                bytes = bytes
+                    .checked_sub(length)
+                    .ok_or(StorageError::BudgetExceeded)?;
+            }
+        }
+    }
+
+    // 復元は現系列を範囲ごと保全して同じ範囲の新系列を作る。
+    // 通常操作も系列を削除しないため、既退役行を含む範囲集合と一致する。
+    // ただし集合の両側の同時欠損や、退役世代の真正性は元DBとの比較が必要。
+    let invalid: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM disclosure_generations g
+                  WHERE generation<>1 OR typeof(namespace)<>'blob' OR length(namespace)<>32
+                     OR EXISTS(SELECT 1 FROM retired_disclosure_generations r
+                               WHERE r.namespace=g.namespace))
+             OR EXISTS(SELECT namespace FROM disclosure_generations
+                       GROUP BY namespace HAVING count(*)<>1)
+             OR EXISTS(SELECT knowledge_id,scope_genesis FROM disclosure_generations
+                       EXCEPT SELECT knowledge_id,scope_genesis FROM retired_disclosure_generations)
+             OR EXISTS(SELECT knowledge_id,scope_genesis FROM retired_disclosure_generations
+                       EXCEPT SELECT knowledge_id,scope_genesis FROM disclosure_generations)
+             OR EXISTS(SELECT 1 FROM retired_disclosure_history h
+                       LEFT JOIN retired_disclosure_generations r ON h.namespace=r.namespace
+                       WHERE r.namespace IS NULL OR h.generation>r.generation
+                          OR (length(r.scope_genesis)=32 AND h.genesis<>r.scope_genesis))
+             OR EXISTS(SELECT 1 FROM disclosure_history)
+             OR EXISTS(SELECT 1 FROM metadata_search_index)
+             OR EXISTS(SELECT 1 FROM disclosure_heads)
+             OR EXISTS(SELECT 1 FROM disclosure_records
+                       WHERE visible_scope IS NOT NULL OR visible_payload IS NOT NULL
+                          OR visible_reason IS NOT NULL)
+             OR (SELECT count(*) FROM evaluation_state WHERE singleton=1 AND dirty=1)<>1
+             OR EXISTS(SELECT 1 FROM main.sqlite_schema
+                       WHERE name='restore_disclosure_namespaces')",
+        [],
+        |row| row.get(0),
+    )?;
+    if invalid {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)
+}
+
 // 元バックアップの現系列と退役系列を合算し、更新後の退役台帳と
 // 全行・全列で独立に照合する。新系列は元の範囲だけを非開示で開始する。
 pub(super) fn check_reviewed(
@@ -262,7 +331,7 @@ pub(super) fn check_reviewed(
     sql_inspection::run(conn, budget, || {
         sql_inspection::run(original, budget, || {
             check_archive_layout(original, false)?;
-            check_archive_layout(conn, true)?;
+            check_initial_reviewed(conn, deadline)?;
             let definition = |db: &Connection, table: &str| -> Result<Option<String>> {
                 Ok(db
                     .query_row(
@@ -324,30 +393,6 @@ pub(super) fn check_reviewed(
                 "SELECT knowledge_id,scope_genesis FROM disclosure_generations ORDER BY 1,2",
                 "SELECT knowledge_id,scope_genesis FROM disclosure_generations ORDER BY 1,2",
             )?;
-            // 退役台帳は元系列との全件一致を確認済みなので、新namespaceとの
-            // 交差を拒否すれば、元の現系列・既退役系列のどちらも再利用できない。
-            let invalid: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM disclosure_generations g
-                          WHERE generation<>1 OR typeof(namespace)<>'blob' OR length(namespace)<>32
-                             OR EXISTS(SELECT 1 FROM retired_disclosure_generations r
-                                       WHERE r.namespace=g.namespace))
-                     OR EXISTS(SELECT namespace FROM disclosure_generations
-                               GROUP BY namespace HAVING count(*)<>1)
-                     OR EXISTS(SELECT 1 FROM disclosure_history)
-                     OR EXISTS(SELECT 1 FROM metadata_search_index)
-                     OR EXISTS(SELECT 1 FROM disclosure_heads)
-                     OR EXISTS(SELECT 1 FROM disclosure_records
-                               WHERE visible_scope IS NOT NULL OR visible_payload IS NOT NULL
-                                  OR visible_reason IS NOT NULL)
-                     OR (SELECT count(*) FROM evaluation_state WHERE singleton=1 AND dirty=1)<>1
-                     OR EXISTS(SELECT 1 FROM main.sqlite_schema
-                               WHERE name='restore_disclosure_namespaces')",
-                [],
-                |row| row.get(0),
-            )?;
-            if invalid {
-                return Err(StorageError::Corrupt);
-            }
             check_time(deadline)
         })
     })
