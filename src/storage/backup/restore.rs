@@ -1313,9 +1313,8 @@ fn select_relist_inherited_policies(
     expected.extend(source_listing::checked_schedule_generations(
         conn, &sources, deadline,
     )?);
-    expected.extend(
-        source_listing::checked_public_observations(conn, &sources, deadline)?.generations,
-    );
+    expected
+        .extend(source_listing::checked_public_observations(conn, &sources, deadline)?.generations);
     expected.sort_unstable();
     if expected.windows(2).any(|pair| pair[0] == pair[1])
         || expected
@@ -1350,9 +1349,7 @@ fn check_initial_relist_inheritance(
     let budget = limits
         .sql_inspection
         .within(now, deadline.saturating_duration_since(now));
-    let present = sql_inspection::run(conn, budget, || {
-        publication_history::check_layout(conn)
-    })?;
+    let present = sql_inspection::run(conn, budget, || publication_history::check_layout(conn))?;
     let holds = checked_hold_generations(conn, deadline)?;
     sql_inspection::run(conn, budget, || {
         let generation: i64 = conn.query_row(
