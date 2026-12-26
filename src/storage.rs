@@ -848,7 +848,17 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
         [generation],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let expected_state = if [
+    if audit_namespace != namespace
+        || audit_storage_state(&audit_state) != state
+        || rules != "lngnb-validation-1"
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
+fn audit_storage_state(audit_state: &str) -> &str {
+    if [
         "admin_config_saved_local_only",
         "publication_saved_local_only",
         "pin_saved_local_only",
@@ -873,16 +883,12 @@ fn check_format(conn: &Connection, budget: SqlInspectionBudget) -> Result<()> {
         "evaluation_blob_pending",
         "evaluation_blob_complete",
     ]
-    .contains(&audit_state.as_str())
+    .contains(&audit_state)
     {
         "running"
     } else {
-        audit_state.as_str()
-    };
-    if audit_namespace != namespace || expected_state != state || rules != "lngnb-validation-1" {
-        return Err(StorageError::Corrupt);
+        audit_state
     }
-    Ok(())
 }
 fn configure(conn: &Connection) -> Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL;")?;

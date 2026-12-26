@@ -1168,6 +1168,71 @@ fn compare_relist_rows(
     Ok(())
 }
 
+// 元DBなしで検査できる初回の内部状態と直前・現世代監査の関係。
+// 呼出側の読取りtransactionとSQL検査予算内で実行する。
+fn check_initial_review_identity(conn: &Connection) -> Result<([u8; 32], i64, String)> {
+    let (namespace, generation, state, implementation): ([u8; 32], i64, String, String) = conn
+        .query_row(
+            "SELECT namespace,generation,state,implementation FROM storage_state WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    if generation <= 0
+        || state != "running"
+        || implementation != IMPLEMENTATION
+        || conn.query_row("SELECT count(*) FROM storage_state", [], |row| {
+            row.get::<_, u64>(0)
+        })? != 1
+        || conn.query_row(
+            "SELECT count(*) FROM history WHERE generation=?1",
+            [generation],
+            |row| row.get::<_, u64>(0),
+        )? != 1
+        || conn
+            .prepare("SELECT 1 FROM history WHERE generation>?2 OR (generation<>?2 AND namespace=?1)")?
+            .exists(params![namespace, generation])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    let prior: Option<([u8; 32], String, String)> = conn
+        .query_row(
+            "SELECT namespace,new_state,rules FROM history WHERE generation=?1",
+            [generation - 1],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let (prior_namespace, prior_state, prior_rules) = prior.ok_or(StorageError::Corrupt)?;
+    let old_state = audit_storage_state(&prior_state);
+    if prior_namespace == namespace
+        || prior_rules != "lngnb-validation-1"
+        || !["clean", "running"].contains(&old_state)
+    {
+        return Err(StorageError::Corrupt);
+    }
+
+    let entry: Option<(String, String)> = conn
+        .query_row(
+            "SELECT actor,at FROM history
+             WHERE generation=?1 AND namespace=?2 AND target IS NULL
+             AND old_state=?3 AND new_state='running'
+             AND reason='restore_pending_review' AND rules='lngnb-validation-1'
+             AND length(actor) BETWEEN 5 AND 14 AND length(at)=24",
+            params![generation, namespace, old_state],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (actor, at) = entry.ok_or(StorageError::Corrupt)?;
+    if !actor
+        .strip_prefix("uid:")
+        .and_then(|uid| uid.parse::<u32>().ok())
+        .is_some_and(|uid| format!("uid:{uid}") == actor)
+        || !crate::replication::listing::valid_expiry(&at)
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok((namespace, generation, old_state.to_owned()))
+}
+
 // 新しい内部namespaceと手動確認待ちの記録を、移行処理の戻り値ではなく
 // 元バックアップと照合する。新しい乱数や監査時刻の真正性を証明するものではない。
 fn check_reviewed_relist_identity(
@@ -1194,53 +1259,25 @@ fn check_reviewed_relist_identity(
                     return Err(StorageError::UnsupportedFormat);
                 }
             }
-            let identity = |db: &Connection| -> Result<([u8; 32], i64, String, String)> {
-                Ok(db.query_row(
-                    "SELECT namespace,generation,state,implementation FROM storage_state
-                     WHERE singleton=1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )?)
-            };
-            let (old_namespace, old_generation, old_state, implementation) = identity(original)?;
-            let (namespace, generation, state, restored_implementation) = identity(conn)?;
+            let (old_namespace, old_generation, old_state, implementation): (
+                [u8; 32],
+                i64,
+                String,
+                String,
+            ) = original.query_row(
+                "SELECT namespace,generation,state,implementation FROM storage_state
+                 WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            let (namespace, generation, prior_state) = check_initial_review_identity(conn)?;
             if namespace == old_namespace
                 || old_generation.checked_add(1) != Some(generation)
-                || state != "running"
-                || implementation != restored_implementation
-                || conn.query_row("SELECT count(*) FROM storage_state", [], |row| {
-                    row.get::<_, u64>(0)
-                })? != 1
-                || conn.query_row(
-                    "SELECT count(*) FROM history WHERE generation=?1",
-                    [generation],
-                    |row| row.get::<_, u64>(0),
-                )? != 1
+                || implementation != IMPLEMENTATION
+                || prior_state != old_state
                 || original
                     .prepare("SELECT 1 FROM history WHERE namespace=?1 OR generation>=?2")?
                     .exists(params![namespace, generation])?
-            {
-                return Err(StorageError::Corrupt);
-            }
-
-            // 新世代は正しい手動確認待ちの監査一件だけ。過去の全行は別途比較する。
-            let entry: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT actor,at FROM history
-                     WHERE generation=?1 AND namespace=?2 AND target IS NULL
-                     AND old_state=?3 AND new_state='running'
-                     AND reason='restore_pending_review' AND rules='lngnb-validation-1'
-                     AND length(actor) BETWEEN 5 AND 14 AND length(at)=24",
-                    params![generation, namespace, old_state],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            let (actor, at) = entry.ok_or(StorageError::Corrupt)?;
-            if !actor
-                .strip_prefix("uid:")
-                .and_then(|uid| uid.parse::<u32>().ok())
-                .is_some_and(|uid| format!("uid:{uid}") == actor)
-                || !crate::replication::listing::valid_expiry(&at)
             {
                 return Err(StorageError::Corrupt);
             }
@@ -3558,6 +3595,89 @@ mod tests {
         assert!(local().is_ok());
         assert!(matches!(
             check_independent_relist_review_transition(&tx, &backup, &original),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            check_format(&tx, SqlInspectionBudget::default()),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_initial_identity_checks_local_audit_boundary() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        let backup = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = verify::open_database(&backup.database).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        configure(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let local = || {
+            sql_inspection::run(&tx, SqlInspectionBudget::default(), || {
+                check_initial_review_identity(&tx)
+            })
+        };
+        assert!(local().is_ok());
+        for change in [
+            "UPDATE storage_state SET implementation='changed'",
+            "UPDATE storage_state SET state='clean'",
+            "UPDATE storage_state SET generation=generation+1",
+            "UPDATE history SET reason='changed'
+             WHERE generation=(SELECT generation FROM storage_state)",
+            "UPDATE history SET actor='uid:0001'
+             WHERE generation=(SELECT generation FROM storage_state)",
+            "UPDATE history SET at='2000-99-01T00:00:00.000Z'
+             WHERE generation=(SELECT generation FROM storage_state)",
+            "UPDATE history SET old_state='changed'
+             WHERE generation=(SELECT generation FROM storage_state)",
+            "UPDATE history SET rules='changed'
+             WHERE generation=(SELECT generation-1 FROM storage_state)",
+            "UPDATE history SET new_state='changed'
+             WHERE generation=(SELECT generation-1 FROM storage_state)",
+            "UPDATE history SET namespace=(SELECT namespace FROM storage_state)
+             WHERE generation=(SELECT generation-1 FROM storage_state)",
+            "UPDATE history SET namespace=(SELECT namespace FROM storage_state)
+             WHERE generation=(SELECT min(generation) FROM history)",
+            "INSERT INTO history
+             SELECT generation+1,namespace,target,old_state,new_state,actor,reason,rules,at
+             FROM history WHERE generation=(SELECT generation FROM storage_state)",
+        ] {
+            tx.execute_batch("SAVEPOINT damaged_identity").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO damaged_identity; RELEASE damaged_identity")
+                .unwrap();
+            assert!(local().is_ok());
+        }
+
+        // 局所の関係が正常でも過去の監査内容そのものは元DBとの比較が必要。
+        tx.execute_batch(
+            "UPDATE history SET actor=actor||':changed'
+             WHERE generation=(SELECT min(generation) FROM history)",
+        )
+        .unwrap();
+        assert!(local().is_ok());
+        assert!(matches!(
+            check_reviewed_relist_identity(&tx, &original, backup.deadline),
             Err(StorageError::Corrupt)
         ));
         assert!(matches!(
