@@ -416,8 +416,8 @@ fn check_reopened_relist_review(
         target,
         destination,
         backup.deadline,
-        |blobs| check_blob_inventory(blobs, &backup.inventory, backup.deadline, false),
-        |conn| {
+        |blobs, _| check_blob_inventory(blobs, &backup.inventory, backup.deadline, false),
+        |conn, _, _| {
             let original = verify::open_database(&backup.database)?;
             check_independent_relist_review_transition(conn, backup, &original)?;
             Ok(())
@@ -436,8 +436,51 @@ pub fn verify_initial_relist_local_layout(destination: &Path, timeout: Duration)
         &target,
         destination,
         deadline,
-        |_| Ok(()),
-        |conn| check_initial_relist_review(conn, deadline),
+        |_, _| Ok(()),
+        |conn, _, _| check_initial_relist_review(conn, deadline),
+    )
+}
+
+/// 初回手動確認待ちの局所DB検査と、現在のBlob台帳に対する実体照合。
+/// 元バックアップとの全件比較や通常利用の許可ではない。
+pub fn verify_initial_relist_local_contents(
+    destination: &Path,
+    max_blobs: usize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = deadline_after(timeout)?;
+    let target = directory(destination)?;
+    check_area(&target)?;
+    fs::flock(&target, FlockOperation::NonBlockingLockExclusive)?;
+    let budget = BackupBudget {
+        blobs: max_blobs,
+        bytes: max_bytes,
+        snapshot_time: timeout,
+    };
+    with_reopened_relist_database(
+        &target,
+        destination,
+        deadline,
+        |_, db_bytes| {
+            if db_bytes > max_bytes {
+                return Err(StorageError::BudgetExceeded);
+            }
+            Ok(())
+        },
+        |conn, blobs, db_bytes| {
+            check_initial_relist_review(conn, deadline)?;
+            let now = Instant::now();
+            let (expected, _) = sql_inspection::run(
+                conn,
+                SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now)),
+                || {
+                    check_evidence_inventory(conn)?;
+                    inventory(conn, budget, db_bytes, deadline)
+                },
+            )?;
+            check_blob_inventory(blobs, &expected, deadline, false)
+        },
     )
 }
 
@@ -468,8 +511,8 @@ fn with_reopened_relist_database(
     target: &OwnedFd,
     destination: &Path,
     deadline: Instant,
-    inspect_blobs: impl FnOnce(&OwnedFd) -> Result<()>,
-    inspect: impl FnOnce(&Connection) -> Result<()>,
+    inspect_blobs: impl FnOnce(&OwnedFd, u64) -> Result<()>,
+    inspect: impl FnOnce(&Connection, &OwnedFd, u64) -> Result<()>,
 ) -> Result<()> {
     check_time(deadline)?;
     check_restore_target_identity(target, destination)?;
@@ -478,10 +521,12 @@ fn with_reopened_relist_database(
         return Err(StorageError::UnsafePath);
     }
     let database = blobs::checked_file(target, DB)?;
-    let before = fingerprint(&database.metadata()?);
+    let metadata = database.metadata()?;
+    let before = fingerprint(&metadata);
+    let db_bytes = metadata.len();
     let target_blobs = blobs::blob_directory(target, "blobs")?;
     let blobs_before = fingerprint(&std::fs::metadata(anchored(&target_blobs, "."))?);
-    inspect_blobs(&target_blobs)?;
+    inspect_blobs(&target_blobs, db_bytes)?;
     let mut conn = connection(target, false)?;
     conn.pragma_update(None, "query_only", true)?;
     configure_local(&conn)?;
@@ -498,7 +543,7 @@ fn with_reopened_relist_database(
         let budget =
             SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
         sql_inspection::run(&tx, budget, || verify::check_database_integrity(&tx))?;
-        inspect(&tx)
+        inspect(&tx, &target_blobs, db_bytes)
     })();
     tx.rollback()?;
     conn.close()
@@ -2014,6 +2059,14 @@ mod tests {
         temp: &Temp,
         damage: &str,
     ) -> std::path::PathBuf {
+        backup_registered_sources_with_blob_budget(temp, damage, 0)
+    }
+
+    fn backup_registered_sources_with_blob_budget(
+        temp: &Temp,
+        damage: &str,
+        max_blobs: usize,
+    ) -> std::path::PathBuf {
         let conn = Connection::open(temp.data().join(DB)).unwrap();
         let snapshot = format!("st1_{}", "a".repeat(52));
         let cursor = format!("cu1_{}", "a".repeat(52));
@@ -2061,7 +2114,7 @@ mod tests {
             Limits::default(),
             &backup,
             BackupBudget {
-                blobs: 0,
+                blobs: max_blobs,
                 bytes: MAX_BYTES,
                 snapshot_time: TIMEOUT,
             },
@@ -3651,6 +3704,79 @@ mod tests {
             check_reopened_relist_identity(&target, &destination, &held, &before),
             Err(StorageError::UnsafePath)
         ));
+    }
+
+    #[test]
+    fn restore_relist_initial_contents_checks_local_blob_inventory() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        let body = b"retained initial contents";
+        let id = crate::id::blob_id(body);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        writer.put_blob(id, &body[..]).unwrap();
+        writer.finish().unwrap();
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            1,
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        assert!(matches!(
+            verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        let name = blobs::hex(&id.bytes);
+        let blob = destination.join("blobs").join(&name);
+        let check = || verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT);
+        check().unwrap();
+        for (count, bytes) in [(0, MAX_BYTES), (1, saved.len() as u64)] {
+            assert!(matches!(
+                verify_initial_relist_local_contents(&destination, count, bytes, TIMEOUT),
+                Err(StorageError::BudgetExceeded)
+            ));
+        }
+        assert!(matches!(
+            verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, Duration::ZERO),
+            Err(StorageError::BudgetExceeded)
+        ));
+        // 局所DB検査だけではBlob実体の異常を判定しない。
+        stdfs::write(&blob, vec![0; body.len()]).unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        assert!(matches!(check(), Err(StorageError::Corrupt)));
+        assert_eq!(stdfs::read(&blob).unwrap(), vec![0; body.len()]);
+        stdfs::write(&blob, body).unwrap();
+        check().unwrap();
+        let held = temp.root.join("held-blob");
+        stdfs::rename(&blob, &held).unwrap();
+        assert!(matches!(check(), Err(StorageError::Corrupt)));
+        stdfs::rename(&held, &blob).unwrap();
+        let extra = destination.join("blobs").join("extra");
+        stdfs::write(&extra, b"preserve").unwrap();
+        assert!(matches!(check(), Err(StorageError::Corrupt)));
+        assert_eq!(stdfs::read(&extra).unwrap(), b"preserve");
+        stdfs::remove_file(&extra).unwrap();
+        check().unwrap();
+        assert_eq!(stdfs::read(&blob).unwrap(), body);
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert_eq!(stdfs::read(source.join("blobs").join(name)).unwrap(), body);
+        assert_eq!(
+            blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
+            ["blobs", DB]
+        );
+        verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
     }
 
     #[test]
