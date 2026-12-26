@@ -1096,27 +1096,12 @@ impl RecordStore {
         })
     }
     fn check_records(&self) -> Result<()> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT scan_key,size FROM stored_record_sizes ORDER BY scan_key")?;
-        let mut rows = statement.query([])?;
-        let mut total = 0u64;
-        let mut count = 0u64;
-        while let Some(row) = rows.next()? {
-            count = count.checked_add(1).ok_or(StorageError::BudgetExceeded)?;
-            let id: Vec<u8> = row.get(0)?;
-            let length: i64 = row.get(1)?;
-            if length <= 0 || length > MAX_RECORD as i64 {
-                return Err(StorageError::Corrupt);
-            }
-            total = total
-                .checked_add(length as u64)
-                .ok_or(StorageError::BudgetExceeded)?;
-            if count > self.limits.scan_records || total > self.limits.scan_bytes {
-                return Err(StorageError::BudgetExceeded);
-            }
-            Self::checked_stored_record(&self.conn, &id)?;
-        }
+        Self::check_stored_records(
+            &self.conn,
+            self.limits,
+            "SELECT scan_key,size FROM stored_record_sizes ORDER BY scan_key",
+            || Ok(()),
+        )?;
         let check: String = sql_inspection::run(&self.conn, self.limits.sql_inspection, || {
             Ok(self
                 .conn
@@ -1126,6 +1111,38 @@ impl RecordStore {
             return Err(StorageError::Corrupt);
         }
         Ok(())
+    }
+
+    // 呼出側の排他保持または読取りtransaction内で全保存コピーを確認する。
+    // 列挙SQLは内部の固定SQLに限る。通常起動時と復元局所検査で検査本体を共用する。
+    fn check_stored_records(
+        conn: &Connection,
+        limits: Limits,
+        scan_sql: &str,
+        check_time: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        check_time()?;
+        let mut statement = conn.prepare(scan_sql)?;
+        let mut rows = statement.query([])?;
+        let mut total = 0u64;
+        let mut count = 0u64;
+        while let Some(row) = rows.next()? {
+            check_time()?;
+            count = count.checked_add(1).ok_or(StorageError::BudgetExceeded)?;
+            let id: Vec<u8> = row.get(0)?;
+            let length: i64 = row.get(1)?;
+            if length <= 0 || length > MAX_RECORD as i64 {
+                return Err(StorageError::Corrupt);
+            }
+            total = total
+                .checked_add(length as u64)
+                .ok_or(StorageError::BudgetExceeded)?;
+            if count > limits.scan_records || total > limits.scan_bytes {
+                return Err(StorageError::BudgetExceeded);
+            }
+            Self::checked_stored_record(conn, &id)?;
+        }
+        check_time()
     }
     pub fn startup_state(&self) -> Result<StartupState> {
         if self.blob_recovery.needs_review() || state(&self.conn)? == StartupState::NeedsReview {
