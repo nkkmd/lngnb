@@ -4279,11 +4279,8 @@ mod tests {
         )
         .unwrap();
         // 失効処理に先立ち、期限以外の整合する改変も拒否する。
-        conn.execute(
-            "UPDATE submission_tokens SET revoked=1 WHERE revoked=0",
-            [],
-        )
-        .unwrap();
+        conn.execute("UPDATE submission_tokens SET revoked=1 WHERE revoked=0", [])
+            .unwrap();
         conn.close().unwrap();
         let damaged = stdfs::read(destination.join(DB)).unwrap();
         assert!(matches!(
