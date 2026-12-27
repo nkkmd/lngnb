@@ -690,8 +690,7 @@ fn check_submission_token_copy(
             check_initial_submission_tokens(conn)?;
             let mut records = limits.scan_records;
             let mut bytes = limits.scan_bytes;
-            const TOKENS: &str =
-                "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier";
+            const TOKENS: &str = "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier";
             const SCOPE: &str =
                 "SELECT verifier,knowledge FROM submission_token_scope ORDER BY verifier,knowledge";
             let expected = if revoked {
@@ -4338,8 +4337,7 @@ mod tests {
         conn.close().unwrap();
         // 正常な巻戻し試行と確定直前の失敗では、元の資格状態を維持する。
         let before = stdfs::read(destination.join(DB)).unwrap();
-        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
-            .unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), before);
         assert!(matches!(
             persist_relist_layout(
