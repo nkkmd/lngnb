@@ -587,6 +587,19 @@ fn check_initial_submission_tokens(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+// 復元元との時計連続性を証明できない初回58では、期限の有無にかかわらず
+// 投稿資格の再利用を許さない。形や範囲の検査と、全件失効の検査を分ける。
+fn check_revoked_submission_tokens(conn: &Connection) -> Result<()> {
+    check_initial_submission_tokens(conn)?;
+    if conn
+        .prepare("SELECT 1 FROM submission_tokens WHERE revoked!=1 LIMIT 1")?
+        .exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
 // 仮保存約束の期限や受付の照会期間を変更せず、保存時の関係だけを調べる。
 fn check_initial_submission_receipts(conn: &Connection) -> Result<()> {
     if conn
@@ -658,12 +671,13 @@ fn check_initial_submission_budgets(conn: &Connection, deadline: Instant) -> Res
     check_time(deadline)
 }
 
-// 失効処理に先立って元の資格状態を全件照合する。現在の認証可否や
-// 時計の連続性は判定しない。元DBにない資格や既存の失効の改変も拒否する。
+// 失効前は元のフラグも含めて照合し、失効後は元DBから全件失効の状態を
+// 独立に導く。他の全列・全行は同一でなければならない。
 fn check_submission_token_copy(
     conn: &Connection,
     original: &Connection,
     deadline: Instant,
+    revoked: bool,
 ) -> Result<()> {
     let now = Instant::now();
     let limits = Limits::default();
@@ -676,12 +690,18 @@ fn check_submission_token_copy(
             check_initial_submission_tokens(conn)?;
             let mut records = limits.scan_records;
             let mut bytes = limits.scan_bytes;
-            for query in [
-                "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier",
-                "SELECT verifier,knowledge FROM submission_token_scope ORDER BY verifier,knowledge",
-            ] {
-                let mut left = original.prepare(query)?;
-                let mut right = conn.prepare(query)?;
+            const TOKENS: &str =
+                "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier";
+            const SCOPE: &str =
+                "SELECT verifier,knowledge FROM submission_token_scope ORDER BY verifier,knowledge";
+            let expected = if revoked {
+                "SELECT verifier,expires_at,scoped,1 FROM submission_tokens ORDER BY verifier"
+            } else {
+                TOKENS
+            };
+            for (left_query, right_query) in [(expected, TOKENS), (SCOPE, SCOPE)] {
+                let mut left = original.prepare(left_query)?;
+                let mut right = conn.prepare(right_query)?;
                 compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
             }
             Ok(())
@@ -689,14 +709,14 @@ fn check_submission_token_copy(
     })
 }
 
-// 初回58では投稿資格・受付・仮保存約束・予算台帳を変更しない。元DBと全行を比較する。
+// 初回58では投稿資格の失効以外は変更しない。元DBと全行を比較する。
 // 資格の真正性、退役済み関連受付の内訳、時計の整合性は証明しない。
 fn check_reviewed_submission_rows(
     conn: &Connection,
     original: &Connection,
     deadline: Instant,
 ) -> Result<()> {
-    check_submission_token_copy(conn, original, deadline)?;
+    check_submission_token_copy(conn, original, deadline, true)?;
     let now = Instant::now();
     let limits = Limits::default();
     let budget = limits
@@ -742,7 +762,7 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     })?;
     sql_inspection::run(conn, budget(), || {
         check_initial_relist_storage_layout(conn, deadline)?;
-        check_initial_submission_tokens(conn)?;
+        check_revoked_submission_tokens(conn)?;
         check_initial_submission_receipts(conn)?;
         check_initial_submission_budgets(conn, deadline)
     })?;
@@ -925,7 +945,7 @@ fn prepare_checked_relist_review_transition(
     }
     if normal_layout {
         // 後段で失効状態を変更しても、変更前の不整合を覆い隠さないための境界。
-        check_submission_token_copy(tx, original, backup.deadline)?;
+        check_submission_token_copy(tx, original, backup.deadline, false)?;
     }
     tx.pragma_update(None, "user_version", backup.verification.schema_version)?;
     let before: ([u8; 32], i64) = tx.query_row(
@@ -980,6 +1000,16 @@ fn prepare_checked_relist_review_transition(
     })?;
     if normal_layout {
         source_listing::prepare_relist_normal_layout(tx, report, backup.deadline)?;
+        // 転送元の時計連続性は証明できない。未知trigger等を拒否してから、
+        // 予算付き全行照合済みの資格だけを同じ確定境界で失効させる。
+        let now = Instant::now();
+        let budget = SqlInspectionBudget::default()
+            .within(now, backup.deadline.saturating_duration_since(now));
+        sql_inspection::run(tx, budget, || {
+            check_initial_relist_storage_layout(tx, backup.deadline)
+        })?;
+        tx.execute("UPDATE submission_tokens SET revoked=1 WHERE revoked=0", [])?;
+        check_time(backup.deadline)?;
         let independent = check_independent_relist_review_transition(tx, backup, original)?;
         // 確定前は初回判定結果とも一致させる。確定後の独立検査には依存させない。
         if &independent != report {
@@ -4235,9 +4265,11 @@ mod tests {
              INSERT INTO submission_tokens VALUES
                  (zeroblob(32),NULL,0,0),
                  (CAST(x'01'||zeroblob(31) AS BLOB),x'0000000000000000',1,0),
-                 (CAST(x'02'||zeroblob(31) AS BLOB),x'ffffffffffffffff',1,1);
+                 (CAST(x'02'||zeroblob(31) AS BLOB),x'ffffffffffffffff',1,1),
+                 (CAST(x'03'||zeroblob(31) AS BLOB),x'ffffffffffffffff',1,0);
              INSERT INTO submission_token_scope VALUES
-                 (CAST(x'02'||zeroblob(31) AS BLOB),zeroblob(32))",
+                 (CAST(x'02'||zeroblob(31) AS BLOB),zeroblob(32)),
+                 (CAST(x'03'||zeroblob(31) AS BLOB),zeroblob(32))",
         );
         let original = stdfs::read(source.join(DB)).unwrap();
         let destination = temp.root.join("restore");
@@ -4250,7 +4282,7 @@ mod tests {
         // 制約・外部キーに違反しない期限改変でも元DBとの照合は拒否する。
         let conn = Connection::open(destination.join(DB)).unwrap();
         conn.execute(
-            "UPDATE submission_tokens SET expires_at=x'0000000000000001' WHERE scoped=1 AND revoked=0",
+            "UPDATE submission_tokens SET expires_at=x'0000000000000001' WHERE verifier=CAST(x'01'||zeroblob(31) AS BLOB)",
             [],
         )
         .unwrap();
@@ -4266,7 +4298,7 @@ mod tests {
         );
         assert_eq!(
             conn.query_row(
-                "SELECT expires_at FROM submission_tokens WHERE scoped=1 AND revoked=0",
+                "SELECT expires_at FROM submission_tokens WHERE verifier=CAST(x'01'||zeroblob(31) AS BLOB)",
                 [],
                 |row| row.get::<_, [u8; 8]>(0),
             )
@@ -4274,7 +4306,7 @@ mod tests {
             1u64.to_be_bytes()
         );
         conn.execute(
-            "UPDATE submission_tokens SET expires_at=x'0000000000000000' WHERE scoped=1 AND revoked=0",
+            "UPDATE submission_tokens SET expires_at=x'0000000000000000' WHERE verifier=CAST(x'01'||zeroblob(31) AS BLOB)",
             [],
         )
         .unwrap();
@@ -4298,14 +4330,39 @@ mod tests {
             RELIST_DETACHED_VERSION
         );
         conn.execute(
-            "UPDATE submission_tokens SET revoked=0 WHERE expires_at IS NULL
-                OR expires_at=x'0000000000000000'",
+            "UPDATE submission_tokens SET revoked=0
+             WHERE verifier!=CAST(x'02'||zeroblob(31) AS BLOB)",
             [],
         )
         .unwrap();
         conn.close().unwrap();
+        // 正常な巻戻し試行と確定直前の失敗では、元の資格状態を維持する。
+        let before = stdfs::read(destination.join(DB)).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), before);
+        assert!(matches!(
+            persist_relist_layout(
+                &source,
+                &destination,
+                0,
+                MAX_BYTES,
+                TIMEOUT,
+                |tx| {
+                    check_revoked_submission_tokens(tx)?;
+                    Err(StorageError::Capacity)
+                },
+                || panic!("commit前の失敗後に進んだ"),
+            ),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), before);
         persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
             .unwrap();
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(table_count(&conn, "submission_tokens"), 4);
+        check_revoked_submission_tokens(&conn).unwrap();
+        conn.close().unwrap();
         let local = || verify_initial_relist_local_layout(&destination, TIMEOUT);
         let independent =
             || verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT);
@@ -4320,18 +4377,25 @@ mod tests {
                 false,
             ),
             (
-                "UPDATE submission_tokens SET revoked=0 WHERE revoked=1",
-                "UPDATE submission_tokens SET revoked=1 WHERE expires_at=x'ffffffffffffffff'",
+                "UPDATE submission_tokens SET revoked=0 WHERE verifier=zeroblob(32)",
+                "UPDATE submission_tokens SET revoked=1 WHERE verifier=zeroblob(32)",
+                false,
+            ),
+            (
+                "UPDATE submission_tokens SET expires_at=x'0000000000000001' WHERE verifier=zeroblob(32)",
+                "UPDATE submission_tokens SET expires_at=NULL WHERE verifier=zeroblob(32)",
                 true,
             ),
             (
                 "DELETE FROM submission_token_scope",
-                "INSERT INTO submission_token_scope VALUES(CAST(x'02'||zeroblob(31) AS BLOB),zeroblob(32))",
+                "INSERT INTO submission_token_scope VALUES
+                    (CAST(x'02'||zeroblob(31) AS BLOB),zeroblob(32)),
+                    (CAST(x'03'||zeroblob(31) AS BLOB),zeroblob(32))",
                 true,
             ),
             (
                 "DELETE FROM submission_tokens WHERE scoped=0",
-                "INSERT INTO submission_tokens VALUES(zeroblob(32),NULL,0,0)",
+                "INSERT INTO submission_tokens VALUES(zeroblob(32),NULL,0,1)",
                 true,
             ),
         ] {
