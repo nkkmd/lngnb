@@ -529,7 +529,13 @@ fn check_initial_relist_record_layout(conn: &Connection, deadline: Instant) -> R
     let mut bytes = limits.scan_bytes;
     let mut expected = reference.prepare(QUERY)?;
     let mut actual = conn.prepare(QUERY)?;
-    match compare_relist_rows(&mut expected, &mut actual, &mut records, &mut bytes, deadline) {
+    match compare_relist_rows(
+        &mut expected,
+        &mut actual,
+        &mut records,
+        &mut bytes,
+        deadline,
+    ) {
         Err(StorageError::Corrupt) => Err(StorageError::UnsupportedFormat),
         result => result,
     }
