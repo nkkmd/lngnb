@@ -562,6 +562,61 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
     Ok(())
 }
 
+// 構造照合後の局所行検査。期限はu64のbig endianであり、期限なし・
+// 空の許可集合・失効済みの行も正当な保存状態。現在の認証可否とは区別する。
+fn check_initial_submission_tokens(conn: &Connection) -> Result<()> {
+    if conn
+        .prepare(
+            "SELECT 1 FROM submission_tokens
+             WHERE typeof(verifier)!='blob' OR length(verifier)!=32
+                OR (expires_at IS NOT NULL
+                    AND (typeof(expires_at)!='blob' OR length(expires_at)!=8))
+                OR typeof(scoped)!='integer' OR scoped NOT IN (0,1)
+                OR typeof(revoked)!='integer' OR revoked NOT IN (0,1)
+             UNION ALL
+             SELECT 1 FROM submission_token_scope s
+             LEFT JOIN submission_tokens t ON t.verifier=s.verifier
+             WHERE typeof(s.knowledge)!='blob' OR length(s.knowledge)!=32
+                OR t.verifier IS NULL OR t.scoped!=1
+             LIMIT 1",
+        )?
+        .exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
+// 初回58では投稿資格に対する変更をまだ行わない。元DBの照合値・期限・
+// 失効状態・許可集合を過不足なく比較する。資格の真正性や時計は証明しない。
+fn check_reviewed_submission_tokens(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            check_initial_submission_tokens(conn)?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            for query in [
+                "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier",
+                "SELECT verifier,knowledge FROM submission_token_scope ORDER BY verifier,knowledge",
+            ] {
+                let mut left = original.prepare(query)?;
+                let mut right = conn.prepare(query)?;
+                compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+            }
+            Ok(())
+        })
+    })
+}
+
 // 同一の読取りtransaction内で初回の局所条件を確認する。
 // 元DBの照合を省略してよいことや、復元完了を示す結果ではない。
 fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<()> {
@@ -573,7 +628,8 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
         source_listing::check_initial_relist_layout(conn, deadline)
     })?;
     sql_inspection::run(conn, budget(), || {
-        check_initial_relist_storage_layout(conn, deadline)
+        check_initial_relist_storage_layout(conn, deadline)?;
+        check_initial_submission_tokens(conn)
     })?;
     sql_inspection::run(conn, budget(), || check_initial_review_identity(conn))?;
     sql_inspection::run(conn, budget(), || {
@@ -848,6 +904,7 @@ fn check_independent_relist_review_transition(
     sql_inspection::run(conn, budget, || {
         check_initial_relist_storage_layout(conn, backup.deadline)
     })?;
+    check_reviewed_submission_tokens(conn, original, backup.deadline)?;
     check_ready_relist_review_transition(conn, backup, original)?;
     Ok(report)
 }
@@ -4047,6 +4104,118 @@ mod tests {
             blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
             ["blobs", DB]
         );
+    }
+
+    #[test]
+    fn restore_relist_submission_tokens_preserve_policy_and_reject_changes() {
+        let temp = Temp::new();
+        // 試験専用の照合値。期限なし、過去期限、u64最大、空範囲、失効済みを含む。
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64);
+             INSERT INTO submission_tokens VALUES
+                 (zeroblob(32),NULL,0,0),
+                 (CAST(x'01'||zeroblob(31) AS BLOB),x'0000000000000000',1,0),
+                 (CAST(x'02'||zeroblob(31) AS BLOB),x'ffffffffffffffff',1,1);
+             INSERT INTO submission_token_scope VALUES
+                 (CAST(x'02'||zeroblob(31) AS BLOB),zeroblob(32))",
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+
+        // 制約・外部キーに違反しない期限改変でも元DBとの照合は拒否する。
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute(
+            "UPDATE submission_tokens SET expires_at=x'0000000000000001' WHERE scoped=1 AND revoked=0",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_DETACHED_VERSION
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT expires_at FROM submission_tokens WHERE scoped=1 AND revoked=0",
+                [],
+                |row| row.get::<_, [u8; 8]>(0),
+            )
+            .unwrap(),
+            1u64.to_be_bytes()
+        );
+        conn.execute(
+            "UPDATE submission_tokens SET expires_at=x'0000000000000000' WHERE scoped=1 AND revoked=0",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let local = || verify_initial_relist_local_layout(&destination, TIMEOUT);
+        let independent =
+            || verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT);
+        local().unwrap();
+        independent().unwrap();
+
+        // 局所的には正当な状態への改変も、独立検査では拒否する。
+        for (change, undo, locally_valid) in [
+            (
+                "INSERT INTO submission_token_scope VALUES(zeroblob(32),zeroblob(32))",
+                "DELETE FROM submission_token_scope WHERE verifier=zeroblob(32)",
+                false,
+            ),
+            (
+                "UPDATE submission_tokens SET revoked=0 WHERE revoked=1",
+                "UPDATE submission_tokens SET revoked=1 WHERE expires_at=x'ffffffffffffffff'",
+                true,
+            ),
+            (
+                "DELETE FROM submission_token_scope",
+                "INSERT INTO submission_token_scope VALUES(CAST(x'02'||zeroblob(31) AS BLOB),zeroblob(32))",
+                true,
+            ),
+            (
+                "DELETE FROM submission_tokens WHERE scoped=0",
+                "INSERT INTO submission_tokens VALUES(zeroblob(32),NULL,0,0)",
+                true,
+            ),
+        ] {
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(change).unwrap();
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            if locally_valid {
+                local().unwrap();
+            } else {
+                assert!(matches!(local(), Err(StorageError::Corrupt)));
+            }
+            assert!(matches!(independent(), Err(StorageError::Corrupt)));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(undo).unwrap();
+            conn.close().unwrap();
+            independent().unwrap();
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
