@@ -644,7 +644,9 @@ fn check_initial_submission_budgets(conn: &Connection, deadline: Instant) -> Res
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         check_time(deadline)?;
-        remaining = remaining.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or(StorageError::BudgetExceeded)?;
         let source: String = row.get(0)?;
         if !source
             .parse::<std::net::IpAddr>()
