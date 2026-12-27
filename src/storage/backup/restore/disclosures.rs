@@ -72,7 +72,7 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<(usize,
     Ok((scopes.len(), policies))
 }
 
-const ARCHIVE_SCHEMA: &str = "
+pub(super) const ARCHIVE_SCHEMA: &str = "
         CREATE TABLE IF NOT EXISTS retired_disclosure_generations (
             namespace BLOB PRIMARY KEY NOT NULL CHECK(length(namespace)=32),
             knowledge_id BLOB NOT NULL CHECK(length(knowledge_id)=32),
