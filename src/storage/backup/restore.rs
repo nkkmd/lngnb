@@ -518,10 +518,13 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
     source_listing::prepare_relist_reference_schema(&tx)?;
     tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
     tx.commit()?;
-    // Record・Blob一次表と根拠、起動検査台帳の同じ対象集合を両照合で使う。
+    // 一次表・根拠・起動検査・保持整理の同じ対象集合を両照合で使う。
     const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
         ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
-        ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files')";
+        ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files'),
+        ('manual_blob_holds'),('temporary_blob_holds'),('open_blob_charges'),
+        ('blob_cleanup_plans'),('blob_cleanup_runs'),('blob_receipt_facts'),
+        ('quarantine_blob_usage')";
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
     const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
@@ -3866,6 +3869,27 @@ mod tests {
             r#"CREATE VIEW extra_blob_view AS SELECT * FROM "BLOBS""#,
             r#"CREATE TABLE extra_blob_child (id BLOB REFERENCES "BLOB_OBJECTS"(id))"#,
             "CREATE TABLE extra_inspection_child (id INTEGER REFERENCES record_inspection(singleton))",
+            "ALTER TABLE manual_blob_holds ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE temporary_blob_holds ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE open_blob_charges ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE blob_cleanup_plans ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE blob_cleanup_runs ADD COLUMN unexpected INTEGER",
+            "DROP TRIGGER temporary_no_update",
+            "DROP TRIGGER temporary_no_delete",
+            "DROP TRIGGER cleanup_no_delete",
+            "DROP TRIGGER cleanup_only_cancel;
+             CREATE TRIGGER cleanup_only_cancel BEFORE UPDATE ON blob_cleanup_plans
+             BEGIN SELECT 1; END",
+            "DROP TRIGGER cleanup_run_no_delete",
+            "DROP TRIGGER cleanup_run_only_finish",
+            "DROP INDEX one_pending_blob_cleanup",
+            "DROP INDEX open_charges_by_source",
+            "DROP VIEW blob_receipt_facts",
+            "CREATE TRIGGER extra_hold_trigger AFTER INSERT ON history
+             BEGIN DELETE FROM manual_blob_holds; END",
+            r#"CREATE VIEW extra_cleanup_view AS SELECT * FROM "BLOB_CLEANUP_RUNS""#,
+            r#"CREATE TABLE extra_cleanup_child (id BLOB REFERENCES "BLOB_CLEANUP_PLANS"(plan_id))"#,
+            "CREATE TABLE extra_hold_child (id BLOB REFERENCES temporary_blob_holds(hold_id))",
             "DROP VIEW quarantine_blob_usage",
             "DROP VIEW stored_record_sizes;
              CREATE VIEW stored_record_sizes AS
@@ -3924,11 +3948,11 @@ mod tests {
             Err(StorageError::RestoreRelistPending)
         ));
         persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
-        let add_unknown = |parent: &str| {
+        let add_unknown = |parent: &str, column: &str| {
             let conn = Connection::open(destination.join(DB)).unwrap();
             conn.execute_batch(&format!(
                 "CREATE TABLE unexpected_child (
-                    id BLOB REFERENCES {parent}(id) ON DELETE CASCADE
+                    id BLOB REFERENCES {parent}({column}) ON DELETE CASCADE
                  ) STRICT",
             ))
             .unwrap();
@@ -3948,8 +3972,12 @@ mod tests {
             conn.close().unwrap();
             identity
         };
-        for parent in ["records", "blob_objects"] {
-            add_unknown(parent);
+        for (parent, column) in [
+            ("records", "id"),
+            ("blob_objects", "id"),
+            ("temporary_blob_holds", "hold_id"),
+        ] {
+            add_unknown(parent, column);
             assert!(matches!(
                 verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
                 Err(StorageError::UnsupportedFormat)
@@ -3972,11 +4000,15 @@ mod tests {
         }
         persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
             .unwrap();
-        for parent in ["records", "blob_objects"] {
+        for (parent, column) in [
+            ("records", "id"),
+            ("blob_objects", "id"),
+            ("temporary_blob_holds", "hold_id"),
+        ] {
             verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
                 .unwrap();
-            add_unknown(parent);
+            add_unknown(parent, column);
             let damaged = stdfs::read(destination.join(DB)).unwrap();
             assert!(matches!(
                 verify_initial_relist_local_layout(&destination, TIMEOUT),
