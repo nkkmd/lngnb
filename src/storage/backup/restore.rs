@@ -518,13 +518,14 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
     source_listing::prepare_relist_reference_schema(&tx)?;
     tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
     tx.commit()?;
-    // 一次表・根拠・起動検査・保持整理の同じ対象集合を両照合で使う。
+    // 一次表・根拠・起動検査・保持整理・投稿受付の同じ対象集合を両照合で使う。
     const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
         ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
         ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files'),
         ('manual_blob_holds'),('temporary_blob_holds'),('open_blob_charges'),
         ('blob_cleanup_plans'),('blob_cleanup_runs'),('blob_receipt_facts'),
-        ('quarantine_blob_usage')";
+        ('quarantine_blob_usage'),('submission_tokens'),('submission_token_scope'),
+        ('submission_receipts'),('submission_rate_events')";
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
     const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
@@ -3890,6 +3891,20 @@ mod tests {
             r#"CREATE VIEW extra_cleanup_view AS SELECT * FROM "BLOB_CLEANUP_RUNS""#,
             r#"CREATE TABLE extra_cleanup_child (id BLOB REFERENCES "BLOB_CLEANUP_PLANS"(plan_id))"#,
             "CREATE TABLE extra_hold_child (id BLOB REFERENCES temporary_blob_holds(hold_id))",
+            "ALTER TABLE submission_tokens ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE submission_token_scope ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE submission_receipts ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE submission_rate_events ADD COLUMN unexpected INTEGER",
+            "DROP INDEX submission_receipt_blob_link",
+            "DROP INDEX submission_receipt_link_ref",
+            "DROP INDEX submission_record_receipt_expiry;
+             CREATE INDEX submission_record_receipt_expiry ON submission_receipts(received_at,id)",
+            "CREATE INDEX extra_submission_token_index ON submission_tokens(revoked)",
+            "CREATE TRIGGER extra_submission_trigger AFTER INSERT ON history
+             BEGIN UPDATE submission_tokens SET revoked=0; END",
+            r#"CREATE VIEW extra_submission_view AS SELECT * FROM "SUBMISSION_RECEIPTS""#,
+            "CREATE TABLE extra_submission_child (id BLOB REFERENCES submission_tokens(verifier))",
+            r#"CREATE TABLE extra_receipt_child (id BLOB REFERENCES "SUBMISSION_RECEIPTS"(id))"#,
             "DROP VIEW quarantine_blob_usage",
             "DROP VIEW stored_record_sizes;
              CREATE VIEW stored_record_sizes AS
@@ -3976,6 +3991,7 @@ mod tests {
             ("records", "id"),
             ("blob_objects", "id"),
             ("temporary_blob_holds", "hold_id"),
+            ("submission_tokens", "verifier"),
         ] {
             add_unknown(parent, column);
             assert!(matches!(
@@ -4004,6 +4020,7 @@ mod tests {
             ("records", "id"),
             ("blob_objects", "id"),
             ("temporary_blob_holds", "hold_id"),
+            ("submission_tokens", "verifier"),
         ] {
             verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
