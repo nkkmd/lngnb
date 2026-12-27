@@ -611,7 +611,52 @@ fn check_initial_submission_receipts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-// 初回58では投稿資格・受付・仮保存約束を変更しない。元DBと全行を比較する。
+// 頻度台帳のtickはwriter内の単調時計、課金tickは旧最大値からの経過。
+// 異なる時計を比較せず、現在時刻を使って消去・期限延長を行わない。
+fn check_initial_submission_budgets(conn: &Connection, deadline: Instant) -> Result<()> {
+    if conn
+        .prepare(
+            "WITH charges AS (
+                 SELECT c.tick,lag(c.tick) OVER (ORDER BY h.generation,h.hold_id) AS previous_tick
+                 FROM open_blob_charges c JOIN temporary_blob_holds h ON h.hold_id=c.hold_id
+             )
+             SELECT 1 FROM submission_rate_events
+             WHERE tick<0 OR (mode=0 AND length(source)=16
+                 AND substr(source,1,12)=x'00000000000000000000ffff')
+             UNION ALL
+             SELECT 1 WHERE (SELECT max(tick)-min(tick) FROM submission_rate_events)>=?1
+             UNION ALL
+             SELECT 1 FROM open_blob_charges c
+             LEFT JOIN temporary_blob_holds h ON h.hold_id=c.hold_id
+             LEFT JOIN blob_objects b ON b.id=h.blob_id
+             WHERE b.id IS NULL OR c.bytes IS NOT b.byte_length OR c.tick<0
+                OR length(CAST(c.source AS BLOB)) NOT BETWEEN 1 AND 39
+             UNION ALL
+             SELECT 1 FROM charges WHERE tick<previous_tick
+             LIMIT 1",
+        )?
+        .exists([submission_rate::SUBMISSION_WINDOW_NANOS])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    let mut remaining = Limits::default().scan_records;
+    let mut statement = conn.prepare("SELECT source FROM open_blob_charges")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        check_time(deadline)?;
+        remaining = remaining.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        let source: String = row.get(0)?;
+        if !source
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().to_string() == source)
+        {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    check_time(deadline)
+}
+
+// 初回58では投稿資格・受付・仮保存約束・予算台帳を変更しない。元DBと全行を比較する。
 // 資格の真正性、退役済み関連受付の内訳、時計の整合性は証明しない。
 fn check_reviewed_submission_rows(
     conn: &Connection,
@@ -627,7 +672,8 @@ fn check_reviewed_submission_rows(
         sql_inspection::run(original, budget, || {
             check_initial_submission_tokens(conn)?;
             check_initial_submission_receipts(conn)?;
-            // 投稿資格群と受付・約束群にそれぞれ既定の件数・bytes予算を適用する。
+            check_initial_submission_budgets(conn, deadline)?;
+            // 投稿資格群・受付約束群・予算群にそれぞれ既定の件数・bytes予算を適用する。
             for queries in [
                 [
                     "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier",
@@ -636,6 +682,10 @@ fn check_reviewed_submission_rows(
                 [
                     "SELECT * FROM submission_receipts ORDER BY id",
                     "SELECT * FROM temporary_blob_holds ORDER BY hold_id",
+                ],
+                [
+                    "SELECT mode,source,tick FROM submission_rate_events ORDER BY mode,source,tick",
+                    "SELECT * FROM open_blob_charges ORDER BY hold_id",
                 ],
             ] {
                 let mut records = limits.scan_records;
@@ -664,7 +714,8 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     sql_inspection::run(conn, budget(), || {
         check_initial_relist_storage_layout(conn, deadline)?;
         check_initial_submission_tokens(conn)?;
-        check_initial_submission_receipts(conn)
+        check_initial_submission_receipts(conn)?;
+        check_initial_submission_budgets(conn, deadline)
     })?;
     sql_inspection::run(conn, budget(), || check_initial_review_identity(conn))?;
     sql_inspection::run(conn, budget(), || {
@@ -4412,6 +4463,152 @@ mod tests {
             hold.expires_at
         );
         conn.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_submission_budgets_preserve_ticks_and_charges() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let (_, verifier) = writer.issue_submission_token(None, None).unwrap();
+        for source in [
+            SubmissionSource::Open("::ffff:127.0.0.1".parse().unwrap()),
+            SubmissionSource::Open("2001:db8::1".parse().unwrap()),
+            SubmissionSource::Restricted(verifier),
+        ] {
+            assert!(
+                writer
+                    .reserve_submission_attempt(source, &SubmissionRateLimits::default())
+                    .unwrap()
+            );
+        }
+        let body = b"charged body";
+        for source in ["::ffff:127.0.0.1", "2001:db8::1"] {
+            writer
+                .stage_open_blob(
+                    crate::id::blob_id(body),
+                    body.as_slice(),
+                    60,
+                    TemporaryLimits::default(),
+                    OpenBlobBudget::new(source.parse().unwrap()),
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        // 同tickの同一元からの別試行も独立イベントとして保持する。
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64);
+             INSERT INTO submission_rate_events
+             SELECT mode,source,tick FROM submission_rate_events WHERE mode=0 AND source=x'7f000001'",
+            1,
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+
+        // 形式・順序として正当でも元の計上時点を変更して確定してはならない。
+        let change = "UPDATE open_blob_charges SET tick=tick+1 WHERE source='2001:db8::1'";
+        let undo = "UPDATE open_blob_charges SET tick=tick-1 WHERE source='2001:db8::1'";
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute_batch(change).unwrap();
+        conn.close().unwrap();
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_DETACHED_VERSION
+        );
+        conn.execute_batch(undo).unwrap();
+        conn.close().unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let local = || verify_initial_relist_local_layout(&destination, TIMEOUT);
+        let independent =
+            || verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT);
+        local().unwrap();
+        independent().unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        configure(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let check = || check_initial_submission_budgets(&tx, Instant::now() + TIMEOUT);
+        for change in [
+            "UPDATE submission_rate_events SET source=x'00000000000000000000ffff7f000001'
+             WHERE mode=0 AND length(source)=4",
+            "UPDATE submission_rate_events SET tick=0;
+             UPDATE submission_rate_events SET tick=60000000000
+             WHERE mode=1",
+            "UPDATE open_blob_charges SET bytes=bytes+1",
+            "UPDATE open_blob_charges SET source='::ffff:127.0.0.1' WHERE source='127.0.0.1'",
+            "UPDATE open_blob_charges SET source='invalid address'",
+            "UPDATE open_blob_charges SET tick=1 WHERE source='127.0.0.1';
+             UPDATE open_blob_charges SET tick=0 WHERE source='2001:db8::1'",
+        ] {
+            tx.execute_batch("SAVEPOINT budget_damage").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO budget_damage; RELEASE budget_damage")
+                .unwrap();
+            check().unwrap();
+        }
+        tx.execute_batch("SAVEPOINT equal_ticks; UPDATE open_blob_charges SET tick=0")
+            .unwrap();
+        check().unwrap();
+        tx.execute_batch("ROLLBACK TO equal_ticks; RELEASE equal_ticks")
+            .unwrap();
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+
+        for (change, undo, locally_valid) in [
+            (change, undo, true),
+            (
+                "DELETE FROM submission_rate_events WHERE rowid=(
+                     SELECT max(rowid) FROM submission_rate_events WHERE mode=0 AND source=x'7f000001')",
+                "INSERT INTO submission_rate_events
+                 SELECT mode,source,tick FROM submission_rate_events WHERE mode=0 AND source=x'7f000001'",
+                true,
+            ),
+            (
+                "UPDATE open_blob_charges SET bytes=bytes+1",
+                "UPDATE open_blob_charges SET bytes=bytes-1",
+                false,
+            ),
+        ] {
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(change).unwrap();
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            if locally_valid {
+                local().unwrap();
+            } else {
+                assert!(matches!(local(), Err(StorageError::Corrupt)));
+            }
+            assert!(matches!(independent(), Err(StorageError::Corrupt)));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(undo).unwrap();
+            conn.close().unwrap();
+            independent().unwrap();
+        }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
         assert!(!destination.join("lock").exists());
     }

@@ -3,6 +3,8 @@ use super::*;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+pub(super) const SUBMISSION_WINDOW_NANOS: i64 = 60_000_000_000;
+
 pub enum SubmissionSource {
     Open(IpAddr),
     /// 認証済みトークンの一方向照合値。
@@ -85,7 +87,7 @@ impl RecordWriter {
             }
             tx.execute(
                 "DELETE FROM submission_rate_events WHERE tick<=?1",
-                [now - 60_000_000_000],
+                [now - SUBMISSION_WINDOW_NANOS],
             )?;
             let (all, same): (u32,u32) = tx.query_row(
                 "SELECT count(*),count(CASE WHEN source=?2 THEN 1 END) FROM submission_rate_events WHERE mode=?1",
