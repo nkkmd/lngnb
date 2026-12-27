@@ -658,9 +658,9 @@ fn check_initial_submission_budgets(conn: &Connection, deadline: Instant) -> Res
     check_time(deadline)
 }
 
-// 初回58では投稿資格・受付・仮保存約束・予算台帳を変更しない。元DBと全行を比較する。
-// 資格の真正性、退役済み関連受付の内訳、時計の整合性は証明しない。
-fn check_reviewed_submission_rows(
+// 失効処理に先立って元の資格状態を全件照合する。現在の認証可否や
+// 時計の連続性は判定しない。元DBにない資格や既存の失効の改変も拒否する。
+fn check_submission_token_copy(
     conn: &Connection,
     original: &Connection,
     deadline: Instant,
@@ -672,15 +672,42 @@ fn check_reviewed_submission_rows(
         .within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(conn, budget, || {
         sql_inspection::run(original, budget, || {
+            check_initial_submission_tokens(original)?;
             check_initial_submission_tokens(conn)?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            for query in [
+                "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier",
+                "SELECT verifier,knowledge FROM submission_token_scope ORDER BY verifier,knowledge",
+            ] {
+                let mut left = original.prepare(query)?;
+                let mut right = conn.prepare(query)?;
+                compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+            }
+            Ok(())
+        })
+    })
+}
+
+// 初回58では投稿資格・受付・仮保存約束・予算台帳を変更しない。元DBと全行を比較する。
+// 資格の真正性、退役済み関連受付の内訳、時計の整合性は証明しない。
+fn check_reviewed_submission_rows(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    check_submission_token_copy(conn, original, deadline)?;
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
             check_initial_submission_receipts(conn)?;
             check_initial_submission_budgets(conn, deadline)?;
-            // 投稿資格群・受付約束群・予算群にそれぞれ既定の件数・bytes予算を適用する。
+            // 受付約束群・予算群にそれぞれ既定の件数・bytes予算を適用する。
             for queries in [
-                [
-                    "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier",
-                    "SELECT verifier,knowledge FROM submission_token_scope ORDER BY verifier,knowledge",
-                ],
                 [
                     "SELECT * FROM submission_receipts ORDER BY id",
                     "SELECT * FROM temporary_blob_holds ORDER BY hold_id",
@@ -895,6 +922,10 @@ fn prepare_checked_relist_review_transition(
     check_time(backup.deadline)?;
     if source_registry::schema_version(tx)? != RELIST_DETACHED_VERSION {
         return Err(StorageError::UnsupportedFormat);
+    }
+    if normal_layout {
+        // 後段で失効状態を変更しても、変更前の不整合を覆い隠さないための境界。
+        check_submission_token_copy(tx, original, backup.deadline)?;
     }
     tx.pragma_update(None, "user_version", backup.verification.schema_version)?;
     let before: ([u8; 32], i64) = tx.query_row(
@@ -4244,6 +4275,31 @@ mod tests {
         );
         conn.execute(
             "UPDATE submission_tokens SET expires_at=x'0000000000000000' WHERE scoped=1 AND revoked=0",
+            [],
+        )
+        .unwrap();
+        // 失効処理に先立ち、期限以外の整合する改変も拒否する。
+        conn.execute("UPDATE submission_tokens SET revoked=1 WHERE revoked=0", [])
+            .unwrap();
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_DETACHED_VERSION
+        );
+        conn.execute(
+            "UPDATE submission_tokens SET revoked=0 WHERE expires_at IS NULL
+                OR expires_at=x'0000000000000000'",
             [],
         )
         .unwrap();
