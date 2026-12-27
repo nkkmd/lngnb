@@ -510,36 +510,37 @@ fn check_initial_relist_records(
 }
 
 // 既存の作成DDLから比較基準を得る。他のschema群の互換性判定には使わない。
-fn check_initial_relist_record_layout(conn: &Connection, deadline: Instant) -> Result<()> {
+fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> Result<()> {
     check_time(deadline)?;
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(SCHEMA)?;
     reference.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
+    // Record・Blob一次表と根拠、起動検査台帳の同じ対象集合を両照合で使う。
+    const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
+        ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
+        ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files')";
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
-    const OBJECTS: &str = "SELECT type,name,tbl_name,sql FROM main.sqlite_schema
-        WHERE lower(tbl_name) IN ('records','quarantine_records','quarantine_admissions','stored_record_sizes')
-           OR lower(name) IN ('records','quarantine_records','quarantine_admissions','stored_record_sizes')
-           OR (type IN ('index','trigger','view') AND sql IS NOT NULL
-               AND (instr(lower(sql),'records')>0
-                    OR instr(lower(sql),'quarantine_admissions')>0
-                    OR instr(lower(sql),'stored_record_sizes')>0))
-        ORDER BY type,name";
+    const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
+        WHERE lower(s.tbl_name) IN (SELECT name FROM inspected)
+           OR lower(s.name) IN (SELECT name FROM inspected)
+           OR (s.type IN ('index','trigger','view') AND s.sql IS NOT NULL
+               AND EXISTS(SELECT 1 FROM inspected i WHERE instr(lower(s.sql),i.name)>0))
+        ORDER BY s.type,s.name";
     // 外部キーは表名の文字列検索ではなくSQLiteの解釈した参照を照合する。
-    // 親表のDDLだけでは外部の子表による参照追加・欠損・動作変更を検出できない。
     // pragmaの返さない遅延制約等や子表の全定義までは検査しない。
     const FOREIGN_KEYS: &str = "SELECT s.name,f.id,f.seq,f.[table],f.[from],f.[to],
                                       f.on_update,f.on_delete,f.[match]
         FROM main.sqlite_schema s JOIN pragma_foreign_key_list(s.name, 'main') f
-        WHERE s.type='table' AND lower(f.[table]) IN
-            ('records','quarantine_records','quarantine_admissions')
+        WHERE s.type='table' AND lower(f.[table]) IN (SELECT name FROM inspected)
         ORDER BY s.name,f.id,f.seq";
     let limits = Limits::default();
     let mut records = limits.scan_records;
     let mut bytes = limits.scan_bytes;
     for query in [OBJECTS, FOREIGN_KEYS] {
-        let mut expected = reference.prepare(query)?;
-        let mut actual = conn.prepare(query)?;
+        let query = format!("WITH inspected(name) AS ({TARGETS}) {query}");
+        let mut expected = reference.prepare(&query)?;
+        let mut actual = conn.prepare(&query)?;
         match compare_relist_rows(
             &mut expected,
             &mut actual,
@@ -565,7 +566,7 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
         source_listing::check_initial_relist_layout(conn, deadline)
     })?;
     sql_inspection::run(conn, budget(), || {
-        check_initial_relist_record_layout(conn, deadline)
+        check_initial_relist_storage_layout(conn, deadline)
     })?;
     sql_inspection::run(conn, budget(), || check_initial_review_identity(conn))?;
     sql_inspection::run(conn, budget(), || {
@@ -838,7 +839,7 @@ fn check_independent_relist_review_transition(
         })
     })?;
     sql_inspection::run(conn, budget, || {
-        check_initial_relist_record_layout(conn, backup.deadline)
+        check_initial_relist_storage_layout(conn, backup.deadline)
     })?;
     check_ready_relist_review_transition(conn, backup, original)?;
     Ok(report)
@@ -3783,7 +3784,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_relist_initial_record_layout_rejects_structural_changes() {
+    fn restore_relist_initial_storage_layout_rejects_structural_changes() {
         let temp = Temp::new();
         let source = backup_with_listing_damage(
             &temp,
@@ -3807,7 +3808,7 @@ mod tests {
         let tx = conn.transaction().unwrap();
         let local = || {
             sql_inspection::run(&tx, SqlInspectionBudget::default(), || {
-                check_initial_relist_record_layout(&tx, Instant::now() + TIMEOUT)
+                check_initial_relist_storage_layout(&tx, Instant::now() + TIMEOUT)
             })
         };
         local().unwrap();
@@ -3841,6 +3842,23 @@ mod tests {
                 record_id BLOB PRIMARY KEY NOT NULL REFERENCES records(id) ON DELETE CASCADE,
                 result BLOB NOT NULL CHECK(length(result) BETWEEN 1 AND 1024)
              ) STRICT",
+            "ALTER TABLE blobs ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE blob_objects ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE blob_failures ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE known_invalid ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE record_inspection ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE blob_inspection_inventory ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE blob_inspection_files ADD COLUMN unexpected INTEGER",
+            "DROP TRIGGER objects_no_delete",
+            "DROP TRIGGER blob_register_object",
+            "DROP TRIGGER blob_invalidates_inspection",
+            "DROP TRIGGER evidence_no_update",
+            "CREATE INDEX extra_blob_index ON blobs(byte_length)",
+            "CREATE TRIGGER extra_blob_trigger AFTER INSERT ON history
+             BEGIN DELETE FROM blob_inspection_files; END",
+            r#"CREATE VIEW extra_blob_view AS SELECT * FROM "BLOBS""#,
+            r#"CREATE TABLE extra_blob_child (id BLOB REFERENCES "BLOB_OBJECTS"(id))"#,
+            "CREATE TABLE extra_inspection_child (id INTEGER REFERENCES record_inspection(singleton))",
             "DROP VIEW quarantine_blob_usage",
             "DROP VIEW stored_record_sizes;
              CREATE VIEW stored_record_sizes AS
@@ -3863,7 +3881,7 @@ mod tests {
             local().unwrap();
         }
         assert!(matches!(
-            check_initial_relist_record_layout(&tx, Instant::now()),
+            check_initial_relist_storage_layout(&tx, Instant::now()),
             Err(StorageError::BudgetExceeded)
         ));
         tx.rollback().unwrap();
@@ -3886,7 +3904,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_relist_record_foreign_keys_are_checked_before_commit_and_after_reopen() {
+    fn restore_relist_storage_foreign_keys_are_checked_before_commit_and_after_reopen() {
         let temp = Temp::new();
         let source = backup_with_listing_damage(
             &temp,
@@ -3899,13 +3917,13 @@ mod tests {
             Err(StorageError::RestoreRelistPending)
         ));
         persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
-        let add_unknown = || {
+        let add_unknown = |parent: &str| {
             let conn = Connection::open(destination.join(DB)).unwrap();
-            conn.execute_batch(
+            conn.execute_batch(&format!(
                 "CREATE TABLE unexpected_child (
-                    id BLOB REFERENCES records(id) ON DELETE CASCADE
+                    id BLOB REFERENCES {parent}(id) ON DELETE CASCADE
                  ) STRICT",
-            )
+            ))
             .unwrap();
             // 空の子表であっても未知参照であり、行の外部キー違反とは区別する。
             assert!(
@@ -3917,47 +3935,57 @@ mod tests {
             );
             conn.close().unwrap();
         };
-        add_unknown();
         let before = {
             let conn = open_staging_database_for_check(&destination);
             let identity = stored_identity(&conn);
             conn.close().unwrap();
             identity
         };
-        assert!(matches!(
-            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
-            Err(StorageError::UnsupportedFormat)
-        ));
-        assert!(matches!(
-            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
-            Err(StorageError::UnsupportedFormat)
-        ));
-        verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
-        let conn = Connection::open(destination.join(DB)).unwrap();
-        assert_eq!(stored_identity(&conn), before);
-        assert_eq!(
-            source_registry::schema_version(&conn).unwrap(),
-            RELIST_DETACHED_VERSION
-        );
-        assert_eq!(table_count(&conn, "unexpected_child"), 0);
-        // 破棄可能な試験領域でだけ異常を取り除き、正常移行と再openも確認する。
-        conn.execute_batch("DROP TABLE unexpected_child").unwrap();
-        conn.close().unwrap();
+        for parent in ["records", "blob_objects"] {
+            add_unknown(parent);
+            assert!(matches!(
+                verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert!(matches!(
+                persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_eq!(stored_identity(&conn), before);
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_DETACHED_VERSION
+            );
+            assert_eq!(table_count(&conn, "unexpected_child"), 0);
+            // 破棄可能な試験領域でだけ異常を取り除く。
+            conn.execute_batch("DROP TABLE unexpected_child").unwrap();
+            conn.close().unwrap();
+        }
         persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
             .unwrap();
+        for parent in ["records", "blob_objects"] {
+            verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                .unwrap();
+            add_unknown(parent);
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            assert!(matches!(
+                verify_initial_relist_local_layout(&destination, TIMEOUT),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert!(matches!(
+                verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch("DROP TABLE unexpected_child").unwrap();
+            conn.close().unwrap();
+        }
         verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
         verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
-        add_unknown();
-        let damaged = stdfs::read(destination.join(DB)).unwrap();
-        assert!(matches!(
-            verify_initial_relist_local_layout(&destination, TIMEOUT),
-            Err(StorageError::UnsupportedFormat)
-        ));
-        assert!(matches!(
-            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
-            Err(StorageError::UnsupportedFormat)
-        ));
-        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
         assert_eq!(
             blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
@@ -4142,6 +4170,24 @@ mod tests {
             ["blobs", DB]
         );
         verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+
+        // 本文と台帳の値は正常でも、不変制約の欠損を再openで拒否する。
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute_batch("DROP TRIGGER objects_no_delete").unwrap();
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        assert_eq!(stdfs::read(&blob).unwrap(), body);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert_eq!(
+            blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
+            ["blobs", DB]
+        );
     }
 
     #[test]
