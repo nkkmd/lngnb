@@ -53,6 +53,13 @@ pub use schedule::{
 pub(super) use validation_coverage::VALIDATION_COVERAGE_SCHEMA;
 pub use validation_coverage::ValidationCoverageProgress;
 
+// 初回58の比較基準用memory DBに、通常初期化DDLから57までの
+// 同じschema移行を適用する。実データの移行や通常利用の許可ではない。
+pub(super) fn prepare_relist_reference_schema(tx: &Transaction<'_>) -> Result<()> {
+    schedule::prepare_schedule_schema(tx, SCHEMA_VERSION)?;
+    schedule::prepare_schedule_phase_schema(tx, SOURCE_SCHEDULE_SCHEMA_VERSION)
+}
+
 // 復元fixtureでも通常の公開用集計のschema移行を使う。
 #[cfg(test)]
 pub(super) fn prepare_public_coverage_schema_for_test(

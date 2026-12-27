@@ -512,9 +512,12 @@ fn check_initial_relist_records(
 // 既存の作成DDLから比較基準を得る。他のschema群の互換性判定には使わない。
 fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> Result<()> {
     check_time(deadline)?;
-    let reference = Connection::open_in_memory()?;
-    reference.execute_batch(SCHEMA)?;
-    reference.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
+    let mut reference = Connection::open_in_memory()?;
+    let tx = reference.transaction()?;
+    prepare_initial_schema(&tx)?;
+    source_listing::prepare_relist_reference_schema(&tx)?;
+    tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
+    tx.commit()?;
     // Record・Blob一次表と根拠、起動検査台帳の同じ対象集合を両照合で使う。
     const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
         ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
@@ -3852,6 +3855,10 @@ mod tests {
             "DROP TRIGGER objects_no_delete",
             "DROP TRIGGER blob_register_object",
             "DROP TRIGGER blob_invalidates_inspection",
+            "DROP TRIGGER replication_schedule_payload_removed",
+            "DROP TRIGGER replication_schedule_payload_removed;
+             CREATE TRIGGER replication_schedule_payload_removed AFTER DELETE ON blobs
+             BEGIN SELECT 1; END",
             "DROP TRIGGER evidence_no_update",
             "CREATE INDEX extra_blob_index ON blobs(byte_length)",
             "CREATE TRIGGER extra_blob_trigger AFTER INSERT ON history
@@ -4173,7 +4180,8 @@ mod tests {
 
         // 本文と台帳の値は正常でも、不変制約の欠損を再openで拒否する。
         let conn = Connection::open(destination.join(DB)).unwrap();
-        conn.execute_batch("DROP TRIGGER objects_no_delete").unwrap();
+        conn.execute_batch("DROP TRIGGER objects_no_delete")
+            .unwrap();
         conn.close().unwrap();
         let damaged = stdfs::read(destination.join(DB)).unwrap();
         assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));

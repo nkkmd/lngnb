@@ -1008,6 +1008,23 @@ pub use source_listing::{
     SourceSchedule, SourceScheduleStatus, ValidationCoverageProgress,
 };
 pub use source_registry::{SourceName, SourceRegistration};
+// 通常初期化と復元の隔離memory DBで同じ初期schemaのDDLを使う。
+// namespace、起動印、監査行、形式印の設定は呼出側で行う。
+fn prepare_initial_schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(source_registry::SCHEMA)?;
+    tx.execute_batch(source_listing::SCHEMA)?;
+    tx.execute_batch(source_listing::PROGRESS_SCHEMA)?;
+    tx.execute_batch(source_listing::RETRY_SCHEMA)?;
+    tx.execute_batch(source_listing::PARENT_SCHEMA)?;
+    tx.execute_batch(source_listing::OBSERVATION_SCHEMA)?;
+    tx.execute_batch(source_listing::RECORD_COVERAGE_SCHEMA)?;
+    tx.execute_batch(source_listing::PAYLOAD_COVERAGE_SCHEMA)?;
+    tx.execute_batch(source_listing::VALIDATION_COVERAGE_SCHEMA)?;
+    tx.execute_batch(source_listing::PUBLIC_OBSERVATION_SCHEMA)?;
+    Ok(())
+}
+
 impl RecordStore {
     /// 新しい最終ディレクトリだけを作る。既存/未完了領域を上書きしない。
     /// 管理CLIの初期化手順は工程⑤で接続する。
@@ -1030,17 +1047,7 @@ impl RecordStore {
         let mut conn = connection(&dir, false)?;
         configure(&conn)?;
         let tx = conn.transaction()?;
-        tx.execute_batch(SCHEMA)?;
-        tx.execute_batch(source_registry::SCHEMA)?;
-        tx.execute_batch(source_listing::SCHEMA)?;
-        tx.execute_batch(source_listing::PROGRESS_SCHEMA)?;
-        tx.execute_batch(source_listing::RETRY_SCHEMA)?;
-        tx.execute_batch(source_listing::PARENT_SCHEMA)?;
-        tx.execute_batch(source_listing::OBSERVATION_SCHEMA)?;
-        tx.execute_batch(source_listing::RECORD_COVERAGE_SCHEMA)?;
-        tx.execute_batch(source_listing::PAYLOAD_COVERAGE_SCHEMA)?;
-        tx.execute_batch(source_listing::VALIDATION_COVERAGE_SCHEMA)?;
-        tx.execute_batch(source_listing::PUBLIC_OBSERVATION_SCHEMA)?;
+        prepare_initial_schema(&tx)?;
         let mut namespace = [0u8; 32];
         getrandom::getrandom(&mut namespace).map_err(|_| StorageError::RandomUnavailable)?;
         tx.execute(
