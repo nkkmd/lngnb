@@ -587,9 +587,33 @@ fn check_initial_submission_tokens(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-// 初回58では投稿資格に対する変更をまだ行わない。元DBの照合値・期限・
-// 失効状態・許可集合を過不足なく比較する。資格の真正性や時計は証明しない。
-fn check_reviewed_submission_tokens(
+// 仮保存約束の期限や受付の照会期間を変更せず、保存時の関係だけを調べる。
+fn check_initial_submission_receipts(conn: &Connection) -> Result<()> {
+    if conn
+        .prepare(
+            "SELECT 1 FROM submission_receipts r
+             LEFT JOIN temporary_blob_holds h ON h.hold_id=r.hold_id
+             LEFT JOIN quarantine_records q ON q.id=r.record_id
+             LEFT JOIN temporary_blob_holds t ON t.hold_id=r.linked_blob_hold_id
+             WHERE r.received_at<0
+                OR (r.hold_id IS NOT NULL AND r.received_at IS NOT h.created_at)
+                OR (r.linked_blob_hold_id IS NOT NULL AND (
+                    t.hold_id IS NULL OR q.payload_id IS NOT t.blob_id
+                    OR (r.linked_blob_retention IS NULL AND NOT EXISTS(
+                        SELECT 1 FROM blob_cleanup_plans p WHERE p.blob_id=t.blob_id
+                        AND p.completed_generation>t.generation))))
+             LIMIT 1",
+        )?
+        .exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
+}
+
+// 初回58では投稿資格・受付・仮保存約束を変更しない。元DBと全行を比較する。
+// 資格の真正性、退役済み関連受付の内訳、時計の整合性は証明しない。
+fn check_reviewed_submission_rows(
     conn: &Connection,
     original: &Connection,
     deadline: Instant,
@@ -602,15 +626,25 @@ fn check_reviewed_submission_tokens(
     sql_inspection::run(conn, budget, || {
         sql_inspection::run(original, budget, || {
             check_initial_submission_tokens(conn)?;
-            let mut records = limits.scan_records;
-            let mut bytes = limits.scan_bytes;
-            for query in [
-                "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier",
-                "SELECT verifier,knowledge FROM submission_token_scope ORDER BY verifier,knowledge",
+            check_initial_submission_receipts(conn)?;
+            // 投稿資格群と受付・約束群にそれぞれ既定の件数・bytes予算を適用する。
+            for queries in [
+                [
+                    "SELECT verifier,expires_at,scoped,revoked FROM submission_tokens ORDER BY verifier",
+                    "SELECT verifier,knowledge FROM submission_token_scope ORDER BY verifier,knowledge",
+                ],
+                [
+                    "SELECT * FROM submission_receipts ORDER BY id",
+                    "SELECT * FROM temporary_blob_holds ORDER BY hold_id",
+                ],
             ] {
-                let mut left = original.prepare(query)?;
-                let mut right = conn.prepare(query)?;
-                compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+                let mut records = limits.scan_records;
+                let mut bytes = limits.scan_bytes;
+                for query in queries {
+                    let mut left = original.prepare(query)?;
+                    let mut right = conn.prepare(query)?;
+                    compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+                }
             }
             Ok(())
         })
@@ -629,7 +663,8 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     })?;
     sql_inspection::run(conn, budget(), || {
         check_initial_relist_storage_layout(conn, deadline)?;
-        check_initial_submission_tokens(conn)
+        check_initial_submission_tokens(conn)?;
+        check_initial_submission_receipts(conn)
     })?;
     sql_inspection::run(conn, budget(), || check_initial_review_identity(conn))?;
     sql_inspection::run(conn, budget(), || {
@@ -904,7 +939,7 @@ fn check_independent_relist_review_transition(
     sql_inspection::run(conn, budget, || {
         check_initial_relist_storage_layout(conn, backup.deadline)
     })?;
-    check_reviewed_submission_tokens(conn, original, backup.deadline)?;
+    check_reviewed_submission_rows(conn, original, backup.deadline)?;
     check_ready_relist_review_transition(conn, backup, original)?;
     Ok(report)
 }
@@ -4214,6 +4249,169 @@ mod tests {
             conn.close().unwrap();
             independent().unwrap();
         }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_submission_receipts_reject_changed_times_and_links() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let body = bytes();
+        let (hold, receipt) = writer
+            .receive_blob_submission(
+                crate::id::blob_id(&body),
+                body.as_slice(),
+                60,
+                TemporaryLimits::default(),
+                None,
+                100,
+            )
+            .unwrap();
+        let other = b"other receipt body";
+        writer
+            .receive_blob_submission(
+                crate::id::blob_id(other),
+                other.as_slice(),
+                120,
+                TemporaryLimits::default(),
+                None,
+                100,
+            )
+            .unwrap();
+        writer
+            .receive_record_submission(
+                &rev(&[], 14, "restore receipt link"),
+                Some((&receipt.id, &receipt.secret)),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            2,
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 2, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 2, MAX_BYTES, TIMEOUT).unwrap();
+
+        // 正当な型・値でも元の受付時刻を変更して確定してはならない。
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute(
+            "UPDATE submission_receipts SET received_at=received_at+1 WHERE record_id IS NOT NULL",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 2, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_DETACHED_VERSION
+        );
+        conn.execute(
+            "UPDATE submission_receipts SET received_at=received_at-1 WHERE record_id IS NOT NULL",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 2, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let local = || verify_initial_relist_local_layout(&destination, TIMEOUT);
+        let independent =
+            || verify_reviewed_relist_normal_layout(&source, &destination, 2, MAX_BYTES, TIMEOUT);
+        local().unwrap();
+        independent().unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        configure(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        for change in [
+            "UPDATE submission_receipts SET received_at=-1 WHERE record_id IS NOT NULL",
+            "UPDATE submission_receipts SET received_at=received_at+1 WHERE hold_id IS NOT NULL",
+            "UPDATE submission_receipts SET linked_blob_hold_id=(
+                 SELECT hold_id FROM submission_receipts
+                 WHERE hold_id IS NOT NULL AND hold_id NOT IN (
+                     SELECT linked_blob_hold_id FROM submission_receipts WHERE linked_blob_hold_id IS NOT NULL))
+             WHERE record_id IS NOT NULL",
+            "UPDATE submission_receipts SET linked_blob_retention=NULL WHERE record_id IS NOT NULL",
+        ] {
+            tx.execute_batch("SAVEPOINT receipt_damage").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(
+                check_initial_submission_receipts(&tx),
+                Err(StorageError::Corrupt)
+            ));
+            tx.execute_batch("ROLLBACK TO receipt_damage; RELEASE receipt_damage")
+                .unwrap();
+            check_initial_submission_receipts(&tx).unwrap();
+        }
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+
+        for (change, undo, locally_valid) in [
+            (
+                "UPDATE submission_receipts SET received_at=received_at+1 WHERE hold_id IS NOT NULL",
+                "UPDATE submission_receipts SET received_at=received_at-1 WHERE hold_id IS NOT NULL",
+                false,
+            ),
+            (
+                "UPDATE submission_receipts SET received_at=received_at+1 WHERE record_id IS NOT NULL",
+                "UPDATE submission_receipts SET received_at=received_at-1 WHERE record_id IS NOT NULL",
+                true,
+            ),
+            (
+                "UPDATE submission_receipts SET retired_link_retention=1,retired_link_at=0 WHERE hold_id IS NOT NULL",
+                "UPDATE submission_receipts SET retired_link_retention=NULL,retired_link_at=NULL WHERE hold_id IS NOT NULL",
+                true,
+            ),
+        ] {
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(change).unwrap();
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            if locally_valid {
+                local().unwrap();
+            } else {
+                assert!(matches!(local(), Err(StorageError::Corrupt)));
+            }
+            assert!(matches!(independent(), Err(StorageError::Corrupt)));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(undo).unwrap();
+            conn.close().unwrap();
+            independent().unwrap();
+        }
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT expires_at FROM temporary_blob_holds WHERE hold_id=?1",
+                [hold.hold_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            hold.expires_at
+        );
+        conn.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
         assert!(!destination.join("lock").exists());
     }
