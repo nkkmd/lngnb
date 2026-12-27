@@ -4163,9 +4163,8 @@ mod tests {
         persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
             .unwrap();
         let local = || verify_initial_relist_local_layout(&destination, TIMEOUT);
-        let independent = || {
-            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
-        };
+        let independent =
+            || verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT);
         local().unwrap();
         independent().unwrap();
 
