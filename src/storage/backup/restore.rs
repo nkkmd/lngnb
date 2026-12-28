@@ -527,7 +527,7 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
         ('quarantine_blob_usage'),('submission_tokens'),('submission_token_scope'),
         ('submission_receipts'),('submission_rate_events'),('auto_publication_changes'),
         ('revision_first_receipts'),('publication_changes'),('pin_changes'),
-        ('history_pin_by_knowledge')";
+        ('history_pin_by_knowledge'),('admin_config'),('history_admin_config')";
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
     const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
@@ -747,6 +747,84 @@ fn check_reviewed_submission_rows(
                 }
             }
             Ok(())
+        })
+    })
+}
+
+// 現行設定は通常の設定読取りと共用する。全監査の連続性は別に確認し、
+// 復元先で既定値を保存したり過去設定を再適用したりしない。
+fn check_initial_admin_config(conn: &Connection, deadline: Instant) -> Result<()> {
+    check_time(deadline)?;
+    let count: i64 = conn.query_row("SELECT count(*) FROM admin_config", [], |r| r.get(0))?;
+    if count != 1 {
+        return Err(StorageError::Corrupt);
+    }
+    let current = admin_config::load_with_generation(conn)?;
+    let generation: i64 = conn.query_row(
+        "SELECT generation FROM storage_state WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut previous = "unsaved".to_owned();
+    let mut last = None;
+    let mut statement = conn.prepare(
+        "SELECT generation,target IS NULL AND rules='lngnb-validation-1',
+            CASE WHEN length(CAST(old_state AS BLOB))<=64 THEN old_state END,
+            CASE WHEN length(CAST(reason AS BLOB))<=64 THEN reason END
+         FROM history WHERE new_state='admin_config_saved_local_only' ORDER BY generation",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        check_time(deadline)?;
+        records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        let saved: i64 = row.get(0)?;
+        let old: Option<String> = row.get(2)?;
+        let reason: Option<String> = row.get(3)?;
+        let (Some(old), Some(reason)) = (old, reason) else {
+            return Err(StorageError::Corrupt);
+        };
+        bytes = bytes
+            .checked_sub(8 + old.len() as u64 + reason.len() as u64)
+            .ok_or(StorageError::BudgetExceeded)?;
+        if saved <= 0
+            || saved > generation
+            || !row.get::<_, bool>(1)?
+            || old != previous
+            || !admin_config::is_config_description(&reason)
+        {
+            return Err(StorageError::Corrupt);
+        }
+        previous = reason;
+        last = Some(saved);
+    }
+    if last != current.map(|(_, generation)| generation) {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)
+}
+
+fn check_reviewed_admin_config(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        check_initial_admin_config(conn, deadline)?;
+        sql_inspection::run(original, budget, || {
+            let query = "SELECT * FROM admin_config ORDER BY singleton";
+            let mut left = original.prepare(query)?;
+            let mut right = conn.prepare(query)?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)
         })
     })
 }
@@ -1214,6 +1292,7 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
         check_initial_submission_receipts(conn)?;
         check_initial_submission_budgets(conn, deadline)
     })?;
+    sql_inspection::run(conn, budget(), || check_initial_admin_config(conn, deadline))?;
     sql_inspection::run(conn, budget(), || check_initial_pin_changes(conn, deadline))?;
     sql_inspection::run(conn, budget(), || {
         check_initial_auto_publication_rules(conn, deadline)
@@ -1512,6 +1591,7 @@ fn check_independent_relist_review_transition(
         check_initial_relist_storage_layout(conn, backup.deadline)
     })?;
     check_reviewed_submission_rows(conn, original, backup.deadline)?;
+    check_reviewed_admin_config(conn, original, backup.deadline)?;
     check_reviewed_pin_changes(conn, original, backup.deadline)?;
     check_reviewed_auto_publication_rules(conn, original, backup.deadline)?;
     check_reviewed_revision_receipts(conn, original, backup.deadline)?;
@@ -4576,6 +4656,13 @@ mod tests {
             "ALTER TABLE auto_publication_changes ADD COLUMN unexpected INTEGER",
             "ALTER TABLE revision_first_receipts ADD COLUMN unexpected INTEGER",
             "ALTER TABLE publication_changes ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE admin_config ADD COLUMN unexpected INTEGER",
+            "DROP INDEX history_admin_config",
+            "CREATE INDEX extra_config_index ON admin_config(generation)",
+            "CREATE TRIGGER extra_config_trigger AFTER INSERT ON history
+             BEGIN UPDATE admin_config SET max_new_records=1; END",
+            "CREATE TABLE extra_config_child (id INTEGER REFERENCES admin_config(singleton))",
+            r#"CREATE VIEW extra_config_view AS SELECT * FROM "ADMIN_CONFIG""#,
             "ALTER TABLE pin_changes ADD COLUMN unexpected INTEGER",
             "DROP INDEX pin_by_genesis",
             "DROP INDEX history_pin_by_knowledge",
@@ -4750,6 +4837,169 @@ mod tests {
             blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
             ["blobs", DB]
         );
+    }
+
+    #[test]
+    fn restore_relist_admin_config_preserves_saved_limits_and_audit() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let latest = AdminConfig {
+            request_timeout_ms: 5000,
+            max_new_records: 100,
+            max_diagnostic_records: 500,
+            startup_records_per_step: 1,
+        };
+        writer
+            .save_admin_config(AdminConfig {
+                max_new_records: 200,
+                ..latest
+            })
+            .unwrap();
+        writer.save_admin_config(latest).unwrap();
+        // 同一設定の明示再保存も別の管理世代として保持する。
+        writer.save_admin_config(latest).unwrap();
+        writer.finish().unwrap();
+        let source = backup_registered_sources_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let update = |count: u64| {
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let tx = conn.transaction().unwrap();
+            assert_eq!(
+                tx.execute("UPDATE admin_config SET max_new_records=?1", [count])
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                tx.execute(
+                    "UPDATE history SET reason=?1
+                     WHERE generation=(SELECT generation FROM admin_config)",
+                    [format!("admin_config_v1:5000,{count},500,1")],
+                )
+                .unwrap(),
+                1
+            );
+            tx.commit().unwrap();
+            conn.close().unwrap();
+        };
+        // 設定と最新監査の両方が変わっていても、元DBとの照合を要求する。
+        update(101);
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        update(100);
+        let before = stdfs::read(destination.join(DB)).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), before);
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(admin_config::load(&tx).unwrap(), Some(latest));
+        let local = || check_initial_admin_config(&tx, Instant::now() + TIMEOUT);
+        for change in [
+            "DELETE FROM admin_config",
+            "UPDATE admin_config SET max_new_records=1",
+            "UPDATE history SET old_state='unknown'
+             WHERE generation=(SELECT generation FROM admin_config)",
+            "UPDATE history SET target=zeroblob(32)
+             WHERE generation=(SELECT min(generation) FROM history
+                 WHERE new_state='admin_config_saved_local_only')",
+            "DELETE FROM history WHERE generation=(SELECT min(generation) FROM history
+                 WHERE new_state='admin_config_saved_local_only')",
+            "UPDATE history SET reason=printf('%070d',1)
+             WHERE generation=(SELECT min(generation) FROM history
+                 WHERE new_state='admin_config_saved_local_only')",
+        ] {
+            tx.execute_batch("SAVEPOINT bad_config").unwrap();
+            assert_eq!(tx.execute(change, []).unwrap(), 1, "{change}");
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO bad_config; RELEASE bad_config")
+                .unwrap();
+            local().unwrap();
+        }
+        // 過去行と直後のold_stateを同時に変えても、保存形式・範囲を要求する。
+        for bad in [
+            "admin_config_v1:5000,0200,500,1",
+            "admin_config_v1:5000,10001,500,1",
+            "admin_config_v1:5000,200,500,1,1",
+        ] {
+            tx.execute_batch("SAVEPOINT bad_description").unwrap();
+            assert_eq!(
+                tx.execute(
+                    "UPDATE history SET reason=?1
+                     WHERE generation=(SELECT min(generation) FROM history
+                         WHERE new_state='admin_config_saved_local_only')",
+                    [bad],
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                tx.execute(
+                    "UPDATE history SET old_state=?1
+                     WHERE generation=(SELECT generation FROM history
+                         WHERE new_state='admin_config_saved_local_only'
+                         ORDER BY generation LIMIT 1 OFFSET 1)",
+                    [bad],
+                )
+                .unwrap(),
+                1
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)));
+            tx.execute_batch("ROLLBACK TO bad_description; RELEASE bad_description")
+                .unwrap();
+            local().unwrap();
+        }
+        assert!(matches!(
+            check_initial_admin_config(&tx, Instant::now()),
+            Err(StorageError::BudgetExceeded)
+        ));
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+
+        update(101);
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        let old = open_readonly_database(&source);
+        assert!(matches!(
+            check_reviewed_admin_config(&conn, &old, Instant::now() + TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        old.close().unwrap();
+        conn.close().unwrap();
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]

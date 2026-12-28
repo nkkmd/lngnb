@@ -26,6 +26,29 @@ impl AdminConfig {
     }
 }
 
+/// 保存時の記述形式だけを受け入れる。過去の履歴も現行の範囲制約で検査する。
+pub(super) fn is_config_description(value: &str) -> bool {
+    let Some(values) = value.strip_prefix("admin_config_v1:") else {
+        return false;
+    };
+    let mut fields = values.split(',').map(str::parse::<u64>);
+    let [Some(Ok(timeout)), Some(Ok(records)), Some(Ok(diagnostic)), Some(Ok(startup))] =
+        std::array::from_fn(|_| fields.next())
+    else {
+        return false;
+    };
+    if fields.next().is_some() {
+        return false;
+    }
+    let config = AdminConfig {
+        request_timeout_ms: timeout,
+        max_new_records: records,
+        max_diagnostic_records: diagnostic,
+        startup_records_per_step: startup,
+    };
+    config.is_valid() && config.description() == value
+}
+
 type StoredConfig = (
     Option<u64>,
     Option<u64>,
