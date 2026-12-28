@@ -333,6 +333,14 @@ impl RecordWriter {
         let now = blobs::unix_now()?;
         self.execute_at(plan_id, budget, now, |_, _| Ok(()))
     }
+    #[cfg(test)]
+    pub(in crate::storage) fn execute_for_restore_test(
+        &mut self,
+        plan_id: [u8; 32],
+        now: i64,
+    ) -> Result<CleanupExecution> {
+        self.execute_at(plan_id, CleanupBudget::default(), now, |_, _| Ok(()))
+    }
     fn execute_at(
         &mut self,
         plan_id: [u8; 32],

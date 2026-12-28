@@ -180,6 +180,14 @@ impl RecordWriter {
         let now = blobs::unix_now()?;
         self.plan_at(id, budget, now, |_, _| Ok(()))
     }
+    #[cfg(test)]
+    pub(in crate::storage) fn plan_for_restore_test(
+        &mut self,
+        id: Id,
+        now: i64,
+    ) -> Result<CleanupDecision> {
+        self.plan_at(id, CleanupBudget::default(), now, |_, _| Ok(()))
+    }
     fn plan_at(
         &mut self,
         id: Id,
