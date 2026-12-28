@@ -4465,7 +4465,8 @@ mod tests {
             assert_eq!(conn.execute(change, []).unwrap(), 1);
             conn.execute_batch(&trigger).unwrap();
             assert!(
-                !conn.prepare("PRAGMA foreign_key_check")
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
                     .unwrap()
                     .exists([])
                     .unwrap()
