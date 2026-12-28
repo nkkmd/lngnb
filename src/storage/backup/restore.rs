@@ -1484,7 +1484,9 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     sql_inspection::run(conn, budget(), || {
         check_initial_manual_blob_holds(conn, deadline)
     })?;
-    sql_inspection::run(conn, budget(), || check_initial_blob_failures(conn, deadline))?;
+    sql_inspection::run(conn, budget(), || {
+        check_initial_blob_failures(conn, deadline)
+    })?;
     sql_inspection::run(conn, budget(), || check_initial_pin_changes(conn, deadline))?;
     sql_inspection::run(conn, budget(), || {
         check_initial_auto_publication_rules(conn, deadline)
@@ -5202,7 +5204,12 @@ mod tests {
         let missing = crate::id::blob_id(b"missing");
         writer.put_blob(present, body.as_slice()).unwrap();
         let hold = writer
-            .stage_blob(retired, b"retired".as_slice(), 1, TemporaryLimits::default())
+            .stage_blob(
+                retired,
+                b"retired".as_slice(),
+                1,
+                TemporaryLimits::default(),
+            )
             .unwrap();
         let CleanupDecision::Planned(plan) = writer
             .plan_for_restore_test(retired, hold.expires_at)
