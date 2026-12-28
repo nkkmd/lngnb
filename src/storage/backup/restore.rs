@@ -819,6 +819,43 @@ fn check_reviewed_blob_hold_rows(
     })
 }
 
+// 署名・保持・不正根拠の局所検査だけでは、一貫した欠損や改変を区別できない。
+// 復元で変更しない一次Record、隔離管理、既知不正根拠を元DBから全行照合する。
+fn check_reviewed_record_evidence_rows(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            for queries in [
+                [
+                    "SELECT * FROM records ORDER BY id",
+                    "SELECT * FROM quarantine_records ORDER BY id",
+                ],
+                [
+                    "SELECT * FROM quarantine_admissions ORDER BY record_id",
+                    "SELECT * FROM known_invalid ORDER BY record_id",
+                ],
+            ] {
+                let mut records = limits.scan_records;
+                let mut bytes = limits.scan_bytes;
+                for query in queries {
+                    let mut left = original.prepare(query)?;
+                    let mut right = conn.prepare(query)?;
+                    compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
 // 現行設定は通常の設定読取りと共用する。全監査の連続性は別に確認し、
 // 復元先で既定値を保存したり過去設定を再適用したりしない。
 fn check_initial_admin_config(conn: &Connection, deadline: Instant) -> Result<()> {
@@ -1666,6 +1703,7 @@ fn check_independent_relist_review_transition(
     check_reviewed_submission_rows(conn, original, backup.deadline)?;
     check_reviewed_admin_config(conn, original, backup.deadline)?;
     check_reviewed_blob_hold_rows(conn, original, backup.deadline)?;
+    check_reviewed_record_evidence_rows(conn, original, backup.deadline)?;
     check_reviewed_pin_changes(conn, original, backup.deadline)?;
     check_reviewed_auto_publication_rules(conn, original, backup.deadline)?;
     check_reviewed_revision_receipts(conn, original, backup.deadline)?;
@@ -5063,6 +5101,171 @@ mod tests {
         tx.rollback().unwrap();
         conn.close().unwrap();
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_record_evidence_preserves_original_rows() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let genesis = crate::storage::tests::fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let bad = rev(&[], 15, "restore evidence");
+        let admitted = rev(&[], 14, "admitted quarantine");
+        let pending = rev(&[], 14, "pending quarantine");
+        writer.insert(&genesis).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "fixture pin")
+            .unwrap();
+        writer.insert(&bad).unwrap();
+        writer.receive_record(&admitted).unwrap();
+        writer.receive_record(&pending).unwrap();
+        let body = bytes();
+        writer
+            .stage_blob(
+                crate::id::blob_id(&body),
+                body.as_slice(),
+                60,
+                TemporaryLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            writer
+                .admit_quarantined_revision(admitted.id(), Some(14))
+                .unwrap(),
+            Some(true)
+        );
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer.finish().unwrap();
+
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            1,
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+
+        // 根拠の時刻だけを変更し、正しい不変triggerを再作成する。
+        // 保存構造と参照が正しくても元DBとは一致しない。
+        let change_evidence = |conn: &Connection| {
+            let ddl: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='evidence_no_update'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute_batch("DROP TRIGGER evidence_no_update")
+                .unwrap();
+            assert_eq!(
+                conn.execute("UPDATE known_invalid SET at='2000-01-01T00:00:00.000Z'", [])
+                    .unwrap(),
+                1
+            );
+            conn.execute_batch(&ddl).unwrap();
+        };
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        let old_at: String = conn
+            .query_row("SELECT at FROM known_invalid", [], |row| row.get(0))
+            .unwrap();
+        change_evidence(&conn);
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='evidence_no_update'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute_batch("DROP TRIGGER evidence_no_update")
+            .unwrap();
+        conn.execute("UPDATE known_invalid SET at=?1", [&old_at])
+            .unwrap();
+        conn.execute_batch(&ddl).unwrap();
+        conn.close().unwrap();
+        let before = stdfs::read(destination.join(DB)).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), before);
+        persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let tx = conn.transaction().unwrap();
+        let source_conn = open_readonly_database(&source);
+        assert_eq!(table_count(&tx, "records"), 3);
+        assert_eq!(table_count(&tx, "quarantine_records"), 2);
+        assert_eq!(table_count(&tx, "quarantine_admissions"), 1);
+        assert_eq!(table_count(&tx, "known_invalid"), 1);
+        let check =
+            || check_reviewed_record_evidence_rows(&tx, &source_conn, Instant::now() + TIMEOUT);
+        check().unwrap();
+        for change in [
+            "DROP TRIGGER records_no_update;
+             UPDATE records SET bytes=zeroblob(length(bytes))",
+            "UPDATE quarantine_records SET bytes=zeroblob(length(bytes))",
+            "DROP TRIGGER quarantine_admissions_no_delete;
+             DELETE FROM quarantine_admissions",
+            "DROP TRIGGER evidence_no_delete; DELETE FROM known_invalid",
+        ] {
+            tx.execute_batch("SAVEPOINT changed_evidence").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO changed_evidence; RELEASE changed_evidence")
+                .unwrap();
+            check().unwrap();
+        }
+        source_conn.close().unwrap();
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        change_evidence(&conn);
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
         assert!(!destination.join("lock").exists());
     }
