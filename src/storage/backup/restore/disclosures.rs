@@ -449,7 +449,7 @@ pub(super) fn check_saved_restrictions(
     Ok((remaining_bytes, policies))
 }
 
-fn check_genesis(
+pub(super) fn check_genesis(
     conn: &Connection,
     genesis: Id,
     knowledge: [u8; 32],

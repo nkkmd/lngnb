@@ -526,7 +526,8 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
         ('blob_cleanup_plans'),('blob_cleanup_runs'),('blob_receipt_facts'),
         ('quarantine_blob_usage'),('submission_tokens'),('submission_token_scope'),
         ('submission_receipts'),('submission_rate_events'),('auto_publication_changes'),
-        ('revision_first_receipts'),('publication_changes')";
+        ('revision_first_receipts'),('publication_changes'),('pin_changes'),
+        ('history_pin_by_knowledge')";
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
     const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
@@ -746,6 +747,97 @@ fn check_reviewed_submission_rows(
                 }
             }
             Ok(())
+        })
+    })
+}
+
+// 現行pinだけでなく、採用・変更・解除の連続性を検査する。
+// NULLは解除状態を表す。欠けた履歴から以前のpinを推測しない。
+fn check_initial_pin_changes(conn: &Connection, deadline: Instant) -> Result<()> {
+    check_time(deadline)?;
+    if conn
+        .prepare(
+            "WITH changes AS (
+                 SELECT p.*,h.target,h.old_state,h.new_state,h.rules,
+                     lag(p.new_genesis) OVER (
+                         PARTITION BY h.target ORDER BY p.generation
+                     ) AS previous
+                 FROM pin_changes p LEFT JOIN history h ON h.generation=p.generation
+             ), stores AS (
+                 SELECT target,min(generation) AS generation FROM history
+                 WHERE new_state='stored_local_only' AND old_state='absent'
+                 GROUP BY target
+             )
+             SELECT 1 FROM changes p LEFT JOIN stores s ON s.target=p.new_genesis
+             WHERE p.generation<=0
+                OR p.generation>(SELECT generation FROM storage_state WHERE singleton=1)
+                OR typeof(p.target)<>'blob' OR length(p.target)<>32
+                OR p.new_state IS NOT 'pin_saved_local_only'
+                OR p.rules IS NOT 'lngnb-validation-1'
+                OR p.old_genesis IS NOT p.previous
+                OR p.old_genesis IS p.new_genesis
+                OR p.old_state IS NOT CASE WHEN p.previous IS NULL
+                    THEN 'unpinned' ELSE 'pinned' END
+                OR (p.new_genesis IS NOT NULL AND (
+                    s.generation IS NULL OR s.generation>=p.generation))
+             UNION ALL
+             SELECT 1 FROM history h LEFT JOIN pin_changes p ON p.generation=h.generation
+             WHERE h.new_state='pin_saved_local_only' AND p.generation IS NULL
+             LIMIT 1",
+        )?
+        .exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut statement = conn.prepare(
+        "SELECT h.target,p.new_genesis FROM pin_changes p
+         JOIN history h ON h.generation=p.generation ORDER BY p.generation",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        check_time(deadline)?;
+        records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        bytes = bytes.checked_sub(104).ok_or(StorageError::BudgetExceeded)?;
+        let knowledge: [u8; 32] = row.get(0)?;
+        let genesis: Option<[u8; 32]> = row.get(1)?;
+        // 旧Genesisは直前のnew_genesisと一致するため、採用時の対象を全て検査する。
+        if let Some(genesis) = genesis {
+            disclosures::check_genesis(
+                conn,
+                Id {
+                    kind: Kind::Record,
+                    bytes: genesis,
+                },
+                knowledge,
+                &mut bytes,
+            )?;
+        }
+    }
+    check_time(deadline)
+}
+
+fn check_reviewed_pin_changes(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        check_initial_pin_changes(conn, deadline)?;
+        sql_inspection::run(original, budget, || {
+            let query = "SELECT * FROM pin_changes ORDER BY generation";
+            let mut left = original.prepare(query)?;
+            let mut right = conn.prepare(query)?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)
         })
     })
 }
@@ -1122,6 +1214,7 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
         check_initial_submission_receipts(conn)?;
         check_initial_submission_budgets(conn, deadline)
     })?;
+    sql_inspection::run(conn, budget(), || check_initial_pin_changes(conn, deadline))?;
     sql_inspection::run(conn, budget(), || {
         check_initial_auto_publication_rules(conn, deadline)
     })?;
@@ -1419,6 +1512,7 @@ fn check_independent_relist_review_transition(
         check_initial_relist_storage_layout(conn, backup.deadline)
     })?;
     check_reviewed_submission_rows(conn, original, backup.deadline)?;
+    check_reviewed_pin_changes(conn, original, backup.deadline)?;
     check_reviewed_auto_publication_rules(conn, original, backup.deadline)?;
     check_reviewed_revision_receipts(conn, original, backup.deadline)?;
     check_reviewed_publication_decisions(conn, original, backup.deadline)?;
@@ -4482,6 +4576,14 @@ mod tests {
             "ALTER TABLE auto_publication_changes ADD COLUMN unexpected INTEGER",
             "ALTER TABLE revision_first_receipts ADD COLUMN unexpected INTEGER",
             "ALTER TABLE publication_changes ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE pin_changes ADD COLUMN unexpected INTEGER",
+            "DROP INDEX pin_by_genesis",
+            "DROP INDEX history_pin_by_knowledge",
+            "DROP TRIGGER pin_changes_no_update",
+            "DROP TRIGGER pin_changes_no_delete",
+            "CREATE INDEX extra_pin_index ON pin_changes(old_genesis)",
+            "CREATE TABLE extra_pin_child (id INTEGER REFERENCES pin_changes(generation))",
+            r#"CREATE VIEW extra_pin_view AS SELECT * FROM "PIN_CHANGES""#,
             "DROP INDEX auto_publication_scope",
             "DROP INDEX auto_publication_scope;
              CREATE INDEX auto_publication_scope ON auto_publication_changes(generation)",
@@ -4648,6 +4750,179 @@ mod tests {
             blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
             ["blobs", DB]
         );
+    }
+
+    #[test]
+    fn restore_relist_pin_changes_preserve_history_and_reject_changes() {
+        use crate::{cbor::Value, storage::tests::fixture};
+
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let root = fixture();
+        let first = root.id();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: root.identity().knowledge,
+        };
+        // 公開試験鍵のみを使用し、同じKnowledgeの別Genesisを作る。
+        let key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+        let mut body = root.body().clone();
+        let Value::Map(fields) = &mut body else {
+            panic!("Genesis body");
+        };
+        for (name, value) in fields {
+            if name == "publisher_public_key" {
+                *value = Value::Bytes(key.verifying_key().to_bytes().to_vec());
+            }
+        }
+        let replacement = LocalRecord::sign(body, &key).unwrap();
+        let second = replacement.id();
+        writer.insert(&root).unwrap();
+        writer.insert(&replacement).unwrap();
+        let revision = crate::storage::evaluation::tests::rev(&[], 14, "not a Genesis");
+        writer.insert(&revision).unwrap();
+        for target in [Some(first), Some(second), None, Some(second)] {
+            assert!(writer.save_pin(knowledge, target, "pin change").unwrap());
+        }
+        writer.finish().unwrap();
+        let source = backup_registered_sources_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let update = |target: Id| {
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let trigger: String = conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE name='pin_changes_no_update'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute_batch("DROP TRIGGER pin_changes_no_update")
+                .unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE pin_changes SET new_genesis=?1
+                     WHERE generation=(SELECT max(generation) FROM pin_changes)",
+                    [target.bytes],
+                )
+                .unwrap(),
+                1
+            );
+            conn.execute_batch(&trigger).unwrap();
+            conn.close().unwrap();
+        };
+        // 別Genesisの採用自体は局所的には正当でも、元来歴とは異なる。
+        update(first);
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        update(second);
+        let before = stdfs::read(destination.join(DB)).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), before);
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(table_count(&tx, "pin_changes"), 4);
+        let local = || check_initial_pin_changes(&tx, Instant::now() + TIMEOUT);
+        for change in [
+            "UPDATE pin_changes SET old_genesis=NULL
+             WHERE new_genesis IS NOT NULL AND old_genesis IS NOT NULL",
+            "UPDATE history SET old_state='pinned'
+             WHERE generation=(SELECT min(generation) FROM pin_changes)",
+            "UPDATE history SET target=zeroblob(32)
+             WHERE generation=(SELECT min(generation) FROM pin_changes)",
+            "UPDATE history SET new_state='unknown'
+             WHERE generation=(SELECT min(generation) FROM pin_changes)",
+            "DELETE FROM pin_changes WHERE new_genesis IS NULL",
+            "UPDATE pin_changes SET generation=(
+                SELECT min(generation) FROM history WHERE new_state='stored_local_only')
+             WHERE generation=(SELECT min(generation) FROM pin_changes)",
+            "UPDATE history SET new_state='unknown' WHERE target=(
+                SELECT new_genesis FROM pin_changes ORDER BY generation LIMIT 1)
+             AND new_state='stored_local_only'",
+        ] {
+            tx.execute_batch(
+                "SAVEPOINT bad_pin;
+                 DROP TRIGGER pin_changes_no_update;
+                 DROP TRIGGER pin_changes_no_delete",
+            )
+            .unwrap();
+            assert_eq!(tx.execute(change, []).unwrap(), 1, "{change}");
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO bad_pin; RELEASE bad_pin")
+                .unwrap();
+            local().unwrap();
+        }
+        tx.execute_batch("SAVEPOINT bad_kind; DROP TRIGGER pin_changes_no_update")
+            .unwrap();
+        assert_eq!(
+            tx.execute(
+                "UPDATE pin_changes SET new_genesis=?1
+                 WHERE generation=(SELECT max(generation) FROM pin_changes)",
+                [revision.id().bytes],
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            !tx.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        assert!(matches!(local(), Err(StorageError::Corrupt)));
+        tx.execute_batch("ROLLBACK TO bad_kind; RELEASE bad_kind")
+            .unwrap();
+        local().unwrap();
+        assert!(matches!(
+            check_initial_pin_changes(&tx, Instant::now()),
+            Err(StorageError::BudgetExceeded)
+        ));
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+
+        update(first);
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
