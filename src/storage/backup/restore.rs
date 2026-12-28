@@ -819,6 +819,71 @@ fn check_reviewed_blob_hold_rows(
     })
 }
 
+// 不正の起点は保存済み署名Recordの宣言と真正Blobの実長の矛盾に限る。
+// 評価全体の確定だけでなく、部分評価・本文入力検査でも根拠は保存される。
+fn check_initial_known_invalid(conn: &Connection, deadline: Instant) -> Result<()> {
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut statement = conn.prepare(
+        "SELECT k.record_id,k.blob_id,k.actual_length,length(r.bytes),k.at,h.at
+         FROM known_invalid k
+         JOIN records r ON r.id=k.record_id
+         JOIN blobs b ON b.id=k.blob_id AND b.byte_length=k.actual_length
+         JOIN blob_objects o ON o.id=k.blob_id AND o.byte_length=k.actual_length
+         JOIN history h ON h.generation=k.generation
+         WHERE k.reason='declared_length_mismatch' AND k.rules='lngnb-validation-1'
+           AND k.generation>0
+           AND k.generation<(SELECT generation FROM storage_state WHERE singleton=1)
+           AND length(CAST(k.at AS BLOB))=24 AND length(CAST(h.at AS BLOB))=24
+           AND h.target IS NULL AND h.rules=k.rules
+           AND ((h.new_state='evaluated_local_only' AND h.old_state='evaluation_pending'
+                 AND h.reason='revalidate_dependencies_and_payloads')
+             OR (h.new_state IN ('evaluation_job_pending','evaluation_job_complete')
+                 AND instr(h.reason,'evaluation_queue_checkpoint:')=1)
+             OR (h.new_state IN ('evaluation_blob_pending','evaluation_blob_complete')
+                 AND instr(h.reason,'evaluation_blob_checkpoint:')=1))
+         ORDER BY k.record_id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut checked = 0u64;
+    while let Some(row) = rows.next()? {
+        check_time(deadline)?;
+        records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        let id: [u8; 32] = row.get(0)?;
+        let blob: [u8; 32] = row.get(1)?;
+        let actual: i64 = row.get(2)?;
+        let size: i64 = row.get(3)?;
+        if actual < 0 || size <= 0 || size > crate::cbor::MAX_RECORD as i64 {
+            return Err(StorageError::Corrupt);
+        }
+        bytes = bytes
+            .checked_sub(size as u64 + 64 + 16 + 48)
+            .ok_or(StorageError::BudgetExceeded)?;
+        let record = RecordStore::checked_stored_record(conn, &id)?;
+        if !record
+            .payload()
+            .map_err(|_| StorageError::Corrupt)?
+            .is_some_and(|(target, declared)| target == blob && declared != actual as u64)
+        {
+            return Err(StorageError::Corrupt);
+        }
+        // 根拠行と監査は別SQL文で保存される。時刻の一致は要求しない。
+        for index in [4, 5] {
+            let at: String = row.get(index)?;
+            if !crate::replication::listing::valid_expiry(&at) {
+                return Err(StorageError::Corrupt);
+            }
+        }
+        checked += 1;
+    }
+    let count: u64 = conn.query_row("SELECT count(*) FROM known_invalid", [], |row| row.get(0))?;
+    if checked != count {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)
+}
+
 // 署名・保持・不正根拠の局所検査だけでは、一貫した欠損や改変を区別できない。
 // 復元で変更しない一次Record、隔離管理、既知不正根拠を元DBから全行照合する。
 fn check_reviewed_record_evidence_rows(
@@ -832,6 +897,7 @@ fn check_reviewed_record_evidence_rows(
         .sql_inspection
         .within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(conn, budget, || {
+        check_initial_known_invalid(conn, deadline)?;
         sql_inspection::run(original, budget, || {
             for queries in [
                 [
@@ -1486,6 +1552,9 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     })?;
     sql_inspection::run(conn, budget(), || {
         check_initial_blob_failures(conn, deadline)
+    })?;
+    sql_inspection::run(conn, budget(), || {
+        check_initial_known_invalid(conn, deadline)
     })?;
     sql_inspection::run(conn, budget(), || check_initial_pin_changes(conn, deadline))?;
     sql_inspection::run(conn, budget(), || {
@@ -5476,6 +5545,38 @@ mod tests {
         assert_eq!(table_count(&tx, "quarantine_records"), 2);
         assert_eq!(table_count(&tx, "quarantine_admissions"), 1);
         assert_eq!(table_count(&tx, "known_invalid"), 1);
+        let local = || check_initial_known_invalid(&tx, Instant::now() + TIMEOUT);
+        local().unwrap();
+        for change in [
+            "DROP TRIGGER evidence_no_update;
+             UPDATE known_invalid SET actual_length=actual_length+1",
+            "DROP TRIGGER evidence_no_update;
+             UPDATE known_invalid SET record_id=(SELECT record_id FROM quarantine_admissions)",
+            "DROP TRIGGER evidence_no_update;
+             UPDATE known_invalid SET generation=(SELECT generation FROM storage_state)",
+            "DROP TRIGGER evidence_no_update;
+             UPDATE known_invalid SET generation=(SELECT min(generation) FROM history)",
+            "DROP TRIGGER evidence_no_update; UPDATE known_invalid SET at='invalid'",
+            "UPDATE history SET reason='changed'
+             WHERE generation IN (SELECT generation FROM known_invalid)",
+            "UPDATE history SET at='2000-02-30T00:00:00.000Z'
+             WHERE generation IN (SELECT generation FROM known_invalid)",
+            "UPDATE history SET target=zeroblob(32)
+             WHERE generation IN (SELECT generation FROM known_invalid)",
+        ] {
+            tx.execute_batch("SAVEPOINT local_evidence").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO local_evidence; RELEASE local_evidence")
+                .unwrap();
+            local().unwrap();
+        }
         let check =
             || check_reviewed_record_evidence_rows(&tx, &source_conn, Instant::now() + TIMEOUT);
         check().unwrap();
@@ -5517,6 +5618,62 @@ mod tests {
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
         assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_known_invalid_accepts_checkpoint_evidence() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        for blob_checkpoint in [false, true] {
+            let temp = Temp::new();
+            let mut writer = temp.store().begin().unwrap();
+            writer.insert(&crate::storage::tests::fixture()).unwrap();
+            writer.insert(&rev(&[], 15, "checkpoint evidence")).unwrap();
+            let body = bytes();
+            writer
+                .put_blob(crate::id::blob_id(&body), body.as_slice())
+                .unwrap();
+            writer.finish().unwrap();
+            let mut job = RecordStore::open(&temp.data(), Limits::default())
+                .unwrap()
+                .evaluation_job()
+                .unwrap();
+            let limits = EvaluationLimits::default();
+            let expected = if blob_checkpoint {
+                assert!(
+                    job.prepare(limits, EvaluationInputBudget::default())
+                        .unwrap()
+                        .complete
+                );
+                assert!(
+                    job.prepare_blobs(limits, EvaluationBlobBudget::default())
+                        .unwrap()
+                        .checks_complete
+                );
+                "evaluation_blob_complete"
+            } else {
+                assert!(
+                    !job.step(limits, EvaluationStepBudget { nodes: 1 })
+                        .unwrap()
+                        .processed_complete
+                );
+                "evaluation_job_pending"
+            };
+            job.pause().unwrap();
+            let conn = Connection::open(temp.data().join(DB)).unwrap();
+            assert_eq!(table_count(&conn, "known_invalid"), 1);
+            let kind: String = conn
+                .query_row(
+                    "SELECT h.new_state FROM known_invalid k
+                     JOIN history h ON h.generation=k.generation",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(kind, expected);
+            check_initial_known_invalid(&conn, Instant::now() + TIMEOUT).unwrap();
+            conn.close().unwrap();
+        }
     }
 
     #[test]
