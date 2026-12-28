@@ -988,6 +988,124 @@ fn check_reviewed_revision_receipts(
     })
 }
 
+// 決定当時の規則とpinを照合する。後日の無効化・停止で旧決定を消さない。
+fn check_initial_publication_decisions(conn: &Connection, deadline: Instant) -> Result<()> {
+    check_time(deadline)?;
+    if conn
+        .prepare(
+            "WITH changes AS (
+                 SELECT *,lag(decision,1,'unset') OVER (
+                     PARTITION BY record_id ORDER BY generation
+                 ) AS previous FROM publication_changes
+             ), stores AS (
+                 SELECT target,min(generation) AS generation FROM history
+                 WHERE old_state='absent' AND new_state='stored_local_only'
+                 GROUP BY target
+             )
+             SELECT 1 FROM changes p
+             LEFT JOIN history h ON h.generation=p.generation
+             LEFT JOIN stores sh ON sh.target=p.record_id
+             LEFT JOIN revision_first_receipts f ON f.record_id=p.record_id
+             LEFT JOIN auto_publication_changes c ON c.generation=p.rule_generation
+             WHERE p.generation<=0
+                OR p.generation>(SELECT generation FROM storage_state WHERE singleton=1)
+                OR h.target IS NOT p.record_id
+                OR h.new_state IS NOT 'publication_saved_local_only'
+                OR h.rules IS NOT 'lngnb-validation-1'
+                OR h.old_state IS NOT CASE p.previous
+                    WHEN 'auto_public' THEN 'approve_public' ELSE p.previous END
+                OR sh.generation IS NULL OR sh.generation>=p.generation
+                OR (p.decision='auto_public' AND (
+                    p.previous IS NOT 'unset'
+                    OR h.reason IS NOT 'auto_publication_rule'
+                    OR f.rule_generation IS NOT p.rule_generation
+                    OR c.enabled IS NOT 1 OR c.profile_id IS NOT ?1
+                    OR p.rule_generation IS NOT (
+                        SELECT generation FROM auto_publication_changes a
+                        WHERE a.profile_id=c.profile_id AND a.knowledge_id=c.knowledge_id
+                          AND a.genesis_id=c.genesis_id AND a.generation<p.generation
+                        ORDER BY generation DESC LIMIT 1
+                    )
+                    OR c.genesis_id IS NOT (
+                        SELECT pin.new_genesis FROM history ph
+                        JOIN pin_changes pin ON pin.generation=ph.generation
+                        WHERE ph.target=c.knowledge_id AND ph.new_state='pin_saved_local_only'
+                          AND ph.generation<p.generation
+                        ORDER BY ph.generation DESC LIMIT 1
+                    )
+                ))
+             UNION ALL
+             SELECT 1 FROM history h LEFT JOIN publication_changes p
+                ON p.generation=h.generation
+             WHERE h.new_state='publication_saved_local_only' AND p.generation IS NULL
+             LIMIT 1",
+        )?
+        .exists([crate::record::PROFILE])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut statement = conn.prepare(
+        "SELECT p.record_id,p.decision,c.knowledge_id,c.genesis_id
+         FROM publication_changes p
+         LEFT JOIN auto_publication_changes c ON c.generation=p.rule_generation
+         ORDER BY p.generation",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        check_time(deadline)?;
+        records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        let id = Id {
+            kind: Kind::Record,
+            bytes: row.get(0)?,
+        };
+        let decision: String = row.get(1)?;
+        bytes = bytes
+            .checked_sub(48 + decision.len() as u64)
+            .ok_or(StorageError::BudgetExceeded)?;
+        let record = RecordStore::read_record_with_byte_budget(conn, id, bytes)?
+            .ok_or(StorageError::Corrupt)?;
+        bytes -= record.bytes().len() as u64;
+        if decision == "auto_public" {
+            let knowledge: [u8; 32] = row.get(2)?;
+            let genesis: [u8; 32] = row.get(3)?;
+            let identity = record.identity();
+            if identity.kind != crate::record::RecordKind::Revision
+                || identity.knowledge != knowledge
+                || record.genesis().map_err(|_| StorageError::Corrupt)? != genesis
+            {
+                return Err(StorageError::Corrupt);
+            }
+        }
+    }
+    check_time(deadline)
+}
+
+fn check_reviewed_publication_decisions(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        check_initial_publication_decisions(conn, deadline)?;
+        sql_inspection::run(original, budget, || {
+            let query = "SELECT * FROM publication_changes ORDER BY generation";
+            let mut left = original.prepare(query)?;
+            let mut right = conn.prepare(query)?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)
+        })
+    })
+}
+
 // 同一の読取りtransaction内で初回の局所条件を確認する。
 // 元DBの照合を省略してよいことや、復元完了を示す結果ではない。
 fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<()> {
@@ -1009,6 +1127,9 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     })?;
     sql_inspection::run(conn, budget(), || {
         check_initial_revision_receipts(conn, deadline)
+    })?;
+    sql_inspection::run(conn, budget(), || {
+        check_initial_publication_decisions(conn, deadline)
     })?;
     sql_inspection::run(conn, budget(), || check_initial_review_identity(conn))?;
     sql_inspection::run(conn, budget(), || {
@@ -1300,6 +1421,7 @@ fn check_independent_relist_review_transition(
     check_reviewed_submission_rows(conn, original, backup.deadline)?;
     check_reviewed_auto_publication_rules(conn, original, backup.deadline)?;
     check_reviewed_revision_receipts(conn, original, backup.deadline)?;
+    check_reviewed_publication_decisions(conn, original, backup.deadline)?;
     check_ready_relist_review_transition(conn, backup, original)?;
     Ok(report)
 }
@@ -4923,6 +5045,186 @@ mod tests {
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
 
         update(dual.id(), last_generation);
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_publication_decisions_preserve_historical_authority() {
+        use crate::storage::{evaluation::tests::rev, tests::fixture};
+
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let root = fixture();
+        let genesis = root.id();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: root.identity().knowledge,
+        };
+        let revision = rev(&[], 14, "restore decision");
+        writer.insert(&root).unwrap();
+        writer.save_pin(knowledge, Some(genesis), "pin").unwrap();
+        writer
+            .save_auto_publication_rule(
+                crate::record::PROFILE,
+                knowledge,
+                genesis,
+                true,
+                "enable",
+            )
+            .unwrap();
+        writer.insert(&revision).unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        assert_eq!(
+            writer
+                .store
+                .saved_publication_permission(revision.id())
+                .unwrap()
+                .unwrap()
+                .permission,
+            PublicationPermission::Public
+        );
+        writer
+            .save_auto_publication_rule(
+                crate::record::PROFILE,
+                knowledge,
+                genesis,
+                false,
+                "disable",
+            )
+            .unwrap();
+        writer
+            .save_manual_publication_change(revision.id(), ManualPublicationChange::Revoke, "stop")
+            .unwrap();
+        writer
+            .save_manual_publication_change(
+                revision.id(),
+                ManualPublicationChange::ApproveUntrusted,
+                "manual",
+            )
+            .unwrap();
+        writer.save_pin(knowledge, None, "release").unwrap();
+        writer.finish().unwrap();
+
+        let source = backup_registered_sources_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let update = |decision: &str| {
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let trigger: String = conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE name='publication_changes_no_update'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute_batch("DROP TRIGGER publication_changes_no_update")
+                .unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE publication_changes SET decision=?1
+                     WHERE generation=(SELECT max(generation) FROM publication_changes)",
+                    [decision],
+                )
+                .unwrap(),
+                1
+            );
+            conn.execute_batch(&trigger).unwrap();
+            conn.close().unwrap();
+        };
+        // 最新の手動決定の種別は監査のnew_stateだけでは束縛されない。
+        update("approve_public");
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        update("approve_untrusted");
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(table_count(&tx, "publication_changes"), 3);
+        let local = || check_initial_publication_decisions(&tx, Instant::now() + TIMEOUT);
+        for change in [
+            "UPDATE history SET old_state='unset'
+             WHERE generation=(SELECT max(generation) FROM publication_changes)",
+            "UPDATE history SET reason='manual'
+             WHERE generation=(SELECT min(generation) FROM publication_changes)",
+            "UPDATE history SET target=zeroblob(32)
+             WHERE generation=(SELECT min(generation) FROM publication_changes)",
+            "DELETE FROM publication_changes WHERE decision='revoke'",
+            "UPDATE publication_changes SET decision='approve_untrusted',rule_generation=NULL
+             WHERE decision='auto_public'",
+            "UPDATE revision_first_receipts SET rule_generation=NULL
+             WHERE rule_generation IS NOT NULL",
+            "UPDATE auto_publication_changes SET enabled=0 WHERE enabled=1",
+            "UPDATE history SET new_state='unknown'
+             WHERE generation=(SELECT min(generation) FROM pin_changes)",
+            "UPDATE history SET new_state='unknown'
+             WHERE target IN (SELECT record_id FROM publication_changes)
+               AND new_state='stored_local_only'",
+        ] {
+            tx.execute_batch(
+                "SAVEPOINT bad_decision;
+                 DROP TRIGGER publication_changes_no_update;
+                 DROP TRIGGER publication_changes_no_delete;
+                 DROP TRIGGER revision_first_receipts_no_update;
+                 DROP TRIGGER auto_publication_changes_no_update",
+            )
+            .unwrap();
+            assert_eq!(tx.execute(change, []).unwrap(), 1, "{change}");
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO bad_decision; RELEASE bad_decision")
+                .unwrap();
+            local().unwrap();
+        }
+        assert!(matches!(
+            check_initial_publication_decisions(&tx, Instant::now()),
+            Err(StorageError::BudgetExceeded)
+        ));
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+
+        update("approve_public");
         let damaged = stdfs::read(destination.join(DB)).unwrap();
         verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
         assert!(matches!(
