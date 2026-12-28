@@ -5171,7 +5171,8 @@ mod tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            conn.execute_batch("DROP TRIGGER evidence_no_update").unwrap();
+            conn.execute_batch("DROP TRIGGER evidence_no_update")
+                .unwrap();
             assert_eq!(
                 conn.execute("UPDATE known_invalid SET at='2000-01-01T00:00:00.000Z'", [])
                     .unwrap(),
@@ -5204,7 +5205,8 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        conn.execute_batch("DROP TRIGGER evidence_no_update").unwrap();
+        conn.execute_batch("DROP TRIGGER evidence_no_update")
+            .unwrap();
         conn.execute("UPDATE known_invalid SET at=?1", [&old_at])
             .unwrap();
         conn.execute_batch(&ddl).unwrap();
@@ -5225,9 +5227,8 @@ mod tests {
         assert_eq!(table_count(&tx, "quarantine_records"), 2);
         assert_eq!(table_count(&tx, "quarantine_admissions"), 1);
         assert_eq!(table_count(&tx, "known_invalid"), 1);
-        let check = || {
-            check_reviewed_record_evidence_rows(&tx, &source_conn, Instant::now() + TIMEOUT)
-        };
+        let check =
+            || check_reviewed_record_evidence_rows(&tx, &source_conn, Instant::now() + TIMEOUT);
         check().unwrap();
         for change in [
             "DROP TRIGGER records_no_update;
