@@ -527,7 +527,8 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
         ('quarantine_blob_usage'),('submission_tokens'),('submission_token_scope'),
         ('submission_receipts'),('submission_rate_events'),('auto_publication_changes'),
         ('revision_first_receipts'),('publication_changes'),('pin_changes'),
-        ('history_pin_by_knowledge'),('admin_config'),('history_admin_config')";
+        ('history_pin_by_knowledge'),('admin_config'),('history_admin_config'),
+        ('history_blob_retention')";
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
     const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
@@ -745,6 +746,73 @@ fn check_reviewed_submission_rows(
                     let mut right = conn.prepare(query)?;
                     compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
                 }
+            }
+            Ok(())
+        })
+    })
+}
+
+// 明示保持は現行実装で解除されない。期限付き約束との重複は許容するが、
+// 保持行と明示保持監査のどちらかだけを失った状態は拒否する。
+fn check_initial_manual_blob_holds(conn: &Connection, deadline: Instant) -> Result<()> {
+    check_time(deadline)?;
+    let limits = Limits::default();
+    let count: u64 = conn.query_row("SELECT count(*) FROM manual_blob_holds", [], |r| r.get(0))?;
+    if count > limits.scan_records || count.saturating_mul(32) > limits.scan_bytes {
+        return Err(StorageError::BudgetExceeded);
+    }
+    if conn
+        .prepare(
+            "WITH retained AS (
+                 SELECT target,count(*) AS total FROM history
+                 WHERE new_state='blob_retained_local_only' GROUP BY target
+             )
+             SELECT 1 FROM manual_blob_holds m
+             LEFT JOIN retained r ON r.target=m.blob_id
+             LEFT JOIN blobs b ON b.id=m.blob_id
+             WHERE r.total IS NOT 1 OR b.id IS NULL
+             UNION ALL
+             SELECT 1 FROM history h LEFT JOIN manual_blob_holds m ON m.blob_id=h.target
+             WHERE h.new_state='blob_retained_local_only'
+               AND (m.blob_id IS NULL OR h.generation<=0
+                 OR h.generation>(SELECT generation FROM storage_state WHERE singleton=1)
+                 OR h.rules IS NOT 'lngnb-validation-1'
+                 OR h.old_state NOT IN ('absent','blob_recorded')
+                 OR h.reason IS NOT 'explicit_local_blob_retention')
+             LIMIT 1",
+        )?
+        .exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)
+}
+
+// 期限付き約束・課金・受付票はcheck_reviewed_submission_rowsで既に全行照合する。
+// 整理履歴の監査照合はchecked_hold_generationsと共用し、実行や期限更新はしない。
+fn check_reviewed_blob_hold_rows(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        check_initial_manual_blob_holds(conn, deadline)?;
+        sql_inspection::run(original, budget, || {
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            for query in [
+                "SELECT * FROM manual_blob_holds ORDER BY blob_id",
+                "SELECT * FROM blob_cleanup_plans ORDER BY plan_id",
+                "SELECT * FROM blob_cleanup_runs ORDER BY run_id",
+            ] {
+                let mut left = original.prepare(query)?;
+                let mut right = conn.prepare(query)?;
+                compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
             }
             Ok(())
         })
@@ -1295,6 +1363,9 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     sql_inspection::run(conn, budget(), || {
         check_initial_admin_config(conn, deadline)
     })?;
+    sql_inspection::run(conn, budget(), || {
+        check_initial_manual_blob_holds(conn, deadline)
+    })?;
     sql_inspection::run(conn, budget(), || check_initial_pin_changes(conn, deadline))?;
     sql_inspection::run(conn, budget(), || {
         check_initial_auto_publication_rules(conn, deadline)
@@ -1594,6 +1665,7 @@ fn check_independent_relist_review_transition(
     })?;
     check_reviewed_submission_rows(conn, original, backup.deadline)?;
     check_reviewed_admin_config(conn, original, backup.deadline)?;
+    check_reviewed_blob_hold_rows(conn, original, backup.deadline)?;
     check_reviewed_pin_changes(conn, original, backup.deadline)?;
     check_reviewed_auto_publication_rules(conn, original, backup.deadline)?;
     check_reviewed_revision_receipts(conn, original, backup.deadline)?;
@@ -4660,6 +4732,7 @@ mod tests {
             "ALTER TABLE publication_changes ADD COLUMN unexpected INTEGER",
             "ALTER TABLE admin_config ADD COLUMN unexpected INTEGER",
             "DROP INDEX history_admin_config",
+            "DROP INDEX history_blob_retention",
             "CREATE INDEX extra_config_index ON admin_config(generation)",
             "CREATE TRIGGER extra_config_trigger AFTER INSERT ON history
              BEGIN UPDATE admin_config SET max_new_records=1; END",
@@ -4839,6 +4912,159 @@ mod tests {
             blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
             ["blobs", DB]
         );
+    }
+
+    #[test]
+    fn restore_relist_blob_hold_rows_preserve_cleanup_history() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let bodies = [b"cancelled".as_slice(), b"pending", b"completed"];
+        let mut holds = Vec::new();
+        for body in bodies {
+            holds.push(
+                writer
+                    .stage_blob(
+                        crate::id::blob_id(body),
+                        body,
+                        1,
+                        TemporaryLimits::default(),
+                    )
+                    .unwrap(),
+            );
+        }
+        let now = holds.iter().map(|hold| hold.expires_at).max().unwrap();
+        let mut plans = Vec::new();
+        for hold in &holds {
+            let decision = writer.plan_for_restore_test(hold.id, now).unwrap();
+            let CleanupDecision::Planned(plan) = decision else {
+                panic!("eligible expired hold");
+            };
+            plans.push(plan);
+        }
+        writer.put_blob(holds[0].id, bodies[0]).unwrap();
+        writer
+            .execute_for_restore_test(plans[2].plan_id, now)
+            .unwrap();
+        writer.finish().unwrap();
+
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            2,
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 2, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 2, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            conn.execute("DELETE FROM manual_blob_holds", []).unwrap(),
+            1
+        );
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 2, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 2, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute(
+            "INSERT INTO manual_blob_holds VALUES(?1)",
+            [holds[0].id.bytes],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let before = stdfs::read(destination.join(DB)).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 2, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), before);
+        persist_detached_relist_normal_layout(&source, &destination, 2, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_contents(&destination, 2, MAX_BYTES, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 2, MAX_BYTES, TIMEOUT).unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(table_count(&tx, "manual_blob_holds"), 1);
+        assert_eq!(table_count(&tx, "blob_cleanup_plans"), 3);
+        assert_eq!(table_count(&tx, "blob_cleanup_runs"), 1);
+        let local = || check_initial_manual_blob_holds(&tx, Instant::now() + TIMEOUT);
+        for change in [
+            "DELETE FROM manual_blob_holds",
+            "UPDATE history SET reason='unknown' WHERE new_state='blob_retained_local_only'",
+            "UPDATE history SET old_state='unknown' WHERE new_state='blob_retained_local_only'",
+            "UPDATE history SET rules='unknown' WHERE new_state='blob_retained_local_only'",
+            "UPDATE history SET target=zeroblob(32) WHERE new_state='blob_retained_local_only'",
+        ] {
+            tx.execute_batch("SAVEPOINT bad_hold").unwrap();
+            assert_eq!(tx.execute(change, []).unwrap(), 1, "{change}");
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO bad_hold; RELEASE bad_hold")
+                .unwrap();
+            local().unwrap();
+        }
+        let source_conn = open_readonly_database(&source);
+        // 両側を整合させた改変は局所検査だけでは区別できない。
+        for change in [
+            "DELETE FROM manual_blob_holds;
+             DELETE FROM history WHERE new_state='blob_retained_local_only'",
+            "DROP TRIGGER cleanup_only_cancel;
+             UPDATE blob_cleanup_plans SET fingerprint='changed'
+             WHERE cancelled_generation IS NULL AND completed_generation IS NULL;
+             UPDATE history SET reason=(
+                SELECT 'plan_blob_cleanup:'||lower(hex(plan_id))||':'||planned_at||':'||
+                    byte_length||':'||fingerprint FROM blob_cleanup_plans
+                WHERE planned_generation=history.generation)
+             WHERE generation IN (SELECT planned_generation FROM blob_cleanup_plans
+                WHERE cancelled_generation IS NULL AND completed_generation IS NULL)",
+            "DROP TRIGGER cleanup_run_only_finish;
+             UPDATE blob_cleanup_runs SET outcome='recovery_removed';
+             UPDATE history SET reason=(
+                SELECT 'finish_blob_cleanup:'||lower(hex(run_id))||':'||
+                    lower(hex(plan_id))||':'||outcome FROM blob_cleanup_runs
+                WHERE finished_generation=history.generation)
+             WHERE generation IN (SELECT finished_generation FROM blob_cleanup_runs)",
+        ] {
+            tx.execute_batch("SAVEPOINT changed_hold").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            local().unwrap();
+            checked_hold_generations(&tx, Instant::now() + TIMEOUT).unwrap();
+            assert!(matches!(
+                check_reviewed_blob_hold_rows(&tx, &source_conn, Instant::now() + TIMEOUT),
+                Err(StorageError::Corrupt)
+            ));
+            tx.execute_batch("ROLLBACK TO changed_hold; RELEASE changed_hold")
+                .unwrap();
+            check_reviewed_blob_hold_rows(&tx, &source_conn, Instant::now() + TIMEOUT).unwrap();
+        }
+        source_conn.close().unwrap();
+        assert!(matches!(
+            check_initial_manual_blob_holds(&tx, Instant::now()),
+            Err(StorageError::BudgetExceeded)
+        ));
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
