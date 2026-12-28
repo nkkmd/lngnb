@@ -856,6 +856,87 @@ fn check_reviewed_record_evidence_rows(
     })
 }
 
+// 転送失敗はBlobの存在や不正判定を示さない。最後の失敗観測だけを
+// 台帳に保持する通常処理に合わせ、過去の成功・失敗順を時刻から推測しない。
+fn check_initial_blob_failures(conn: &Connection, deadline: Instant) -> Result<()> {
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut statement = conn.prepare(
+        "SELECT f.at,h.at FROM blob_failures f
+         LEFT JOIN history h ON h.generation=f.generation
+         WHERE h.target IS f.id AND h.old_state='transfer_attempt'
+           AND h.new_state='blob_failure_observed' AND h.reason=f.reason
+           AND h.rules='lngnb-validation-1' AND f.generation>0
+           AND length(CAST(f.at AS BLOB))=24 AND length(CAST(h.at AS BLOB))=24
+           AND f.generation<(SELECT generation FROM storage_state WHERE singleton=1)
+         ORDER BY f.id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut checked = 0u64;
+    while let Some(row) = rows.next()? {
+        check_time(deadline)?;
+        records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        for index in [0, 1] {
+            let at: String = row.get(index)?;
+            bytes = bytes
+                .checked_sub(at.len() as u64)
+                .ok_or(StorageError::BudgetExceeded)?;
+            if !crate::replication::listing::valid_expiry(&at) {
+                return Err(StorageError::Corrupt);
+            }
+        }
+        checked += 1;
+    }
+    let count: u64 = conn.query_row("SELECT count(*) FROM blob_failures", [], |row| row.get(0))?;
+    if count != checked
+        || conn
+            .prepare(
+                "WITH latest AS (
+                     SELECT target,max(generation) AS generation FROM history
+                     WHERE new_state='blob_failure_observed' GROUP BY target
+                 )
+                 SELECT 1 FROM latest l LEFT JOIN blob_failures f ON f.id=l.target
+                 WHERE f.generation IS NOT l.generation LIMIT 1",
+            )?
+            .exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)
+}
+
+// 現存実体の検査だけでは整理済みの一次台帳や失敗観測の完全性を示せない。
+// 復元で変更しない三表を元DBと比較し、再取得・失敗観測の更新は行わない。
+fn check_reviewed_blob_ledger_rows(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        check_initial_blob_failures(conn, deadline)?;
+        sql_inspection::run(original, budget, || {
+            for query in [
+                "SELECT * FROM blob_objects ORDER BY id",
+                "SELECT * FROM blobs ORDER BY id",
+                "SELECT * FROM blob_failures ORDER BY id",
+            ] {
+                let mut records = limits.scan_records;
+                let mut bytes = limits.scan_bytes;
+                let mut left = original.prepare(query)?;
+                let mut right = conn.prepare(query)?;
+                compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+            }
+            Ok(())
+        })
+    })
+}
+
 // 現行設定は通常の設定読取りと共用する。全監査の連続性は別に確認し、
 // 復元先で既定値を保存したり過去設定を再適用したりしない。
 fn check_initial_admin_config(conn: &Connection, deadline: Instant) -> Result<()> {
@@ -1403,6 +1484,9 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     sql_inspection::run(conn, budget(), || {
         check_initial_manual_blob_holds(conn, deadline)
     })?;
+    sql_inspection::run(conn, budget(), || {
+        check_initial_blob_failures(conn, deadline)
+    })?;
     sql_inspection::run(conn, budget(), || check_initial_pin_changes(conn, deadline))?;
     sql_inspection::run(conn, budget(), || {
         check_initial_auto_publication_rules(conn, deadline)
@@ -1704,6 +1788,7 @@ fn check_independent_relist_review_transition(
     check_reviewed_admin_config(conn, original, backup.deadline)?;
     check_reviewed_blob_hold_rows(conn, original, backup.deadline)?;
     check_reviewed_record_evidence_rows(conn, original, backup.deadline)?;
+    check_reviewed_blob_ledger_rows(conn, original, backup.deadline)?;
     check_reviewed_pin_changes(conn, original, backup.deadline)?;
     check_reviewed_auto_publication_rules(conn, original, backup.deadline)?;
     check_reviewed_revision_receipts(conn, original, backup.deadline)?;
@@ -5101,6 +5186,170 @@ mod tests {
         tx.rollback().unwrap();
         conn.close().unwrap();
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_blob_ledgers_preserve_original_rows() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let body = b"retained";
+        let present = crate::id::blob_id(body);
+        let retired = crate::id::blob_id(b"retired");
+        let missing = crate::id::blob_id(b"missing");
+        writer.put_blob(present, body.as_slice()).unwrap();
+        let hold = writer
+            .stage_blob(
+                retired,
+                b"retired".as_slice(),
+                1,
+                TemporaryLimits::default(),
+            )
+            .unwrap();
+        let CleanupDecision::Planned(plan) = writer
+            .plan_for_restore_test(retired, hold.expires_at)
+            .unwrap()
+        else {
+            panic!("eligible expired hold");
+        };
+        writer
+            .execute_for_restore_test(plan.plan_id, hold.expires_at)
+            .unwrap();
+        writer
+            .observe_blob_failure(missing, "transfer_hash_mismatch")
+            .unwrap();
+        writer
+            .observe_blob_failure(missing, "transfer_failed")
+            .unwrap();
+        writer
+            .observe_blob_failure(present, "transfer_hash_mismatch")
+            .unwrap();
+        writer.finish().unwrap();
+
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            1,
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+
+        // 時刻は別々のSQL文で保存されるため監査時刻と等しいとは限らない。
+        // 形式上正しい時刻への変更は局所検査でなく元DBとの比較で拒否する。
+        let change_time = |conn: &Connection| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE blob_failures SET at='2000-01-01T00:00:00.000Z' WHERE id=?1",
+                    [missing.bytes],
+                )
+                .unwrap(),
+                1
+            );
+        };
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        let at: String = conn
+            .query_row(
+                "SELECT at FROM blob_failures WHERE id=?1",
+                [missing.bytes],
+                |row| row.get(0),
+            )
+            .unwrap();
+        change_time(&conn);
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute(
+            "UPDATE blob_failures SET at=?1 WHERE id=?2",
+            params![at, missing.bytes],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let before = stdfs::read(destination.join(DB)).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), before);
+        persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let tx = conn.transaction().unwrap();
+        let source_conn = open_readonly_database(&source);
+        assert_eq!(table_count(&tx, "blob_objects"), 2);
+        assert_eq!(table_count(&tx, "blobs"), 1);
+        assert_eq!(table_count(&tx, "blob_failures"), 2);
+        let local = || check_initial_blob_failures(&tx, Instant::now() + TIMEOUT);
+        let check = || check_reviewed_blob_ledger_rows(&tx, &source_conn, Instant::now() + TIMEOUT);
+        for change in [
+            "UPDATE blob_failures SET at='invalid'",
+            "UPDATE blob_failures SET generation=0",
+            "UPDATE blob_failures SET reason='transfer_hash_mismatch' WHERE reason='transfer_failed'",
+            "DELETE FROM blob_failures",
+            "UPDATE blob_failures SET generation=(SELECT min(generation) FROM history
+             WHERE new_state='blob_failure_observed'),reason='transfer_hash_mismatch'
+             WHERE reason='transfer_failed'",
+        ] {
+            tx.execute_batch("SAVEPOINT changed_blob").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO changed_blob; RELEASE changed_blob")
+                .unwrap();
+            local().unwrap();
+        }
+        for change in [
+            "DROP TRIGGER objects_no_update;
+             UPDATE blob_objects SET byte_length=byte_length+1
+             WHERE NOT EXISTS(SELECT 1 FROM blobs b WHERE b.id=blob_objects.id)",
+            "DROP TRIGGER blobs_no_update; UPDATE blobs SET byte_length=byte_length+1",
+        ] {
+            tx.execute_batch("SAVEPOINT changed_blob").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO changed_blob; RELEASE changed_blob")
+                .unwrap();
+            check().unwrap();
+        }
+        source_conn.close().unwrap();
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        change_time(&conn);
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
         assert!(!destination.join("lock").exists());
     }
