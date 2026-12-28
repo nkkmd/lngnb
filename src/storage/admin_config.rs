@@ -32,8 +32,12 @@ pub(super) fn is_config_description(value: &str) -> bool {
         return false;
     };
     let mut fields = values.split(',').map(str::parse::<u64>);
-    let [Some(Ok(timeout)), Some(Ok(records)), Some(Ok(diagnostic)), Some(Ok(startup))] =
-        std::array::from_fn(|_| fields.next())
+    let [
+        Some(Ok(timeout)),
+        Some(Ok(records)),
+        Some(Ok(diagnostic)),
+        Some(Ok(startup)),
+    ] = std::array::from_fn(|_| fields.next())
     else {
         return false;
     };

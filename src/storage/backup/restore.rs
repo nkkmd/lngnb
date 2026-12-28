@@ -1292,7 +1292,9 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
         check_initial_submission_receipts(conn)?;
         check_initial_submission_budgets(conn, deadline)
     })?;
-    sql_inspection::run(conn, budget(), || check_initial_admin_config(conn, deadline))?;
+    sql_inspection::run(conn, budget(), || {
+        check_initial_admin_config(conn, deadline)
+    })?;
     sql_inspection::run(conn, budget(), || check_initial_pin_changes(conn, deadline))?;
     sql_inspection::run(conn, budget(), || {
         check_initial_auto_publication_rules(conn, deadline)
