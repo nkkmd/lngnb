@@ -5076,13 +5076,7 @@ mod tests {
         writer.insert(&root).unwrap();
         writer.save_pin(knowledge, Some(genesis), "pin").unwrap();
         writer
-            .save_auto_publication_rule(
-                crate::record::PROFILE,
-                knowledge,
-                genesis,
-                true,
-                "enable",
-            )
+            .save_auto_publication_rule(crate::record::PROFILE, knowledge, genesis, true, "enable")
             .unwrap();
         writer.insert(&revision).unwrap();
         writer.revalidate(EvaluationLimits::default()).unwrap();
