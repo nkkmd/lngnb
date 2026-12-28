@@ -518,14 +518,15 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
     source_listing::prepare_relist_reference_schema(&tx)?;
     tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
     tx.commit()?;
-    // 一次表・根拠・起動検査・保持整理・投稿受付の同じ対象集合を両照合で使う。
+    // 一次表・根拠・起動検査・保持整理・投稿受付・公開来歴の同じ対象集合を両照合で使う。
     const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
         ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
         ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files'),
         ('manual_blob_holds'),('temporary_blob_holds'),('open_blob_charges'),
         ('blob_cleanup_plans'),('blob_cleanup_runs'),('blob_receipt_facts'),
         ('quarantine_blob_usage'),('submission_tokens'),('submission_token_scope'),
-        ('submission_receipts'),('submission_rate_events')";
+        ('submission_receipts'),('submission_rate_events'),('auto_publication_changes'),
+        ('revision_first_receipts'),('publication_changes')";
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
     const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
@@ -4110,6 +4111,27 @@ mod tests {
             r#"CREATE VIEW extra_submission_view AS SELECT * FROM "SUBMISSION_RECEIPTS""#,
             "CREATE TABLE extra_submission_child (id BLOB REFERENCES submission_tokens(verifier))",
             r#"CREATE TABLE extra_receipt_child (id BLOB REFERENCES "SUBMISSION_RECEIPTS"(id))"#,
+            "ALTER TABLE auto_publication_changes ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE revision_first_receipts ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE publication_changes ADD COLUMN unexpected INTEGER",
+            "DROP INDEX auto_publication_scope",
+            "DROP INDEX auto_publication_scope;
+             CREATE INDEX auto_publication_scope ON auto_publication_changes(generation)",
+            "DROP TRIGGER auto_publication_changes_no_update",
+            "DROP TRIGGER auto_publication_changes_no_delete",
+            "DROP TRIGGER revision_first_receipts_no_update;
+             CREATE TRIGGER revision_first_receipts_no_update BEFORE UPDATE ON revision_first_receipts
+             BEGIN SELECT 1; END",
+            "DROP TRIGGER revision_first_receipts_no_delete",
+            "DROP TRIGGER publication_changes_no_update",
+            "DROP TRIGGER publication_changes_no_delete",
+            "CREATE INDEX extra_auto_publication_index ON auto_publication_changes(enabled)",
+            "CREATE TRIGGER extra_auto_publication_trigger AFTER INSERT ON history
+             BEGIN DELETE FROM revision_first_receipts; END",
+            r#"CREATE VIEW extra_first_receipt_view AS SELECT * FROM "REVISION_FIRST_RECEIPTS""#,
+            r#"CREATE TABLE extra_auto_publication_child (id INTEGER REFERENCES "AUTO_PUBLICATION_CHANGES"(generation))"#,
+            "CREATE TABLE extra_first_receipt_child (id BLOB REFERENCES revision_first_receipts(record_id))",
+            "CREATE TABLE extra_publication_child (id INTEGER REFERENCES publication_changes(generation))",
             "DROP VIEW quarantine_blob_usage",
             "DROP VIEW stored_record_sizes;
              CREATE VIEW stored_record_sizes AS
@@ -4197,6 +4219,9 @@ mod tests {
             ("blob_objects", "id"),
             ("temporary_blob_holds", "hold_id"),
             ("submission_tokens", "verifier"),
+            ("auto_publication_changes", "generation"),
+            ("revision_first_receipts", "record_id"),
+            ("publication_changes", "generation"),
         ] {
             add_unknown(parent, column);
             assert!(matches!(
@@ -4226,6 +4251,9 @@ mod tests {
             ("blob_objects", "id"),
             ("temporary_blob_holds", "hold_id"),
             ("submission_tokens", "verifier"),
+            ("auto_publication_changes", "generation"),
+            ("revision_first_receipts", "record_id"),
+            ("publication_changes", "generation"),
         ] {
             verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
