@@ -859,6 +859,135 @@ fn check_reviewed_auto_publication_rules(
     })
 }
 
+// 初回受信行の不存在とNULLは区別する。旧来歴を推測で補完しない。
+// 隔離受信には初回の管理世代が保存されないため、通常保存の監査は上限に限る。
+fn check_initial_revision_receipts(conn: &Connection, deadline: Instant) -> Result<()> {
+    check_time(deadline)?;
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut statement = conn.prepare(
+        "WITH stores AS (
+             SELECT target,min(generation) AS generation,count(*) AS total
+             FROM history WHERE new_state='stored_local_only' AND old_state='absent'
+               AND rules='lngnb-validation-1' GROUP BY target
+         )
+         SELECT f.record_id,f.rule_generation,length(r.bytes),length(q.bytes),
+                s.generation,s.total
+         FROM revision_first_receipts f
+         LEFT JOIN records r ON r.id=f.record_id
+         LEFT JOIN quarantine_records q ON q.id=f.record_id
+         LEFT JOIN stores s ON s.target=f.record_id
+         ORDER BY f.record_id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        check_time(deadline)?;
+        records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        bytes = bytes.checked_sub(40).ok_or(StorageError::BudgetExceeded)?;
+        let id: [u8; 32] = row.get(0)?;
+        let received: Option<i64> = row.get(1)?;
+        let normal: Option<i64> = row.get(2)?;
+        let quarantine: Option<i64> = row.get(3)?;
+        let stored: Option<i64> = row.get(4)?;
+        let total: Option<i64> = row.get(5)?;
+        if normal.is_none() && quarantine.is_none() {
+            return Err(StorageError::Corrupt);
+        }
+        if normal.is_some()
+            && (total != Some(1)
+                || stored.is_none_or(|generation| generation <= 0)
+                || received
+                    .zip(stored)
+                    .is_some_and(|(rule, saved)| rule >= saved))
+        {
+            return Err(StorageError::Corrupt);
+        }
+        for (size, isolated) in [(normal, false), (quarantine, true)] {
+            let Some(size) = size else {
+                continue;
+            };
+            check_time(deadline)?;
+            records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+            if size <= 0 || size > crate::cbor::MAX_RECORD as i64 {
+                return Err(StorageError::Corrupt);
+            }
+            bytes = bytes
+                .checked_sub(size as u64)
+                .ok_or(StorageError::BudgetExceeded)?;
+            let mut key = id.to_vec();
+            if isolated {
+                key.push(1);
+            }
+            let record = RecordStore::checked_stored_record(conn, &key)?;
+            let identity = record.identity();
+            if identity.kind != crate::record::RecordKind::Revision {
+                return Err(StorageError::Corrupt);
+            }
+            let genesis = record.genesis().map_err(|_| StorageError::Corrupt)?;
+            if let Some(generation) = received {
+                if !conn
+                    .prepare(
+                        "SELECT 1 FROM auto_publication_changes
+                         WHERE generation=?1 AND enabled=1 AND profile_id=?2
+                           AND knowledge_id=?3 AND genesis_id=?4",
+                    )?
+                    .exists(params![
+                        generation,
+                        crate::record::PROFILE,
+                        identity.knowledge,
+                        genesis
+                    ])?
+                {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+            // 通常保存だけが残る版は、その保存直前の規則を照合する。
+            // 両経路にある版は先に隔離受信した可能性があるため、この等値を要求しない。
+            if normal.is_some() && quarantine.is_none() {
+                let expected: Option<i64> = conn
+                    .query_row(
+                        "SELECT CASE WHEN enabled=1 THEN generation END
+                         FROM auto_publication_changes
+                         WHERE profile_id=?1 AND knowledge_id=?2 AND genesis_id=?3
+                           AND generation<?4 ORDER BY generation DESC LIMIT 1",
+                        params![crate::record::PROFILE, identity.knowledge, genesis, stored],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if expected != received {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+        }
+    }
+    check_time(deadline)
+}
+
+fn check_reviewed_revision_receipts(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        check_initial_revision_receipts(conn, deadline)?;
+        sql_inspection::run(original, budget, || {
+            let query = "SELECT * FROM revision_first_receipts ORDER BY record_id";
+            let mut left = original.prepare(query)?;
+            let mut right = conn.prepare(query)?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)
+        })
+    })
+}
+
 // 同一の読取りtransaction内で初回の局所条件を確認する。
 // 元DBの照合を省略してよいことや、復元完了を示す結果ではない。
 fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<()> {
@@ -877,6 +1006,9 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     })?;
     sql_inspection::run(conn, budget(), || {
         check_initial_auto_publication_rules(conn, deadline)
+    })?;
+    sql_inspection::run(conn, budget(), || {
+        check_initial_revision_receipts(conn, deadline)
     })?;
     sql_inspection::run(conn, budget(), || check_initial_review_identity(conn))?;
     sql_inspection::run(conn, budget(), || {
@@ -1167,6 +1299,7 @@ fn check_independent_relist_review_transition(
     })?;
     check_reviewed_submission_rows(conn, original, backup.deadline)?;
     check_reviewed_auto_publication_rules(conn, original, backup.deadline)?;
+    check_reviewed_revision_receipts(conn, original, backup.deadline)?;
     check_ready_relist_review_transition(conn, backup, original)?;
     Ok(report)
 }
@@ -4570,6 +4703,228 @@ mod tests {
             verify_initial_relist_local_layout(&destination, TIMEOUT),
             Err(StorageError::Corrupt)
         ));
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_revision_receipts_preserve_first_scope_and_order() {
+        use crate::storage::evaluation::tests::rev;
+
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let record = crate::storage::tests::fixture();
+        let genesis = record.id();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: record.identity().knowledge,
+        };
+        writer.insert(&record).unwrap();
+        writer.save_pin(knowledge, Some(genesis), "pin").unwrap();
+        let before = rev(&[], 14, "before");
+        let first = rev(&[], 14, "first");
+        let isolated = rev(&[], 14, "isolated");
+        let dual = rev(&[], 14, "dual");
+        let late = rev(&[], 14, "late");
+        writer.insert(&before).unwrap();
+        writer
+            .save_auto_publication_rule(crate::record::PROFILE, knowledge, genesis, true, "on")
+            .unwrap();
+        writer.insert(&first).unwrap();
+        writer.receive_record(&isolated).unwrap();
+        writer.receive_record(&dual).unwrap();
+        writer
+            .save_auto_publication_rule(crate::record::PROFILE, knowledge, genesis, false, "off")
+            .unwrap();
+        writer
+            .save_auto_publication_rule(
+                crate::record::PROFILE,
+                knowledge,
+                genesis,
+                true,
+                "on again",
+            )
+            .unwrap();
+        writer.insert(&dual).unwrap();
+        writer.receive_record(&dual).unwrap();
+        writer.insert(&late).unwrap();
+        writer.finish().unwrap();
+        let source = backup_registered_sources_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        let first_generation: i64 = conn
+            .query_row(
+                "SELECT min(generation) FROM auto_publication_changes",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let last_generation: i64 = conn
+            .query_row(
+                "SELECT max(generation) FROM auto_publication_changes",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let disabled: i64 = conn
+            .query_row(
+                "SELECT generation FROM auto_publication_changes WHERE enabled=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for (record, expected) in [
+            (&before, None),
+            (&first, Some(first_generation)),
+            (&isolated, Some(first_generation)),
+            (&dual, Some(first_generation)),
+            (&late, Some(last_generation)),
+        ] {
+            let actual: Option<i64> = conn
+                .query_row(
+                    "SELECT rule_generation FROM revision_first_receipts WHERE record_id=?1",
+                    [record.id().bytes],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+        conn.close().unwrap();
+
+        // 隔離受信の確定世代は保存されない。一見正当な世代への変更も元DBで拒否する。
+        let update = |id: Id, generation: i64| {
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let trigger: String = conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE name='revision_first_receipts_no_update'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute_batch("DROP TRIGGER revision_first_receipts_no_update")
+                .unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE revision_first_receipts SET rule_generation=?1 WHERE record_id=?2",
+                    params![generation, id.bytes],
+                )
+                .unwrap(),
+                1
+            );
+            conn.execute_batch(&trigger).unwrap();
+            conn.close().unwrap();
+        };
+        update(isolated.id(), last_generation);
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        update(isolated.id(), first_generation);
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let tx = conn.transaction().unwrap();
+        let local = || check_initial_revision_receipts(&tx, Instant::now() + TIMEOUT);
+        for (id, generation) in [
+            (before.id(), Some(first_generation)),
+            (first.id(), Some(last_generation)),
+            (late.id(), Some(first_generation)),
+            (late.id(), None),
+            (isolated.id(), Some(disabled)),
+        ] {
+            tx.execute_batch(
+                "SAVEPOINT bad_receipt; DROP TRIGGER revision_first_receipts_no_update",
+            )
+            .unwrap();
+            assert_eq!(
+                tx.execute(
+                    "UPDATE revision_first_receipts SET rule_generation=?1 WHERE record_id=?2",
+                    params![generation, id.bytes],
+                )
+                .unwrap(),
+                1
+            );
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)));
+            tx.execute_batch("ROLLBACK TO bad_receipt; RELEASE bad_receipt")
+                .unwrap();
+            local().unwrap();
+        }
+        for id in [genesis.bytes, [0; 32]] {
+            tx.execute_batch("SAVEPOINT bad_target").unwrap();
+            tx.execute("INSERT INTO revision_first_receipts VALUES(?1,NULL)", [id])
+                .unwrap();
+            assert!(matches!(local(), Err(StorageError::Corrupt)));
+            tx.execute_batch("ROLLBACK TO bad_target; RELEASE bad_target")
+                .unwrap();
+            local().unwrap();
+        }
+        // 来歴なしを捏造しない。元DBなしでは欠落と旧来歴なしを区別できない。
+        tx.execute_batch(
+            "SAVEPOINT missing_receipt; DROP TRIGGER revision_first_receipts_no_delete",
+        )
+        .unwrap();
+        tx.execute(
+            "DELETE FROM revision_first_receipts WHERE record_id=?1",
+            [late.id().bytes],
+        )
+        .unwrap();
+        local().unwrap();
+        let original_conn = open_readonly_database(&source);
+        assert!(matches!(
+            check_reviewed_revision_receipts(&tx, &original_conn, Instant::now() + TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        original_conn.close().unwrap();
+        tx.execute_batch("ROLLBACK TO missing_receipt; RELEASE missing_receipt")
+            .unwrap();
+        assert!(matches!(
+            check_initial_revision_receipts(&tx, Instant::now()),
+            Err(StorageError::BudgetExceeded)
+        ));
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+
+        update(dual.id(), last_generation);
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
         assert!(matches!(
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
             Err(StorageError::Corrupt)
