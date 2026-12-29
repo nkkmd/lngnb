@@ -4257,15 +4257,10 @@ mod tests {
         };
         let name = SourceName::parse("first").unwrap();
         assert!(
-            RecordStore::set_source_schedule(
-                &temp.data(),
-                &name,
-                selection,
-                NonZeroU32::new(120),
-            )
-            .unwrap()
-            .unwrap()
-            .changed
+            RecordStore::set_source_schedule(&temp.data(), &name, selection, NonZeroU32::new(120),)
+                .unwrap()
+                .unwrap()
+                .changed
         );
         assert_eq!(
             RecordStore::set_source_freshness_disclosure(&temp.data(), &name, selection, true)
@@ -4288,9 +4283,11 @@ mod tests {
 
         let conn = Connection::open(destination.join(DB)).unwrap();
         let configured: String = conn
-            .query_row("SELECT configured_at FROM replication_schedules", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT configured_at FROM replication_schedules",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         conn.execute(
             "UPDATE replication_schedules SET configured_at='2000-01-01T00:00:00.000Z'",
