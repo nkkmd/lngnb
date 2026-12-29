@@ -1804,7 +1804,7 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     sql_inspection::run(conn, budget(), || {
         check_initial_publication_decisions(conn, deadline)
     })?;
-    sql_inspection::run(conn, budget(), || check_initial_review_identity(conn))?;
+    sql_inspection::run(conn, budget(), || check_initial_review_identity(conn, deadline))?;
     sql_inspection::run(conn, budget(), || {
         disclosures::check_initial_reviewed(conn, deadline)
     })?;
@@ -2655,9 +2655,101 @@ fn compare_relist_rows(
     Ok(())
 }
 
+fn valid_audit_actor(actor: &str) -> bool {
+    actor
+        .strip_prefix("uid:")
+        .and_then(|uid| uid.parse::<u32>().ok())
+        .is_some_and(|uid| format!("uid:{uid}") == actor)
+}
+
+// 現行実装では初期化の世代0から監査を一件ずつ同時確定し、履歴の退避・削除は
+// 未実装。世代とnamespaceの連続性を検査するが、操作ごとの旧新状態を混同しない。
+// 時刻の形式だけを検査し、世代に沿った壁時計の単調性は要求しない。
+fn check_initial_history_rows(conn: &Connection, generation: i64, deadline: Instant) -> Result<()> {
+    use rusqlite::types::ValueRef;
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut namespaces = std::collections::BTreeSet::new();
+    let mut prior: Option<(i64, [u8; 32], String)> = None;
+    let mut statement = conn.prepare(
+        "SELECT generation,namespace,target,old_state,new_state,actor,reason,rules,at
+         FROM history ORDER BY generation",
+    )?;
+    let mut rows = statement.query([])?;
+    loop {
+        check_time(deadline)?;
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        for index in 0..9 {
+            let length = match row.get_ref(index)? {
+                ValueRef::Null => 0,
+                ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+                ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
+            };
+            bytes = bytes.checked_sub(length).ok_or(StorageError::BudgetExceeded)?;
+        }
+        let current: i64 = row.get(0)?;
+        let namespace: [u8; 32] = row.get(1)?;
+        let no_target = matches!(row.get_ref(2)?, ValueRef::Null);
+        let old: String = row.get(3)?;
+        let new: String = row.get(4)?;
+        let actor: String = row.get(5)?;
+        let reason: String = row.get(6)?;
+        let rules: String = row.get(7)?;
+        let at: String = row.get(8)?;
+        if old.is_empty()
+            || new.is_empty()
+            || reason.is_empty()
+            || rules != "lngnb-validation-1"
+            || !valid_audit_actor(&actor)
+            || !crate::replication::listing::valid_expiry(&at)
+        {
+            return Err(StorageError::Corrupt);
+        }
+        if let Some((previous, previous_namespace, previous_state)) = &prior {
+            if previous.checked_add(1) != Some(current) || reason == "explicit_initialize" {
+                return Err(StorageError::Corrupt);
+            }
+            if namespace != *previous_namespace {
+                let state = audit_storage_state(previous_state);
+                if reason != "restore_pending_review"
+                    || !no_target
+                    || !["clean", "running"].contains(&state)
+                    || old != state
+                    || new != "running"
+                    || !namespaces.insert(namespace)
+                {
+                    return Err(StorageError::Corrupt);
+                }
+            } else if reason == "restore_pending_review" {
+                return Err(StorageError::Corrupt);
+            }
+        } else if current != 0
+            || reason != "explicit_initialize"
+            || !no_target
+            || old != "absent"
+            || new != "clean"
+            || !namespaces.insert(namespace)
+        {
+            return Err(StorageError::Corrupt);
+        }
+        prior = Some((current, namespace, new));
+    }
+    if prior.map(|row| row.0) != Some(generation) {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)
+}
+
 // 元DBなしで検査できる初回の内部状態と直前・現世代監査の関係。
 // 呼出側の読取りtransactionとSQL検査予算内で実行する。
-fn check_initial_review_identity(conn: &Connection) -> Result<([u8; 32], i64, String)> {
+fn check_initial_review_identity(
+    conn: &Connection,
+    deadline: Instant,
+) -> Result<([u8; 32], i64, String)> {
     let (namespace, generation, state, implementation): ([u8; 32], i64, String, String) = conn
         .query_row(
             "SELECT namespace,generation,state,implementation FROM storage_state WHERE singleton=1",
@@ -2711,14 +2803,10 @@ fn check_initial_review_identity(conn: &Connection) -> Result<([u8; 32], i64, St
         )
         .optional()?;
     let (actor, at) = entry.ok_or(StorageError::Corrupt)?;
-    if !actor
-        .strip_prefix("uid:")
-        .and_then(|uid| uid.parse::<u32>().ok())
-        .is_some_and(|uid| format!("uid:{uid}") == actor)
-        || !crate::replication::listing::valid_expiry(&at)
-    {
+    if !valid_audit_actor(&actor) || !crate::replication::listing::valid_expiry(&at) {
         return Err(StorageError::Corrupt);
     }
+    check_initial_history_rows(conn, generation, deadline)?;
     Ok((namespace, generation, old_state.to_owned()))
 }
 
@@ -2759,7 +2847,8 @@ fn check_reviewed_relist_identity(
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
-            let (namespace, generation, prior_state) = check_initial_review_identity(conn)?;
+            let (namespace, generation, prior_state) =
+                check_initial_review_identity(conn, deadline)?;
             if namespace == old_namespace
                 || old_generation.checked_add(1) != Some(generation)
                 || implementation != IMPLEMENTATION
@@ -8198,11 +8287,17 @@ mod tests {
         let tx = conn.transaction().unwrap();
         let local = || {
             sql_inspection::run(&tx, SqlInspectionBudget::default(), || {
-                check_initial_review_identity(&tx)
+                check_initial_review_identity(&tx, Instant::now() + TIMEOUT)
             })
         };
         assert!(local().is_ok());
         for change in [
+            "DELETE FROM history WHERE generation=0",
+            "UPDATE history SET actor='uid:4294967296' WHERE generation=0",
+            "UPDATE history SET at='2000-02-30T00:00:00.000Z' WHERE generation=0",
+            "UPDATE history SET rules='unknown' WHERE generation=0",
+            "UPDATE history SET reason='changed' WHERE generation=0",
+            "UPDATE history SET old_state='' WHERE generation=0",
             "UPDATE storage_state SET implementation='changed'",
             "UPDATE storage_state SET state='clean'",
             "UPDATE storage_state SET generation=generation+1",
@@ -8234,9 +8329,9 @@ mod tests {
             assert!(local().is_ok());
         }
 
-        // 局所の関係が正常でも過去の監査内容そのものは元DBとの比較が必要。
+        // 正規の別uidへの改変は局所検査だけでは検出できない。
         tx.execute_batch(
-            "UPDATE history SET actor=actor||':changed'
+            "UPDATE history SET actor=CASE actor WHEN 'uid:0' THEN 'uid:1' ELSE 'uid:0' END
              WHERE generation=(SELECT min(generation) FROM history)",
         )
         .unwrap();
@@ -8253,8 +8348,90 @@ mod tests {
         conn.close().unwrap();
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
         verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        // 確定後の過去行欠損は、元DBなし・ありの両経路で拒否する。
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            conn.execute("DELETE FROM history WHERE generation=0", [])
+                .unwrap(),
+            1
+        );
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_initial_relist_local_layout(&destination, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
         assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_history_rows_check_prior_namespaces_and_generation_gaps() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        prepare_initial_schema(&tx).unwrap();
+        // 旧復元が二回あり、壁時計が戻った履歴も正当な保存状態。
+        tx.execute_batch(
+            "INSERT INTO history VALUES
+             (0,zeroblob(32),NULL,'absent','clean','uid:0','explicit_initialize',
+                 'lngnb-validation-1','2026-01-01T00:00:00.000Z'),
+             (1,zeroblob(32),NULL,'clean','running','uid:4294967295','begin_record_session',
+                 'lngnb-validation-1','2025-01-01T00:00:00.000Z'),
+             (2,CAST(zeroblob(31)||x'01' AS BLOB),NULL,'running','running','uid:1','restore_pending_review',
+                 'lngnb-validation-1','2025-01-01T00:00:00.000Z'),
+             (3,CAST(zeroblob(31)||x'01' AS BLOB),NULL,'running','clean','uid:1','finish_record_session',
+                 'lngnb-validation-1','2025-01-01T00:00:00.000Z'),
+             (4,CAST(zeroblob(31)||x'02' AS BLOB),NULL,'clean','running','uid:1','restore_pending_review',
+                 'lngnb-validation-1','2024-01-01T00:00:00.000Z')",
+        )
+        .unwrap();
+        let check = || check_initial_history_rows(&tx, 4, Instant::now() + TIMEOUT);
+        check().unwrap();
+        for change in [
+            "DELETE FROM history WHERE generation=1",
+            "UPDATE history SET reason='explicit_initialize' WHERE generation=1",
+            "UPDATE history SET reason='restore_pending_review' WHERE generation=1",
+            "UPDATE history SET reason='changed' WHERE generation=2",
+            "UPDATE history SET target=zeroblob(32) WHERE generation=2",
+            "UPDATE history SET old_state='clean' WHERE generation=2",
+            "UPDATE history SET new_state='clean' WHERE generation=2",
+            "UPDATE history SET namespace=zeroblob(32) WHERE generation=4",
+            "UPDATE history SET namespace=CAST(zeroblob(31)||x'03' AS BLOB) WHERE generation=3",
+            "UPDATE history SET reason='' WHERE generation=3",
+            "UPDATE history SET new_state='' WHERE generation=3",
+            "DELETE FROM history WHERE generation=4",
+        ] {
+            tx.execute_batch("SAVEPOINT damaged_audit").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO damaged_audit; RELEASE damaged_audit")
+                .unwrap();
+            check().unwrap();
+        }
+        assert!(matches!(
+            check_initial_history_rows(&tx, 4, Instant::now()),
+            Err(StorageError::BudgetExceeded)
+        ));
+        let maximum = Limits::default().scan_records as i64;
+        tx.execute(
+            "WITH RECURSIVE generations(g) AS (
+                 SELECT 5 UNION ALL SELECT g+1 FROM generations WHERE g<?1
+             )
+             INSERT INTO history SELECT g,namespace,NULL,'running','running','uid:1',
+                 'checkpoint','lngnb-validation-1',at FROM generations,history WHERE generation=4",
+            [maximum],
+        )
+        .unwrap();
+        assert!(matches!(
+            check_initial_history_rows(&tx, maximum, Instant::now() + TIMEOUT),
+            Err(StorageError::BudgetExceeded)
+        ));
+        tx.rollback().unwrap();
     }
 
     #[test]
