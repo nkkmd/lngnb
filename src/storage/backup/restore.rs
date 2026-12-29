@@ -588,9 +588,155 @@ fn check_ordinary_review_identity(
             let mut records = limits.scan_records;
             let mut bytes = limits.scan_bytes;
             compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
-            check_initial_history_rows(conn, generation, deadline)
+            check_initial_history_rows(conn, generation, deadline)?;
+            if rebuilt {
+                check_rebuilt_evaluation_audit(
+                    conn,
+                    original,
+                    restore_generation,
+                    generation,
+                    &entry.0,
+                    deadline,
+                )?;
+            }
+            Ok(())
         })
     })
+}
+
+// 新規監査は元DBと再評価後の保存評価行の差分から期待値を導出する。
+// 評価結果の正しさ自体を証明する検査ではない。呼出側のSQL予算内で実行する。
+fn check_rebuilt_evaluation_audit(
+    conn: &Connection,
+    original: &Connection,
+    restore_generation: i64,
+    generation: i64,
+    actor: &str,
+    deadline: Instant,
+) -> Result<()> {
+    if !conn
+        .prepare(
+            "SELECT 1 FROM evaluation_state
+             WHERE singleton=1 AND dirty=0 AND generation=?1",
+        )?
+        .exists([generation])?
+        || conn
+            .prepare(
+                "SELECT 1 FROM records r LEFT JOIN evaluations e ON e.record_id=r.id
+                 WHERE e.record_id IS NULL
+                 UNION ALL
+                 SELECT 1 FROM evaluations e LEFT JOIN records r ON r.id=e.record_id
+                 WHERE r.id IS NULL
+                 UNION ALL
+                 SELECT 1 FROM evaluations GROUP BY record_id HAVING count(*)<>1",
+            )?
+            .exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut before = original.prepare(
+        "SELECT record_id,validation,payload,reason,related,payload_reason
+         FROM evaluations WHERE record_id=?1",
+    )?;
+    let mut after = conn.prepare(
+        "SELECT record_id,validation,payload,reason,related,payload_reason
+         FROM evaluations ORDER BY record_id",
+    )?;
+    let mut inputs = after.query([])?;
+    let mut history = conn.prepare(
+        "SELECT target,old_state,new_state,reason,actor FROM history
+         WHERE generation>?1 ORDER BY generation",
+    )?;
+    let mut audits = history.query([restore_generation])?;
+    while let Some(row) = inputs.next()? {
+        check_time(deadline)?;
+        records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        let id: [u8; 32] = row.get(0)?;
+        let new = restored_evaluation_audit_value(row, &mut bytes)?;
+        let mut old_rows = before.query([id])?;
+        let old = if let Some(row) = old_rows.next()? {
+            restored_evaluation_audit_value(row, &mut bytes)?
+        } else {
+            "unevaluated".to_owned()
+        };
+        if old == new {
+            continue;
+        }
+        let audit = audits.next()?.ok_or(StorageError::Corrupt)?;
+        check_rebuilt_audit_entry(
+            audit,
+            Some(id),
+            &old,
+            &new,
+            "record_dependency_evaluation",
+            actor,
+        )?;
+    }
+    let audit = audits.next()?.ok_or(StorageError::Corrupt)?;
+    check_rebuilt_audit_entry(
+        audit,
+        None,
+        "evaluation_pending",
+        "evaluated_local_only",
+        "revalidate_dependencies_and_payloads",
+        actor,
+    )?;
+    if audits.next()?.is_some() {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)
+}
+
+// publishの監査文字列はrelatedのOption<Vec<u8>>のDebug表現を含む。
+// 元・新評価行の保存値を比較し、未評価行をNULLの評価値と混同しない。
+fn restored_evaluation_audit_value(row: &rusqlite::Row<'_>, bytes: &mut u64) -> Result<String> {
+    use rusqlite::types::ValueRef;
+
+    for index in 0..6 {
+        let length = match row.get_ref(index)? {
+            ValueRef::Null => 0,
+            ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
+            _ => return Err(StorageError::Corrupt),
+        };
+        *bytes = bytes
+            .checked_sub(length)
+            .ok_or(StorageError::BudgetExceeded)?;
+    }
+    let validation: String = row.get(1)?;
+    let payload: Option<String> = row.get(2)?;
+    let reason: Option<String> = row.get(3)?;
+    let related: Option<Vec<u8>> = row.get(4)?;
+    let payload_reason: Option<String> = row.get(5)?;
+    Ok(format!(
+        "{}:{}:{}:{:?}:{}",
+        validation,
+        payload.as_deref().unwrap_or("none"),
+        reason.as_deref().unwrap_or("none"),
+        related,
+        payload_reason.as_deref().unwrap_or("none")
+    ))
+}
+
+fn check_rebuilt_audit_entry(
+    row: &rusqlite::Row<'_>,
+    target: Option<[u8; 32]>,
+    old: &str,
+    new: &str,
+    reason: &str,
+    actor: &str,
+) -> Result<()> {
+    if row.get::<_, Option<[u8; 32]>>(0)? != target
+        || row.get::<_, String>(1)? != old
+        || row.get::<_, String>(2)? != new
+        || row.get::<_, String>(3)? != reason
+        || row.get::<_, String>(4)? != actor
+    {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(())
 }
 
 /// 新形式58の初回手動確認待ちDBを局所検査する。元バックアップとの全件比較、
@@ -6442,6 +6588,133 @@ mod tests {
             }
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_evaluation_audit_without_repair() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = crate::storage::tests::fixture();
+        let changed = rev(&[], 14, "body arrives after evaluation");
+        let added = rev(&[], 14, "new record after evaluation");
+        writer.insert(&genesis).unwrap();
+        writer.insert(&changed).unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        let body = bytes();
+        writer
+            .put_blob(crate::id::blob_id(&body), body.as_slice())
+            .unwrap();
+        writer.insert(&added).unwrap();
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 1,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        let (_, old_generation, _) = stored_identity(&original);
+
+        for (name, damage) in [
+            (
+                "wrong-target",
+                "UPDATE history SET target=zeroblob(32)
+                 WHERE generation=(SELECT generation-1 FROM evaluation_state)",
+            ),
+            (
+                "old-state",
+                "UPDATE history SET old_state='other_old_state'
+                 WHERE generation=(SELECT generation-1 FROM evaluation_state)",
+            ),
+            (
+                "new-state",
+                "UPDATE history SET new_state='other_new_state'
+                 WHERE generation=(SELECT generation-1 FROM evaluation_state)",
+            ),
+            (
+                "audit-actor",
+                "UPDATE history SET actor='uid:4294967295'
+                 WHERE generation=(SELECT generation-1 FROM evaluation_state)",
+            ),
+            (
+                "final-audit",
+                "UPDATE history SET reason='other_evaluation'
+                 WHERE generation=(SELECT generation FROM evaluation_state)",
+            ),
+            ("dirty", "UPDATE evaluation_state SET dirty=1"),
+            ("missing-evaluation", "DELETE FROM evaluations"),
+        ] {
+            let destination = temp.root.join(name);
+            let report = rebuild_backup_restore_for_review(
+                &source,
+                &destination,
+                1,
+                MAX_BYTES,
+                TIMEOUT,
+                EvaluationLimits::default(),
+            )
+            .unwrap();
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            // 復元監査、変更された評価2件、全体評価確定監査。Genesisは変更なし。
+            assert_eq!(report.generation, old_generation + 4);
+            for id in [changed.id(), added.id()] {
+                assert!(
+                    conn.prepare(
+                        "SELECT 1 FROM history WHERE generation>?1 AND target=?2
+                         AND reason='record_dependency_evaluation'",
+                    )
+                    .unwrap()
+                    .exists(params![old_generation, id.bytes])
+                    .unwrap()
+                );
+            }
+            conn.execute_batch(damage).unwrap();
+            assert!(conn.changes() > 0, "{name}");
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            // 旧検査の世代連続性・形式だけでは識別できない変更を拒否する。
+            let deadline = Instant::now() + TIMEOUT;
+            check_initial_history_rows(&conn, report.generation, deadline).unwrap();
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(
+                matches!(
+                    check_reopened_ordinary_review(
+                        &target,
+                        &destination,
+                        &verified,
+                        true,
+                        (report.namespace, report.generation)
+                    ),
+                    Err(StorageError::Corrupt)
+                ),
+                "{name}"
+            );
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
     #[test]
