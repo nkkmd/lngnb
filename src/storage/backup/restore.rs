@@ -1372,7 +1372,9 @@ fn check_reviewed_record_rows(
                 {
                     return Err(StorageError::Corrupt);
                 }
-                format!("SELECT * FROM known_invalid WHERE generation<={old_generation} ORDER BY record_id")
+                format!(
+                    "SELECT * FROM known_invalid WHERE generation<={old_generation} ORDER BY record_id"
+                )
             } else {
                 evidence.to_owned()
             };
