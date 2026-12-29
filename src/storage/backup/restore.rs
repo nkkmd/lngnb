@@ -989,6 +989,119 @@ fn check_initial_quarantine_admissions(conn: &Connection, deadline: Instant) -> 
     check_time(deadline)
 }
 
+// 本文管理監査はpin解除後にも残る。現在の管理印は最後の管理監査と
+// その後のpin解放から照合し、過去の管理本文が今も現存するとは仮定しない。
+fn check_initial_quarantine_management(conn: &Connection, deadline: Instant) -> Result<()> {
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut statement = conn.prepare(
+        "WITH events AS (
+             SELECT *,lead(generation) OVER (PARTITION BY target ORDER BY generation) AS next
+             FROM history
+             WHERE old_state='quarantined_payload' OR new_state='payload_managed_local_only'
+         )
+         SELECT q.id,p.new_genesis,ph.target,length(q.bytes),length(g.bytes),h.at,
+                q.payload_id,q.declared_length,h.generation
+         FROM events h JOIN quarantine_records q ON q.id=h.target
+         JOIN blob_objects o ON o.id=q.payload_id AND o.byte_length=q.declared_length
+         JOIN pin_changes p ON p.new_genesis IS NOT NULL AND p.generation<h.generation
+         JOIN history ph ON ph.generation=p.generation
+         JOIN records g ON g.id=p.new_genesis
+         WHERE h.old_state='quarantined_payload' AND h.new_state='payload_managed_local_only'
+           AND h.rules='lngnb-validation-1' AND h.generation>0
+           AND h.generation<(SELECT generation FROM storage_state WHERE singleton=1)
+           AND length(CAST(h.at AS BLOB))=24 AND q.adopted=1
+           AND h.reason='manage_payload:'||lower(hex(p.new_genesis))||':'||lower(hex(q.payload_id))
+           AND ph.new_state='pin_saved_local_only'
+           AND NOT EXISTS(SELECT 1 FROM history newer WHERE newer.target=ph.target
+               AND newer.new_state='pin_saved_local_only'
+               AND newer.generation>p.generation AND newer.generation<h.generation)
+           AND (
+               (h.next IS NOT NULL AND EXISTS(
+                   SELECT 1 FROM pin_changes rel WHERE rel.old_genesis=p.new_genesis
+                   AND rel.generation>h.generation AND rel.generation<h.next))
+               OR (h.next IS NULL AND (
+                   (EXISTS(SELECT 1 FROM pin_changes rel WHERE rel.old_genesis=p.new_genesis
+                           AND rel.generation>h.generation)
+                       AND q.managed_generation IS NULL AND q.managed_genesis IS NULL)
+                   OR (NOT EXISTS(SELECT 1 FROM pin_changes rel WHERE rel.old_genesis=p.new_genesis
+                           AND rel.generation>h.generation)
+                       AND q.managed_generation=h.generation AND q.managed_genesis=p.new_genesis)
+               ))
+           )
+         ORDER BY h.generation",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut checked = 0u64;
+    let mut previous = 0i64;
+    while let Some(row) = rows.next()? {
+        check_time(deadline)?;
+        let id: [u8; 32] = row.get(0)?;
+        let genesis: [u8; 32] = row.get(1)?;
+        let knowledge: [u8; 32] = row.get(2)?;
+        for index in [3, 4] {
+            let size: i64 = row.get(index)?;
+            if size <= 0 || size > crate::cbor::MAX_RECORD as i64 {
+                return Err(StorageError::Corrupt);
+            }
+            records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+            bytes = bytes
+                .checked_sub(size as u64)
+                .ok_or(StorageError::BudgetExceeded)?;
+        }
+        bytes = bytes
+            .checked_sub(128 + 24 + 16)
+            .ok_or(StorageError::BudgetExceeded)?;
+        let at: String = row.get(5)?;
+        let payload: [u8; 32] = row.get(6)?;
+        let declared: u64 = row.get(7)?;
+        let generation: i64 = row.get(8)?;
+        if generation <= previous {
+            return Err(StorageError::Corrupt);
+        }
+        previous = generation;
+        let mut key = id.to_vec();
+        key.push(1);
+        let isolated = RecordStore::checked_stored_record(conn, &key)?;
+        let anchor = RecordStore::checked_stored_record(conn, &genesis)?;
+        if isolated.kind() != crate::record::RecordKind::Revision
+            || isolated.identity().knowledge != knowledge
+            || isolated.genesis().map_err(|_| StorageError::Corrupt)? != genesis
+            || isolated.check_genesis(&anchor).is_err()
+            || !isolated
+                .payload()
+                .map_err(|_| StorageError::Corrupt)?
+                .is_some_and(|(target, length)| target == payload && length == declared)
+            || !crate::replication::listing::valid_expiry(&at)
+        {
+            return Err(StorageError::Corrupt);
+        }
+        checked += 1;
+    }
+    let count: u64 = conn.query_row(
+        "SELECT count(*) FROM history
+         WHERE old_state='quarantined_payload' OR new_state='payload_managed_local_only'",
+        [],
+        |row| row.get(0),
+    )?;
+    if checked != count
+        || conn
+            .prepare(
+                "SELECT 1 FROM quarantine_records q LEFT JOIN history h
+                 ON h.generation=q.managed_generation
+                 WHERE q.managed_generation IS NOT NULL AND (
+                     h.target IS NOT q.id OR h.old_state IS NOT 'quarantined_payload'
+                     OR h.new_state IS NOT 'payload_managed_local_only')
+                 LIMIT 1",
+            )?
+            .exists([])?
+    {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)
+}
+
 // 署名・保持・不正根拠の局所検査だけでは、一貫した欠損や改変を区別できない。
 // 復元で変更しない一次Record、隔離管理、既知不正根拠を元DBから全行照合する。
 fn check_reviewed_record_evidence_rows(
@@ -1004,6 +1117,7 @@ fn check_reviewed_record_evidence_rows(
     sql_inspection::run(conn, budget, || {
         check_initial_known_invalid(conn, deadline)?;
         check_initial_quarantine_admissions(conn, deadline)?;
+        check_initial_quarantine_management(conn, deadline)?;
         sql_inspection::run(original, budget, || {
             for queries in [
                 [
@@ -1664,6 +1778,9 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     })?;
     sql_inspection::run(conn, budget(), || {
         check_initial_quarantine_admissions(conn, deadline)
+    })?;
+    sql_inspection::run(conn, budget(), || {
+        check_initial_quarantine_management(conn, deadline)
     })?;
     sql_inspection::run(conn, budget(), || check_initial_pin_changes(conn, deadline))?;
     sql_inspection::run(conn, budget(), || {
@@ -5840,6 +5957,137 @@ mod tests {
         ));
         assert!(matches!(
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_quarantine_management_preserves_released_and_current_audits() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let genesis = crate::storage::tests::fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let current = rev(&[], 14, "managed again");
+        let released = rev(&[], 14, "released management");
+        writer.insert(&genesis).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "fixture pin")
+            .unwrap();
+        for record in [&current, &released] {
+            writer.receive_record(record).unwrap();
+            writer.adopt_quarantine_record(record.id(), 1024).unwrap();
+        }
+        let body = bytes();
+        writer
+            .stage_blob(
+                crate::id::blob_id(&body),
+                body.as_slice(),
+                60,
+                TemporaryLimits::default(),
+            )
+            .unwrap();
+        for record in [&current, &released] {
+            assert!(
+                writer
+                    .promote_quarantine_payload(record.id(), None)
+                    .unwrap()
+            );
+        }
+        writer
+            .save_pin(knowledge, None, "quarantined_payload")
+            .unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "fixture repin")
+            .unwrap();
+        assert!(
+            writer
+                .promote_quarantine_payload(current.id(), None)
+                .unwrap()
+        );
+        writer.finish().unwrap();
+
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            1,
+        );
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(table_count(&tx, "quarantine_admissions"), 0);
+        let local = || check_initial_quarantine_management(&tx, Instant::now() + TIMEOUT);
+        local().unwrap();
+        for change in [
+            "UPDATE history SET reason='changed' WHERE new_state='payload_managed_local_only'",
+            "UPDATE history SET at='invalid' WHERE new_state='payload_managed_local_only'",
+            "UPDATE history SET rules='unknown' WHERE new_state='payload_managed_local_only'",
+            "UPDATE quarantine_records SET managed_generation=NULL,managed_genesis=NULL",
+            "UPDATE quarantine_records SET managed_generation=(SELECT min(h.generation)
+             FROM history h WHERE h.target=quarantine_records.id
+               AND h.new_state='payload_managed_local_only') WHERE managed_genesis IS NOT NULL",
+            "UPDATE quarantine_records SET managed_generation=(SELECT max(h.generation)
+             FROM history h WHERE h.target=quarantine_records.id
+               AND h.new_state='payload_managed_local_only'),
+             managed_genesis=(SELECT id FROM records LIMIT 1) WHERE managed_genesis IS NULL",
+            "UPDATE quarantine_records SET adopted=0 WHERE managed_genesis IS NULL",
+        ] {
+            tx.execute_batch("SAVEPOINT changed_management").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(local(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO changed_management; RELEASE changed_management")
+                .unwrap();
+            local().unwrap();
+        }
+        tx.rollback().unwrap();
+        conn.close().unwrap();
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute(
+            "UPDATE history SET reason='changed' WHERE new_state='payload_managed_local_only'
+             AND target=?1",
+            [released.id().bytes],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_initial_relist_local_layout(&destination, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
             Err(StorageError::Corrupt)
         ));
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
