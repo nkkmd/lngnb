@@ -7612,7 +7612,8 @@ mod tests {
             check_restore_submission_token_layout(&conn, Instant::now() + TIMEOUT),
             Err(StorageError::UnsupportedFormat)
         ));
-        conn.execute_batch("DROP TRIGGER unexpected_token_update").unwrap();
+        conn.execute_batch("DROP TRIGGER unexpected_token_update")
+            .unwrap();
         // 最終照合の失敗を注入し、namespace更新と失効が同時に巻き戻ることを確認。
         let verified = verify::check_backup(&source, 2, MAX_BYTES, TIMEOUT).unwrap();
         assert!(matches!(
