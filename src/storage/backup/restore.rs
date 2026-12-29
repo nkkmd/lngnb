@@ -2079,6 +2079,7 @@ fn check_independent_relist_review_transition(
     sql_inspection::run(conn, budget, || {
         check_initial_relist_storage_layout(conn, backup.deadline)
     })?;
+    check_reviewed_source_settings(conn, original, backup.deadline)?;
     check_reviewed_submission_rows(conn, original, backup.deadline)?;
     check_reviewed_admin_config(conn, original, backup.deadline)?;
     check_reviewed_blob_hold_rows(conn, original, backup.deadline)?;
@@ -2448,6 +2449,54 @@ fn checked_original_relist_report(
     })
 }
 
+// 監査で直接束縛しない設定時刻や旧公開許可の個別範囲も、元DBの
+// 保存値と照合する。未導入表は空を要求し、過去の設定を補完しない。
+fn check_reviewed_source_settings(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let version = source_registry::schema_version(original)?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            for (table, since, order) in [
+                ("replication_sources", REGISTRY_SCHEMA_VERSION, "1,2,3,4"),
+                (
+                    "replication_schedules",
+                    SOURCE_SCHEDULE_SCHEMA_VERSION,
+                    "1,2,3,4,5,6,7,8",
+                ),
+                ("replication_public_sources", SCHEMA_VERSION, "1,2"),
+                ("replication_public_scopes", SCHEMA_VERSION, "1,2,3,4,5,6"),
+            ] {
+                check_time(deadline)?;
+                let query = format!("SELECT * FROM main.{table} ORDER BY {order}");
+                if version < since {
+                    if original
+                        .prepare("SELECT 1 FROM main.sqlite_schema WHERE name=?1")?
+                        .exists([table])?
+                        || conn.prepare(&query)?.exists([])?
+                    {
+                        return Err(StorageError::Corrupt);
+                    }
+                } else {
+                    let mut left = original.prepare(&query)?;
+                    let mut right = conn.prepare(&query)?;
+                    compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+                }
+            }
+            check_time(deadline)
+        })
+    })
+}
+
 // 追加する履歴の元台帳は、準備領域内の自己照合だけでなく、読取り専用の
 // 元バックアップとも一致させる。通常DB全体の真正性を保証するものではない。
 fn compare_original_relist_ledgers(
@@ -2468,6 +2517,9 @@ fn compare_original_relist_ledgers(
         ("retired_disclosure_generations", None),
         ("retired_disclosure_history", None),
         ("replication_sources", None),
+        ("replication_schedules", None),
+        ("replication_public_sources", None),
+        ("replication_public_scopes", None),
         (
             "replication_listings",
             Some("restore_relist_listing_evidence"),
@@ -4184,6 +4236,132 @@ mod tests {
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
             assert!(!destination.join("lock").exists());
         }
+    }
+
+    #[test]
+    fn restore_relist_source_settings_preserve_unbound_original_values() {
+        use crate::replication::listing::{Mode, Scope, Selection};
+        use std::num::NonZeroU32;
+
+        let temp = Temp::new();
+        register_sources(&temp);
+        let genesis = crate::storage::tests::fixture();
+        let selection = Selection {
+            knowledge: Id {
+                kind: Kind::Knowledge,
+                bytes: genesis.identity().knowledge,
+            },
+            genesis: genesis.id(),
+            scope: Scope::Public,
+            mode: Mode::Metadata,
+        };
+        let name = SourceName::parse("first").unwrap();
+        assert!(
+            RecordStore::set_source_schedule(&temp.data(), &name, selection, NonZeroU32::new(120),)
+                .unwrap()
+                .unwrap()
+                .changed
+        );
+        assert_eq!(
+            RecordStore::set_source_freshness_disclosure(&temp.data(), &name, selection, true)
+                .unwrap(),
+            Some(true)
+        );
+        let source = backup_registered_sources_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64);
+             UPDATE history SET reason='source_freshness_disclosed'
+             WHERE reason GLOB 'source_freshness_disclosed:*'",
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        let configured: String = conn
+            .query_row(
+                "SELECT configured_at FROM replication_schedules",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE replication_schedules SET configured_at='2000-01-01T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let changed = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), changed);
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute(
+            "UPDATE replication_schedules SET configured_at=?1",
+            [&configured],
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        verify_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_contents(&destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let tx = conn.transaction().unwrap();
+        let original = open_readonly_database(&source);
+        let check = || check_reviewed_source_settings(&tx, &original, Instant::now() + TIMEOUT);
+        check().unwrap();
+        for change in [
+            "UPDATE replication_sources SET url='https://example.net' WHERE name='first'",
+            "UPDATE replication_schedules SET configured_at='2000-01-01T00:00:00.000Z'",
+            "UPDATE replication_public_sources SET source_ref=zeroblob(32)",
+            "UPDATE replication_public_scopes SET mode='with_payloads'",
+            "DELETE FROM replication_public_scopes",
+        ] {
+            tx.execute_batch("SAVEPOINT changed_settings").unwrap();
+            tx.execute_batch(change).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(check(), Err(StorageError::Corrupt)), "{change}");
+            tx.execute_batch("ROLLBACK TO changed_settings; RELEASE changed_settings")
+                .unwrap();
+            check().unwrap();
+        }
+        tx.rollback().unwrap();
+        conn.execute(
+            "UPDATE replication_public_scopes SET mode='with_payloads'",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        original.close().unwrap();
+        let changed = stdfs::read(destination.join(DB)).unwrap();
+        // 旧監査のKnowledge単位の整合性は個別modeの真正性を証明しない。
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), changed);
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
