@@ -1431,7 +1431,8 @@ fn check_rebuilt_evidence_set(
         sql_inspection::run(original, budget, || {
             let mut records = limits.scan_records;
             let mut bytes = limits.scan_bytes;
-            let mut inputs = original.prepare("SELECT id,length(bytes) FROM records ORDER BY id")?;
+            let mut inputs =
+                original.prepare("SELECT id,length(bytes) FROM records ORDER BY id")?;
             let mut rows = inputs.query([])?;
             let mut evidence = conn.prepare(
                 "SELECT record_id,blob_id,actual_length FROM known_invalid ORDER BY record_id",
