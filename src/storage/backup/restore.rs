@@ -76,6 +76,11 @@ fn prepare_review(
     let backup = verify::check_backup(source, max_blobs, max_bytes, timeout)?;
     let deadline = backup.deadline;
     let target = transfer(&backup, destination)?;
+    // 再評価用Storeも同じguardを共有し、確定後再検査まで解除しない。
+    let guard = Arc::new(DataLock(target.try_clone()?));
+    fs::flock(&guard.0, FlockOperation::NonBlockingLockExclusive)?;
+    let database = blobs::checked_file(&target, DB)?;
+    check_relist_database_inode(&target, destination, &database)?;
     let original = verify::open_database(&backup.database)?;
     check_time(deadline)?;
     let mut conn = connection(&target, false)?;
@@ -97,33 +102,58 @@ fn prepare_review(
                 check_reviewed_submission_rows(tx, &original, deadline)?;
             }
             // 分離前の準備形式では元資格の状態を変えない。
-            recheck_original_database(&backup)
+            recheck_original_database(&backup)?;
+            check_relist_database_inode(&target, destination, &database)
         },
     );
-    original
-        .close()
-        .map_err(|(_, error)| StorageError::Sql(error))?;
     let (namespace, generation, disclosure_scopes, legacy_public_observations) = match review {
         Ok(review) => review,
         Err(StorageError::RestoreRelistPending) => {
             // 確定した準備領域を、元バックアップの照合結果から独立に再検査する。
-            recheck_relist_staging(&mut conn, &backup.verification, deadline)?;
-            conn.close()
-                .map_err(|(_, error)| StorageError::Sql(error))?;
-            sync_restore_target(&target, destination, deadline)?;
+            (|| {
+                original
+                    .close()
+                    .map_err(|(_, error)| StorageError::Sql(error))?;
+                recheck_relist_staging(&mut conn, &backup.verification, deadline)?;
+                conn.close()
+                    .map_err(|(_, error)| StorageError::Sql(error))?;
+                sync_restore_target(&target, destination, deadline)
+            })()
+            .map_err(|error| StorageError::RestoreReviewCommittedUnverified(Box::new(error)))?;
             return Err(StorageError::RestoreRelistPending);
         }
         Err(error) => return Err(error),
     };
-    let generation = match evaluation {
-        Some(limits) => rebuild_evaluation(conn, &target, limits, deadline)?,
-        None => {
-            conn.close()
-                .map_err(|(_, error)| StorageError::Sql(error))?;
-            generation
-        }
-    };
-    sync_restore_target(&target, destination, deadline)?;
+    let generation = (|| {
+        original
+            .close()
+            .map_err(|(_, error)| StorageError::Sql(error))?;
+        let rebuilt = evaluation.is_some();
+        let generation = match evaluation {
+            Some(limits) => rebuild_evaluation(conn, &target, guard.clone(), limits, deadline)?,
+            None => {
+                conn.close()
+                    .map_err(|(_, error)| StorageError::Sql(error))?;
+                generation
+            }
+        };
+        check_relist_database_inode(&target, destination, &database)?;
+        database.sync_all()?;
+        fs::fsync(&target)?;
+        let before = fingerprint(&database.metadata()?);
+        check_reopened_relist_identity(&target, destination, &database, &before)?;
+        check_reopened_ordinary_review(
+            &target,
+            destination,
+            &backup,
+            rebuilt,
+            (namespace, generation),
+        )?;
+        check_reopened_relist_identity(&target, destination, &database, &before)?;
+        check_time(deadline)?;
+        Ok(generation)
+    })()
+    .map_err(|error| StorageError::RestoreReviewCommittedUnverified(Box::new(error)))?;
     Ok(PreparedRestoreReview {
         backup: backup.verification,
         namespace,
@@ -436,6 +466,7 @@ fn check_reopened_relist_review(
         target,
         destination,
         backup.deadline,
+        RELIST_HISTORY_SCHEMA_VERSION,
         |blobs, _| check_blob_inventory(blobs, &backup.inventory, backup.deadline, false),
         |conn, _, _| {
             let original = verify::open_database(&backup.database)?;
@@ -443,6 +474,106 @@ fn check_reopened_relist_review(
             Ok(())
         },
     )
+}
+
+// 通常復元は元のschemaを維持する。初回58専用の候補・保全表は要求しない。
+fn check_reopened_ordinary_review(
+    target: &OwnedFd,
+    destination: &Path,
+    backup: &CheckedBackup,
+    rebuilt: bool,
+    expected: ([u8; 32], i64),
+) -> Result<()> {
+    with_reopened_relist_database(
+        target,
+        destination,
+        backup.deadline,
+        backup.verification.schema_version,
+        |blobs, _| check_blob_inventory(blobs, &backup.inventory, backup.deadline, false),
+        |conn, _, _| {
+            let original = verify::open_database(&backup.database)?;
+            let result = (|| {
+                recheck_original_database(backup)?;
+                check_restore_submission_token_layout(conn, backup.deadline)?;
+                check_reviewed_submission_rows(conn, &original, backup.deadline)?;
+                check_ordinary_review_identity(
+                    conn,
+                    &original,
+                    rebuilt,
+                    expected,
+                    backup.deadline,
+                )?;
+                recheck_original_database(backup)
+            })();
+            original
+                .close()
+                .map_err(|(_, error)| StorageError::Sql(error))?;
+            result
+        },
+    )
+}
+
+// 旧管理履歴は全行維持する。再評価で増える世代を復元世代と混同しない。
+fn check_ordinary_review_identity(
+    conn: &Connection,
+    original: &Connection,
+    rebuilt: bool,
+    expected: ([u8; 32], i64),
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let (old_namespace, old_generation, old_state): ([u8; 32], i64, String) = original
+                .query_row(
+                    "SELECT namespace,generation,state FROM storage_state WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+            let restore_generation = old_generation.checked_add(1).ok_or(StorageError::Corrupt)?;
+            let (namespace, generation, state, implementation): ([u8; 32], i64, String, String) =
+                conn.query_row(
+                    "SELECT namespace,generation,state,implementation FROM storage_state WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+            if (namespace, generation) != expected
+                || namespace == old_namespace
+                || state != "running"
+                || implementation != IMPLEMENTATION
+                || (!rebuilt && generation != restore_generation)
+                || (rebuilt && generation <= restore_generation)
+                || original
+                    .prepare("SELECT 1 FROM history WHERE namespace=?1 OR generation>=?2")?
+                    .exists(params![namespace, restore_generation])?
+            {
+                return Err(StorageError::Corrupt);
+            }
+            let entry: (String, String) = conn.query_row(
+                "SELECT actor,at FROM history WHERE generation=?1 AND namespace=?2
+                 AND target IS NULL AND old_state=?3 AND new_state='running'
+                 AND reason='restore_pending_review' AND rules='lngnb-validation-1'",
+                params![restore_generation, namespace, old_state],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if !valid_audit_actor(&entry.0) || !crate::replication::listing::valid_expiry(&entry.1)
+            {
+                return Err(StorageError::Corrupt);
+            }
+            let mut left = original.prepare("SELECT * FROM history ORDER BY generation")?;
+            let mut right = conn.prepare(&format!(
+                "SELECT * FROM history WHERE generation<{restore_generation} ORDER BY generation"
+            ))?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+            check_initial_history_rows(conn, generation, deadline)
+        })
+    })
 }
 
 /// 新形式58の初回手動確認待ちDBを局所検査する。元バックアップとの全件比較、
@@ -456,6 +587,7 @@ pub fn verify_initial_relist_local_layout(destination: &Path, timeout: Duration)
         &target,
         destination,
         deadline,
+        RELIST_HISTORY_SCHEMA_VERSION,
         |_, _| Ok(()),
         |conn, _, _| check_initial_relist_review(conn, deadline),
     )
@@ -482,6 +614,7 @@ pub fn verify_initial_relist_local_contents(
         &target,
         destination,
         deadline,
+        RELIST_HISTORY_SCHEMA_VERSION,
         |_, db_bytes| {
             if db_bytes > max_bytes {
                 return Err(StorageError::BudgetExceeded);
@@ -1880,6 +2013,7 @@ fn with_reopened_relist_database(
     target: &OwnedFd,
     destination: &Path,
     deadline: Instant,
+    expected_version: i64,
     inspect_blobs: impl FnOnce(&OwnedFd, u64) -> Result<()>,
     inspect: impl FnOnce(&Connection, &OwnedFd, u64) -> Result<()>,
 ) -> Result<()> {
@@ -1905,7 +2039,7 @@ fn with_reopened_relist_database(
     check_reopened_relist_identity(target, destination, &database, &before)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
     let result = (|| {
-        if source_registry::schema_version(&tx)? != RELIST_HISTORY_SCHEMA_VERSION {
+        if source_registry::schema_version(&tx)? != expected_version {
             return Err(StorageError::UnsupportedFormat);
         }
         let now = Instant::now();
@@ -3132,13 +3266,11 @@ fn check_restore_target_identity(target: &OwnedFd, destination: &Path) -> Result
 fn rebuild_evaluation(
     conn: Connection,
     target: &OwnedFd,
+    guard: Arc<DataLock>,
     mut limits: EvaluationLimits,
     deadline: Instant,
 ) -> Result<i64> {
     let dir = target.try_clone()?;
-    let guard = target.try_clone()?;
-    // 起動用ファイルではなく新規領域のdirectory fdで内部の排他を保持する。
-    fs::flock(&guard, FlockOperation::NonBlockingLockExclusive)?;
     let mut store_limits = Limits::default();
     limits.elapsed = limits
         .elapsed
@@ -3146,7 +3278,7 @@ fn rebuild_evaluation(
     store_limits.sql_inspection.elapsed = store_limits.sql_inspection.elapsed.min(limits.elapsed);
     let mut writer = RecordWriter::new(RecordStore {
         conn,
-        lock: Arc::new(DataLock(guard)),
+        lock: guard,
         dir,
         limits: store_limits,
         blob_recovery: BlobRecovery::default(),
@@ -3200,17 +3332,29 @@ fn mark_restore_for_review_with_checks(
 ) -> Result<RestoreReview> {
     check_time(deadline)?;
     let tx = conn.transaction()?;
-    before(&tx)?;
-    let result = prepare_restore_review_in_transaction(
-        &tx,
-        deadline,
-        backup_created_at,
-        None,
-        Some(check_evidence_capacity),
-    )?;
-    after(&tx, result.is_some())?;
-    check_time(deadline)?;
-    tx.commit()?;
+    let result = (|| {
+        before(&tx)?;
+        let result = prepare_restore_review_in_transaction(
+            &tx,
+            deadline,
+            backup_created_at,
+            None,
+            Some(check_evidence_capacity),
+        )?;
+        after(&tx, result.is_some())?;
+        check_time(deadline)?;
+        Ok(result)
+    })();
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            tx.rollback()?;
+            return Err(error);
+        }
+    };
+    tx.commit().map_err(|error| {
+        StorageError::RestoreReviewCommitUnconfirmed(Box::new(StorageError::Sql(error)))
+    })?;
     result.ok_or(StorageError::RestoreRelistPending)
 }
 
@@ -7568,7 +7712,7 @@ mod tests {
         let original = open_readonly_database(&source);
         for rebuild in [false, true] {
             let destination = temp.root.join(if rebuild { "rebuild" } else { "review" });
-            if rebuild {
+            let report = if rebuild {
                 rebuild_backup_restore_for_review(
                     &source,
                     &destination,
@@ -7577,11 +7721,11 @@ mod tests {
                     TIMEOUT,
                     EvaluationLimits::default(),
                 )
-                .unwrap();
+                .unwrap()
             } else {
                 prepare_backup_restore_for_review(&source, &destination, 2, MAX_BYTES, TIMEOUT)
-                    .unwrap();
-            }
+                    .unwrap()
+            };
             let conn = open_readonly_database(&destination);
             assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
             assert_eq!(table_count(&conn, "submission_tokens"), 4);
@@ -7589,6 +7733,29 @@ mod tests {
             check_reviewed_submission_rows(&conn, &original, Instant::now() + TIMEOUT).unwrap();
             assert!(!destination.join("lock").exists());
             assert!(RecordStore::open(&destination, Limits::default()).is_err());
+            conn.close().unwrap();
+            // 読取り専用の再open検査に先立ち、WAL補助ファイルを残さない。
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute("UPDATE submission_tokens SET revoked=0", [])
+                .unwrap();
+            conn.close().unwrap();
+            let verified = verify::check_backup(&source, 2, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            assert!(matches!(
+                check_reopened_ordinary_review(
+                    &target,
+                    &destination,
+                    &verified,
+                    rebuild,
+                    (report.namespace, report.generation)
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert!(!destination.join("lock").exists());
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
         }
 
         // 元DBの資格と範囲は変更せず、転送だけの経路も失効させない。
@@ -13152,7 +13319,8 @@ mod tests {
         };
         assert!(matches!(
             rebuild_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT, limits),
-            Err(StorageError::BudgetExceeded),
+            Err(StorageError::RestoreReviewCommittedUnverified(error))
+                if matches!(*error, StorageError::BudgetExceeded)
         ));
         let conn = open_readonly_database(&destination);
         assert!(conn.query_row(

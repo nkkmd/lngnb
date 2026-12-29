@@ -493,6 +493,8 @@ pub enum StorageError {
     Corrupt,
     NeedsReview,
     RestoreRelistPending,
+    RestoreReviewCommitUnconfirmed(Box<StorageError>),
+    RestoreReviewCommittedUnverified(Box<StorageError>),
     RestoreRelistCommitUnconfirmed(Box<StorageError>),
     RestoreRelistCommittedUnverified(Box<StorageError>),
     BudgetExceeded,
@@ -522,6 +524,8 @@ impl std::fmt::Display for StorageError {
             Self::Corrupt => "storage_corruption",
             Self::NeedsReview => "manual_review_required",
             Self::RestoreRelistPending => "restore_relist_pending",
+            Self::RestoreReviewCommitUnconfirmed(_) => "restore_review_commit_unconfirmed",
+            Self::RestoreReviewCommittedUnverified(_) => "restore_review_committed_unverified",
             Self::RestoreRelistCommitUnconfirmed(_) => "restore_relist_commit_unconfirmed",
             Self::RestoreRelistCommittedUnverified(_) => "restore_relist_committed_unverified",
             Self::BudgetExceeded => "policy_limit",
@@ -548,9 +552,10 @@ impl std::error::Error for StorageError {
         match self {
             Self::Io(e) => Some(e),
             Self::Sql(e) => Some(e),
-            Self::RestoreRelistCommitUnconfirmed(e) | Self::RestoreRelistCommittedUnverified(e) => {
-                Some(e.as_ref())
-            }
+            Self::RestoreRelistCommitUnconfirmed(e)
+            | Self::RestoreRelistCommittedUnverified(e)
+            | Self::RestoreReviewCommitUnconfirmed(e)
+            | Self::RestoreReviewCommittedUnverified(e) => Some(e.as_ref()),
             _ => None,
         }
     }
