@@ -72,6 +72,12 @@ pub(super) fn prepare(tx: &Transaction<'_>, deadline: Instant) -> Result<(usize,
     Ok((scopes.len(), policies))
 }
 
+// 復元時に再作成する既存の保存定義。通常初期化DDLとは空白が異なるため、
+// 初回58の比較用DBにもこの定義を適用する。保存済みの旧定義は変更しない。
+pub(super) const RESTORED_HISTORY_DELETE_TRIGGER: &str =
+    "CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
+        BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;";
+
 pub(super) const ARCHIVE_SCHEMA: &str = "
         CREATE TABLE IF NOT EXISTS retired_disclosure_generations (
             namespace BLOB PRIMARY KEY NOT NULL CHECK(length(namespace)=32),
@@ -222,10 +228,9 @@ pub(super) fn apply(tx: &Transaction<'_>, scopes: usize, deadline: Instant) -> R
     if tx.execute("DELETE FROM disclosure_history", [])? != history_rows {
         return Err(StorageError::Corrupt);
     }
+    tx.execute_batch(RESTORED_HISTORY_DELETE_TRIGGER)?;
     tx.execute_batch(
         "
-        CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
-        BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;
         DELETE FROM metadata_search_index;
         DELETE FROM disclosure_heads;
         UPDATE disclosure_records SET visible_scope=NULL,visible_payload=NULL,visible_reason=NULL
