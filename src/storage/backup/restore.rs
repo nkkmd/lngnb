@@ -5999,7 +5999,11 @@ mod tests {
             )
             .unwrap();
         for record in [&current, &released] {
-            assert!(writer.promote_quarantine_payload(record.id(), None).unwrap());
+            assert!(
+                writer
+                    .promote_quarantine_payload(record.id(), None)
+                    .unwrap()
+            );
         }
         writer
             .save_pin(knowledge, None, "quarantined_payload")
@@ -6007,7 +6011,11 @@ mod tests {
         writer
             .save_pin(knowledge, Some(genesis.id()), "fixture repin")
             .unwrap();
-        assert!(writer.promote_quarantine_payload(current.id(), None).unwrap());
+        assert!(
+            writer
+                .promote_quarantine_payload(current.id(), None)
+                .unwrap()
+        );
         writer.finish().unwrap();
 
         let source = backup_registered_sources_with_blob_budget(
