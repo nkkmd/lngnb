@@ -100,6 +100,8 @@ fn prepare_review(
             if prepared {
                 revoke_restored_submission_tokens(tx, deadline)?;
                 check_reviewed_submission_rows(tx, &original, deadline)?;
+                check_reviewed_blob_ledger_rows(tx, &original, deadline)?;
+                check_reviewed_blob_hold_rows(tx, &original, deadline)?;
             }
             // 分離前の準備形式では元資格の状態を変えない。
             recheck_original_database(&backup)?;
@@ -496,6 +498,10 @@ fn check_reopened_ordinary_review(
                 recheck_original_database(backup)?;
                 check_restore_submission_token_layout(conn, backup.deadline)?;
                 check_reviewed_submission_rows(conn, &original, backup.deadline)?;
+                // 再評価で生成される根拠や派生台帳と、変更しないBlob台帳を区別する。
+                check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
+                check_reviewed_blob_hold_rows(conn, &original, backup.deadline)?;
+                checked_hold_generations(conn, backup.deadline)?;
                 check_ordinary_review_identity(
                     conn,
                     &original,
@@ -6063,10 +6069,8 @@ mod tests {
         assert!(!destination.join("lock").exists());
     }
 
-    #[test]
-    fn restore_relist_blob_ledgers_preserve_original_rows() {
-        let temp = Temp::new();
-        register_sources(&temp);
+    fn prepare_blob_ledger_restore_fixture(temp: &Temp) -> Id {
+        register_sources(temp);
         let mut writer = RecordStore::open(&temp.data(), Limits::default())
             .unwrap()
             .begin()
@@ -6103,7 +6107,13 @@ mod tests {
             .observe_blob_failure(present, "transfer_hash_mismatch")
             .unwrap();
         writer.finish().unwrap();
+        missing
+    }
 
+    #[test]
+    fn restore_relist_blob_ledgers_preserve_original_rows() {
+        let temp = Temp::new();
+        let missing = prepare_blob_ledger_restore_fixture(&temp);
         let source = backup_registered_sources_with_blob_budget(
             &temp,
             "UPDATE replication_listings SET record_ids=zeroblob(64)",
@@ -6225,6 +6235,83 @@ mod tests {
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
         assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_blob_ledgers_and_holds_without_repair() {
+        let temp = Temp::new();
+        prepare_blob_ledger_restore_fixture(&temp);
+        let source = backup_registered_sources_with_blob_budget(&temp, "", 1);
+        let original = stdfs::read(source.join(DB)).unwrap();
+        for rebuilt in [false, true] {
+            for (name, damage) in [
+                (
+                    "failure-time",
+                    "UPDATE blob_failures SET at='2000-01-01T00:00:00.000Z'",
+                ),
+                ("manual-hold", "DELETE FROM manual_blob_holds"),
+                (
+                    "retired-length",
+                    "DROP TRIGGER objects_no_update;
+                     UPDATE blob_objects SET byte_length=byte_length+1
+                     WHERE NOT EXISTS(SELECT 1 FROM blobs b WHERE b.id=blob_objects.id)",
+                ),
+                (
+                    "cleanup-outcome",
+                    "DROP TRIGGER cleanup_run_only_finish;
+                     UPDATE blob_cleanup_runs SET outcome='recovery_removed'",
+                ),
+            ] {
+                let destination = temp.root.join(format!("restore-{rebuilt}-{name}"));
+                let report = if rebuilt {
+                    rebuild_backup_restore_for_review(
+                        &source,
+                        &destination,
+                        1,
+                        MAX_BYTES,
+                        TIMEOUT,
+                        EvaluationLimits::default(),
+                    )
+                    .unwrap()
+                } else {
+                    prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+                        .unwrap()
+                };
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                assert_eq!(table_count(&conn, "blob_objects"), 2);
+                assert_eq!(table_count(&conn, "blobs"), 1);
+                assert_eq!(table_count(&conn, "blob_failures"), 2);
+                assert_eq!(table_count(&conn, "manual_blob_holds"), 1);
+                assert_eq!(table_count(&conn, "blob_cleanup_runs"), 1);
+                conn.execute_batch(damage).unwrap();
+                assert!(
+                    !conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                assert!(matches!(
+                    check_reopened_ordinary_review(
+                        &target,
+                        &destination,
+                        &verified,
+                        rebuilt,
+                        (report.namespace, report.generation)
+                    ),
+                    Err(StorageError::Corrupt)
+                ));
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                assert!(!destination.join("lock").exists());
+            }
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
     }
 
     #[test]
