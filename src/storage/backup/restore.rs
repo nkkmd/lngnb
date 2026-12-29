@@ -102,6 +102,7 @@ fn prepare_review(
                 check_reviewed_submission_rows(tx, &original, deadline)?;
                 check_reviewed_blob_ledger_rows(tx, &original, deadline)?;
                 check_reviewed_blob_hold_rows(tx, &original, deadline)?;
+                check_reviewed_record_evidence_rows(tx, &original, deadline)?;
             }
             // 分離前の準備形式では元資格の状態を変えない。
             recheck_original_database(&backup)?;
@@ -502,6 +503,8 @@ fn check_reopened_ordinary_review(
                 check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
                 check_reviewed_blob_hold_rows(conn, &original, backup.deadline)?;
                 checked_hold_generations(conn, backup.deadline)?;
+                check_initial_relist_records(conn, Limits::default(), backup.deadline)?;
+                check_reviewed_record_rows(conn, &original, rebuilt, backup.deadline)?;
                 check_ordinary_review_identity(
                     conn,
                     &original,
@@ -1030,6 +1033,10 @@ fn check_reviewed_blob_hold_rows(
 // 不正の起点は保存済み署名Recordの宣言と真正Blobの実長の矛盾に限る。
 // 評価全体の確定だけでなく、部分評価・本文入力検査でも根拠は保存される。
 fn check_initial_known_invalid(conn: &Connection, deadline: Instant) -> Result<()> {
+    check_known_invalid(conn, false, deadline)
+}
+
+fn check_known_invalid(conn: &Connection, rebuilt: bool, deadline: Instant) -> Result<()> {
     let limits = Limits::default();
     let mut records = limits.scan_records;
     let mut bytes = limits.scan_bytes;
@@ -1042,7 +1049,8 @@ fn check_initial_known_invalid(conn: &Connection, deadline: Instant) -> Result<(
          JOIN history h ON h.generation=k.generation
          WHERE k.reason='declared_length_mismatch' AND k.rules='lngnb-validation-1'
            AND k.generation>0
-           AND k.generation<(SELECT generation FROM storage_state WHERE singleton=1)
+           AND k.generation<=(SELECT generation FROM storage_state WHERE singleton=1)
+           AND (?1 OR k.generation<(SELECT generation FROM storage_state WHERE singleton=1))
            AND length(CAST(k.at AS BLOB))=24 AND length(CAST(h.at AS BLOB))=24
            AND h.target IS NULL AND h.rules=k.rules
            AND ((h.new_state='evaluated_local_only' AND h.old_state='evaluation_pending'
@@ -1053,7 +1061,7 @@ fn check_initial_known_invalid(conn: &Connection, deadline: Instant) -> Result<(
                  AND instr(h.reason,'evaluation_blob_checkpoint:')=1))
          ORDER BY k.record_id",
     )?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query([rebuilt])?;
     let mut checked = 0u64;
     while let Some(row) = rows.next()? {
         check_time(deadline)?;
@@ -1317,16 +1325,59 @@ fn check_reviewed_record_evidence_rows(
     original: &Connection,
     deadline: Instant,
 ) -> Result<()> {
+    check_reviewed_record_rows(conn, original, false, deadline)
+}
+
+// 再評価は新しい不正根拠を保存できるが、旧根拠を置換してはならない。
+// 新規行は元世代より後の全体評価で確定した行だけを許す。
+fn check_reviewed_record_rows(
+    conn: &Connection,
+    original: &Connection,
+    rebuilt: bool,
+    deadline: Instant,
+) -> Result<()> {
     let now = Instant::now();
     let limits = Limits::default();
     let budget = limits
         .sql_inspection
         .within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(conn, budget, || {
-        check_initial_known_invalid(conn, deadline)?;
+        check_known_invalid(conn, rebuilt, deadline)?;
         check_initial_quarantine_admissions(conn, deadline)?;
         check_initial_quarantine_management(conn, deadline)?;
         sql_inspection::run(original, budget, || {
+            let evidence = "SELECT * FROM known_invalid ORDER BY record_id";
+            let reviewed_evidence = if rebuilt {
+                let old_generation: i64 = original.query_row(
+                    "SELECT generation FROM storage_state WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let restore_generation =
+                    old_generation.checked_add(1).ok_or(StorageError::Corrupt)?;
+                if conn
+                    .prepare(
+                        "SELECT 1 FROM known_invalid k
+                         WHERE k.generation>?1 AND (k.generation<=?2 OR NOT EXISTS(
+                           SELECT 1 FROM history h JOIN evaluation_state e
+                             ON e.singleton=1 AND e.dirty=0 AND e.generation=h.generation
+                           WHERE h.generation=k.generation AND h.target IS NULL
+                             AND h.old_state='evaluation_pending'
+                             AND h.new_state='evaluated_local_only'
+                             AND h.reason='revalidate_dependencies_and_payloads'
+                             AND h.namespace=(SELECT namespace FROM storage_state WHERE singleton=1)
+                         ))",
+                    )?
+                    .exists(params![old_generation, restore_generation])?
+                {
+                    return Err(StorageError::Corrupt);
+                }
+                format!(
+                    "SELECT * FROM known_invalid WHERE generation<={old_generation} ORDER BY record_id"
+                )
+            } else {
+                evidence.to_owned()
+            };
             for queries in [
                 [
                     "SELECT * FROM records ORDER BY id",
@@ -1334,14 +1385,18 @@ fn check_reviewed_record_evidence_rows(
                 ],
                 [
                     "SELECT * FROM quarantine_admissions ORDER BY record_id",
-                    "SELECT * FROM known_invalid ORDER BY record_id",
+                    evidence,
                 ],
             ] {
                 let mut records = limits.scan_records;
                 let mut bytes = limits.scan_bytes;
                 for query in queries {
                     let mut left = original.prepare(query)?;
-                    let mut right = conn.prepare(query)?;
+                    let mut right = conn.prepare(if query == evidence {
+                        &reviewed_evidence
+                    } else {
+                        query
+                    })?;
                     compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
                 }
             }
@@ -6306,6 +6361,159 @@ mod tests {
                     ),
                     Err(StorageError::Corrupt)
                 ));
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                assert!(!destination.join("lock").exists());
+            }
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_record_evidence_without_repair() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = crate::storage::tests::fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let bad = rev(&[], 15, "old evidence");
+        let new_bad = rev(&[], 16, "unevaluated evidence");
+        let admitted = rev(&[], 14, "admitted quarantine");
+        let pending = rev(&[], 14, "pending quarantine");
+        writer.insert(&genesis).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "fixture pin")
+            .unwrap();
+        writer.insert(&bad).unwrap();
+        writer.receive_record(&admitted).unwrap();
+        writer.receive_record(&pending).unwrap();
+        let body = bytes();
+        writer
+            .stage_blob(
+                crate::id::blob_id(&body),
+                body.as_slice(),
+                60,
+                TemporaryLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            writer
+                .admit_quarantined_revision(admitted.id(), Some(14))
+                .unwrap(),
+            Some(true)
+        );
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        // 復元後の全体再評価で初めて根拠が確定する署名済みRecord。
+        writer.insert(&new_bad).unwrap();
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 1,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let original = stdfs::read(source.join(DB)).unwrap();
+        let source_conn = open_readonly_database(&source);
+        assert_eq!(table_count(&source_conn, "known_invalid"), 1);
+        source_conn.close().unwrap();
+
+        for rebuilt in [false, true] {
+            for (name, damage) in [
+                (
+                    "record",
+                    "DROP TRIGGER records_no_update;
+                     UPDATE records SET bytes=zeroblob(length(bytes))",
+                ),
+                (
+                    "quarantine",
+                    "UPDATE quarantine_records SET adopted=1 WHERE adopted=0",
+                ),
+                (
+                    "admission",
+                    "DROP TRIGGER quarantine_admissions_no_delete;
+                     DELETE FROM quarantine_admissions",
+                ),
+                (
+                    "old-evidence-time",
+                    "DROP TRIGGER evidence_no_update;
+                     UPDATE known_invalid SET at='2000-01-01T00:00:00.000Z'",
+                ),
+                (
+                    "old-evidence-reclassified",
+                    "DROP TRIGGER evidence_no_update;
+                     UPDATE known_invalid SET generation=(SELECT generation FROM evaluation_state)",
+                ),
+            ] {
+                if name == "old-evidence-reclassified" && !rebuilt {
+                    continue;
+                }
+                let destination = temp.root.join(format!("record-restore-{rebuilt}-{name}"));
+                let report = if rebuilt {
+                    rebuild_backup_restore_for_review(
+                        &source,
+                        &destination,
+                        1,
+                        MAX_BYTES,
+                        TIMEOUT,
+                        EvaluationLimits::default(),
+                    )
+                    .unwrap()
+                } else {
+                    prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+                        .unwrap()
+                };
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                assert_eq!(table_count(&conn, "records"), 4);
+                assert_eq!(table_count(&conn, "quarantine_records"), 2);
+                assert_eq!(table_count(&conn, "quarantine_admissions"), 1);
+                let expected_evidence = if rebuilt { 2 } else { 1 };
+                assert_eq!(table_count(&conn, "known_invalid"), expected_evidence);
+                assert_eq!(
+                    conn.prepare("SELECT 1 FROM known_invalid WHERE record_id=?1")
+                        .unwrap()
+                        .exists([new_bad.id().bytes])
+                        .unwrap(),
+                    rebuilt
+                );
+                conn.execute_batch(damage).unwrap();
+                assert!(conn.changes() > 0, "{name}");
+                assert!(
+                    !conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                assert!(
+                    matches!(
+                        check_reopened_ordinary_review(
+                            &target,
+                            &destination,
+                            &verified,
+                            rebuilt,
+                            (report.namespace, report.generation)
+                        ),
+                        Err(StorageError::Corrupt)
+                    ),
+                    "{name}: rebuilt={rebuilt}"
+                );
                 assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
                 assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
                 assert!(!destination.join("lock").exists());
