@@ -1804,7 +1804,9 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     sql_inspection::run(conn, budget(), || {
         check_initial_publication_decisions(conn, deadline)
     })?;
-    sql_inspection::run(conn, budget(), || check_initial_review_identity(conn, deadline))?;
+    sql_inspection::run(conn, budget(), || {
+        check_initial_review_identity(conn, deadline)
+    })?;
     sql_inspection::run(conn, budget(), || {
         disclosures::check_initial_reviewed(conn, deadline)
     })?;
@@ -2689,7 +2691,9 @@ fn check_initial_history_rows(conn: &Connection, generation: i64, deadline: Inst
                 ValueRef::Integer(_) | ValueRef::Real(_) => 8,
                 ValueRef::Text(value) | ValueRef::Blob(value) => value.len() as u64,
             };
-            bytes = bytes.checked_sub(length).ok_or(StorageError::BudgetExceeded)?;
+            bytes = bytes
+                .checked_sub(length)
+                .ok_or(StorageError::BudgetExceeded)?;
         }
         let current: i64 = row.get(0)?;
         let namespace: [u8; 32] = row.get(1)?;
@@ -2709,14 +2713,17 @@ fn check_initial_history_rows(conn: &Connection, generation: i64, deadline: Inst
         {
             return Err(StorageError::Corrupt);
         }
+        // 初期化・復元は対象なしの起動監査。対象付きの管理操作が
+        // 自由入力の理由に同じ語を使っても、起動監査とは扱わない。
+        let initialize = no_target && reason == "explicit_initialize";
+        let restore = no_target && reason == "restore_pending_review";
         if let Some((previous, previous_namespace, previous_state)) = &prior {
-            if previous.checked_add(1) != Some(current) || reason == "explicit_initialize" {
+            if previous.checked_add(1) != Some(current) || initialize {
                 return Err(StorageError::Corrupt);
             }
             if namespace != *previous_namespace {
                 let state = audit_storage_state(previous_state);
-                if reason != "restore_pending_review"
-                    || !no_target
+                if !restore
                     || !["clean", "running"].contains(&state)
                     || old != state
                     || new != "running"
@@ -2724,12 +2731,11 @@ fn check_initial_history_rows(conn: &Connection, generation: i64, deadline: Inst
                 {
                     return Err(StorageError::Corrupt);
                 }
-            } else if reason == "restore_pending_review" {
+            } else if restore {
                 return Err(StorageError::Corrupt);
             }
         } else if current != 0
-            || reason != "explicit_initialize"
-            || !no_target
+            || !initialize
             || old != "absent"
             || new != "clean"
             || !namespaces.insert(namespace)
@@ -6697,8 +6703,13 @@ mod tests {
         writer.insert(&replacement).unwrap();
         let revision = crate::storage::evaluation::tests::rev(&[], 14, "not a Genesis");
         writer.insert(&revision).unwrap();
-        for target in [Some(first), Some(second), None, Some(second)] {
-            assert!(writer.save_pin(knowledge, target, "pin change").unwrap());
+        for (target, reason) in [
+            (Some(first), "explicit_initialize"),
+            (Some(second), "restore_pending_review"),
+            (None, "pin change"),
+            (Some(second), "pin change"),
+        ] {
+            assert!(writer.save_pin(knowledge, target, reason).unwrap());
         }
         writer.finish().unwrap();
         let source = backup_registered_sources_with_listing_damage(
@@ -6853,7 +6864,11 @@ mod tests {
         };
         writer.insert(&record).unwrap();
         writer.save_pin(knowledge, Some(genesis), "pin").unwrap();
-        for enabled in [true, false, true] {
+        for (enabled, reason) in [
+            (true, "explicit_initialize"),
+            (false, "restore_pending_review"),
+            (true, "rule change"),
+        ] {
             assert!(
                 writer
                     .save_auto_publication_rule(
@@ -6861,7 +6876,7 @@ mod tests {
                         knowledge,
                         genesis,
                         enabled,
-                        "rule change",
+                        reason,
                     )
                     .unwrap()
             );
@@ -7286,13 +7301,17 @@ mod tests {
             )
             .unwrap();
         writer
-            .save_manual_publication_change(revision.id(), ManualPublicationChange::Revoke, "stop")
+            .save_manual_publication_change(
+                revision.id(),
+                ManualPublicationChange::Revoke,
+                "explicit_initialize",
+            )
             .unwrap();
         writer
             .save_manual_publication_change(
                 revision.id(),
                 ManualPublicationChange::ApproveUntrusted,
-                "manual",
+                "restore_pending_review",
             )
             .unwrap();
         writer.save_pin(knowledge, None, "release").unwrap();
@@ -8392,6 +8411,27 @@ mod tests {
         .unwrap();
         let check = || check_initial_history_rows(&tx, 4, Instant::now() + TIMEOUT);
         check().unwrap();
+        // 対象付き管理操作の自由入力理由は初期化・復元監査とは別。
+        for reason in ["explicit_initialize", "restore_pending_review"] {
+            tx.execute_batch("SAVEPOINT targeted_reason").unwrap();
+            tx.execute(
+                "UPDATE history SET target=zeroblob(32),old_state='unpinned',
+                 new_state='pin_saved_local_only',reason=?1 WHERE generation=1",
+                [reason],
+            )
+            .unwrap();
+            check().unwrap();
+            // ただし対象付きの行を新namespaceの開始行にはできない。
+            tx.execute_batch(
+                "UPDATE history SET namespace=CAST(zeroblob(31)||x'03' AS BLOB)
+                 WHERE generation=1",
+            )
+            .unwrap();
+            assert!(matches!(check(), Err(StorageError::Corrupt)));
+            tx.execute_batch("ROLLBACK TO targeted_reason; RELEASE targeted_reason")
+                .unwrap();
+            check().unwrap();
+        }
         for change in [
             "DELETE FROM history WHERE generation=1",
             "UPDATE history SET reason='explicit_initialize' WHERE generation=1",
