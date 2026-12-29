@@ -517,8 +517,15 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
     prepare_initial_schema(&tx)?;
     source_listing::prepare_relist_reference_schema(&tx)?;
     tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
+    // 監査継承表は存在する場合だけ正当なDDLを比較基準に加える。
+    // 欠損した一部のobjectを「表なし」とみなさない。
+    if publication_history::check_layout(conn)? {
+        for definition in publication_history::INHERITANCE_SCHEMA {
+            tx.execute_batch(definition)?;
+        }
+    }
     tx.commit()?;
-    // 一次表・根拠・起動検査・保持整理・投稿受付・公開来歴・同期設定の対象集合を共用する。
+    // 一次表・根拠・起動状態・管理監査・保持整理・投稿受付・公開来歴・同期設定を共用する。
     const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
         ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
         ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files'),
@@ -529,7 +536,8 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
         ('revision_first_receipts'),('publication_changes'),('pin_changes'),
         ('history_pin_by_knowledge'),('admin_config'),('history_admin_config'),
         ('history_blob_retention'),('replication_sources'),('replication_schedules'),
-        ('replication_public_sources'),('replication_public_scopes')";
+        ('replication_public_sources'),('replication_public_scopes'),
+        ('storage_state'),('history')";
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
     const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
@@ -5382,6 +5390,17 @@ mod tests {
                 REFERENCES replication_public_scopes(knowledge,genesis,scope,profile,source_generation,mode)
              )",
             "DROP TABLE replication_schedule_attempts",
+            "ALTER TABLE storage_state ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE history ADD COLUMN unexpected INTEGER",
+            "DROP INDEX history_publication_by_record",
+            "DROP INDEX history_publication_by_record;
+             CREATE INDEX history_publication_by_record ON history(generation)",
+            "CREATE INDEX extra_audit_index ON history(at)",
+            "CREATE TRIGGER extra_state_trigger AFTER UPDATE ON storage_state
+             BEGIN SELECT 1; END",
+            r#"CREATE VIEW extra_audit_view AS SELECT * FROM "HISTORY""#,
+            "CREATE TABLE extra_state_child (id INTEGER REFERENCES storage_state(singleton))",
+            r#"CREATE TABLE extra_audit_child (id INTEGER REFERENCES "HISTORY"(generation))"#,
             "DROP VIEW quarantine_blob_usage",
             "DROP VIEW stored_record_sizes;
              CREATE VIEW stored_record_sizes AS
@@ -5424,6 +5443,25 @@ mod tests {
             blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
             ["blobs", DB]
         );
+    }
+
+    #[test]
+    fn restore_relist_storage_layout_checks_optional_audit_inheritance() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        prepare_initial_schema(&tx).unwrap();
+        source_listing::prepare_relist_reference_schema(&tx).unwrap();
+        tx.execute_batch(disclosures::ARCHIVE_SCHEMA).unwrap();
+        let check = || check_initial_relist_storage_layout(&tx, Instant::now() + TIMEOUT);
+        check().unwrap();
+        for definition in publication_history::INHERITANCE_SCHEMA {
+            tx.execute_batch(definition).unwrap();
+        }
+        check().unwrap();
+        tx.execute_batch("DROP TRIGGER restored_publication_history_no_delete")
+            .unwrap();
+        assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+        tx.rollback().unwrap();
     }
 
     #[test]
@@ -5474,6 +5512,8 @@ mod tests {
             ("publication_changes", "generation"),
             ("replication_sources", "generation"),
             ("replication_public_sources", "source_generation"),
+            ("storage_state", "singleton"),
+            ("history", "generation"),
         ] {
             add_unknown(parent, column);
             assert!(matches!(
@@ -5508,6 +5548,8 @@ mod tests {
             ("publication_changes", "generation"),
             ("replication_sources", "generation"),
             ("replication_public_sources", "source_generation"),
+            ("storage_state", "singleton"),
+            ("history", "generation"),
         ] {
             verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
