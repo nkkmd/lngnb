@@ -496,7 +496,13 @@ fn check_reopened_ordinary_review(
                 recheck_original_database(backup)?;
                 check_restore_submission_token_layout(conn, backup.deadline)?;
                 check_reviewed_submission_rows(conn, &original, backup.deadline)?;
-                check_ordinary_review_identity(conn, &original, rebuilt, expected, backup.deadline)?;
+                check_ordinary_review_identity(
+                    conn,
+                    &original,
+                    rebuilt,
+                    expected,
+                    backup.deadline,
+                )?;
                 recheck_original_database(backup)
             })();
             original
@@ -522,8 +528,8 @@ fn check_ordinary_review_identity(
         .within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(conn, budget, || {
         sql_inspection::run(original, budget, || {
-            let (old_namespace, old_generation, old_state): ([u8; 32], i64, String) =
-                original.query_row(
+            let (old_namespace, old_generation, old_state): ([u8; 32], i64, String) = original
+                .query_row(
                     "SELECT namespace,generation,state FROM storage_state WHERE singleton=1",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -554,7 +560,8 @@ fn check_ordinary_review_identity(
                 params![restore_generation, namespace, old_state],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if !valid_audit_actor(&entry.0) || !crate::replication::listing::valid_expiry(&entry.1) {
+            if !valid_audit_actor(&entry.0) || !crate::replication::listing::valid_expiry(&entry.1)
+            {
                 return Err(StorageError::Corrupt);
             }
             let mut left = original.prepare("SELECT * FROM history ORDER BY generation")?;
