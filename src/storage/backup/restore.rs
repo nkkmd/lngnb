@@ -19,8 +19,8 @@ pub fn prepare_backup_restore(
     timeout: Duration,
 ) -> Result<BackupVerification> {
     let backup = verify::check_backup(source, max_blobs, max_bytes, timeout)?;
-    let (_, verification) = transfer(backup, destination)?;
-    Ok(verification)
+    let _target = transfer(&backup, destination)?;
+    Ok(backup.verification)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,19 +75,39 @@ fn prepare_review(
 ) -> Result<PreparedRestoreReview> {
     let backup = verify::check_backup(source, max_blobs, max_bytes, timeout)?;
     let deadline = backup.deadline;
-    let (target, backup) = transfer(backup, destination)?;
+    let target = transfer(&backup, destination)?;
+    let original = verify::open_database(&backup.database)?;
     check_time(deadline)?;
     let mut conn = connection(&target, false)?;
     configure(&conn)?;
-    let review =
-        mark_restore_for_review_with_capacity(&mut conn, deadline, &backup.created_at, |bytes| {
-            check_capacity(&target, Limits::default(), bytes)
-        });
+    let review = mark_restore_for_review_with_checks(
+        &mut conn,
+        deadline,
+        &backup.verification.created_at,
+        |bytes| check_capacity(&target, Limits::default(), bytes),
+        |tx| {
+            check_restore_submission_token_layout(tx, deadline)?;
+            check_submission_token_copy(tx, &original, deadline, false)
+        },
+        |tx, prepared| {
+            check_restore_submission_token_layout(tx, deadline)?;
+            check_submission_token_copy(tx, &original, deadline, false)?;
+            if prepared {
+                revoke_restored_submission_tokens(tx, deadline)?;
+                check_reviewed_submission_rows(tx, &original, deadline)?;
+            }
+            // 分離前の準備形式では元資格の状態を変えない。
+            recheck_original_database(&backup)
+        },
+    );
+    original
+        .close()
+        .map_err(|(_, error)| StorageError::Sql(error))?;
     let (namespace, generation, disclosure_scopes, legacy_public_observations) = match review {
         Ok(review) => review,
         Err(StorageError::RestoreRelistPending) => {
             // 確定した準備領域を、元バックアップの照合結果から独立に再検査する。
-            recheck_relist_staging(&mut conn, &backup, deadline)?;
+            recheck_relist_staging(&mut conn, &backup.verification, deadline)?;
             conn.close()
                 .map_err(|(_, error)| StorageError::Sql(error))?;
             sync_restore_target(&target, destination, deadline)?;
@@ -105,7 +125,7 @@ fn prepare_review(
     };
     sync_restore_target(&target, destination, deadline)?;
     Ok(PreparedRestoreReview {
-        backup,
+        backup: backup.verification,
         namespace,
         generation,
         disclosure_scopes,
@@ -541,6 +561,36 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
         ('history_blob_retention'),('replication_sources'),('replication_schedules'),
         ('replication_public_sources'),('replication_public_scopes'),
         ('storage_state'),('history')";
+    check_restore_storage_objects(conn, &reference, TARGETS, deadline)
+}
+
+// 通常復元の旧schemaでも投稿資格二表のDDLは共通である。
+// 初回58固有の保全表・退役表を旧schemaに要求しない。
+fn check_restore_submission_token_layout(conn: &Connection, deadline: Instant) -> Result<()> {
+    check_time(deadline)?;
+    let mut reference = Connection::open_in_memory()?;
+    let tx = reference.transaction()?;
+    prepare_initial_schema(&tx)?;
+    tx.commit()?;
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        check_restore_storage_objects(
+            conn,
+            &reference,
+            "VALUES ('submission_tokens'),('submission_token_scope')",
+            deadline,
+        )
+    })
+}
+
+fn check_restore_storage_objects(
+    conn: &Connection,
+    reference: &Connection,
+    targets: &str,
+    deadline: Instant,
+) -> Result<()> {
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
     const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
@@ -560,7 +610,7 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
     let mut records = limits.scan_records;
     let mut bytes = limits.scan_bytes;
     for query in [OBJECTS, FOREIGN_KEYS] {
-        let query = format!("WITH inspected(name) AS ({TARGETS}) {query}");
+        let query = format!("WITH inspected(name) AS ({targets}) {query}");
         let mut expected = reference.prepare(&query)?;
         let mut actual = conn.prepare(&query)?;
         match compare_relist_rows(
@@ -723,7 +773,14 @@ fn check_submission_token_copy(
     })
 }
 
-// 初回58では投稿資格の失効以外は変更しない。元DBと全行を比較する。
+// 呼出側が構造・元資格を照合した同じ更新transaction内でのみ実行する。
+fn revoke_restored_submission_tokens(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
+    check_time(deadline)?;
+    tx.execute("UPDATE submission_tokens SET revoked=1 WHERE revoked=0", [])?;
+    check_time(deadline)
+}
+
+// 復元では投稿資格の失効以外は変更しない。元DBと全行を比較する。
 // 資格の真正性、退役済み関連受付の内訳、時計の整合性は証明しない。
 fn check_reviewed_submission_rows(
     conn: &Connection,
@@ -2048,8 +2105,7 @@ fn prepare_checked_relist_review_transition(
         sql_inspection::run(tx, budget, || {
             check_initial_relist_storage_layout(tx, backup.deadline)
         })?;
-        tx.execute("UPDATE submission_tokens SET revoked=1 WHERE revoked=0", [])?;
-        check_time(backup.deadline)?;
+        revoke_restored_submission_tokens(tx, backup.deadline)?;
         let independent = check_independent_relist_review_transition(tx, backup, original)?;
         // 確定前は初回判定結果とも一致させる。確定後の独立検査には依存させない。
         if &independent != report {
@@ -3117,14 +3173,34 @@ fn mark_restore_for_review(
 
 type RestoreReview = ([u8; 32], i64, usize, Vec<LegacyPublicObservationReview>);
 
+#[cfg(test)]
 fn mark_restore_for_review_with_capacity(
     conn: &mut Connection,
     deadline: Instant,
     backup_created_at: &str,
     check_evidence_capacity: impl FnOnce(u64) -> Result<()>,
 ) -> Result<RestoreReview> {
+    mark_restore_for_review_with_checks(
+        conn,
+        deadline,
+        backup_created_at,
+        check_evidence_capacity,
+        |_| Ok(()),
+        |_, _| Ok(()),
+    )
+}
+
+fn mark_restore_for_review_with_checks(
+    conn: &mut Connection,
+    deadline: Instant,
+    backup_created_at: &str,
+    check_evidence_capacity: impl FnOnce(u64) -> Result<()>,
+    before: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    after: impl FnOnce(&Transaction<'_>, bool) -> Result<()>,
+) -> Result<RestoreReview> {
     check_time(deadline)?;
     let tx = conn.transaction()?;
+    before(&tx)?;
     let result = prepare_restore_review_in_transaction(
         &tx,
         deadline,
@@ -3132,6 +3208,8 @@ fn mark_restore_for_review_with_capacity(
         None,
         Some(check_evidence_capacity),
     )?;
+    after(&tx, result.is_some())?;
+    check_time(deadline)?;
     tx.commit()?;
     result.ok_or(StorageError::RestoreRelistPending)
 }
@@ -3348,7 +3426,7 @@ fn checked_hold_generations(conn: &Connection, deadline: Instant) -> Result<Vec<
     })
 }
 
-fn transfer(backup: CheckedBackup, destination: &Path) -> Result<(OwnedFd, BackupVerification)> {
+fn transfer(backup: &CheckedBackup, destination: &Path) -> Result<OwnedFd> {
     let (parent, name) = area_parent(destination)?;
     check_separate_destination(&backup.root, &parent)?;
     let limits = Limits::default();
@@ -3399,7 +3477,7 @@ fn transfer(backup: CheckedBackup, destination: &Path) -> Result<(OwnedFd, Backu
     }
     fs::fsync(&parent)?;
     check_time(backup.deadline)?;
-    Ok((target, backup.verification))
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -7437,6 +7515,128 @@ mod tests {
     }
 
     #[test]
+    fn restored_submission_tokens_revoke_without_changing_receipts_or_budgets() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let (_, verifier) = writer.issue_submission_token(None, None).unwrap();
+        assert!(
+            writer
+                .reserve_submission_attempt(
+                    SubmissionSource::Restricted(verifier),
+                    &SubmissionRateLimits::default(),
+                )
+                .unwrap()
+        );
+        let body = b"restored submission receipt";
+        writer
+            .receive_blob_submission(
+                crate::id::blob_id(body),
+                body.as_slice(),
+                60,
+                TemporaryLimits::default(),
+                None,
+                100,
+            )
+            .unwrap();
+        let charged = b"restored submission charge";
+        writer
+            .stage_open_blob(
+                crate::id::blob_id(charged),
+                charged.as_slice(),
+                60,
+                TemporaryLimits::default(),
+                OpenBlobBudget::new("127.0.0.1".parse().unwrap()),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        // 試験用固定照合値のみ。過去期限、将来期限、失効済み、空範囲を含む。
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "INSERT INTO submission_tokens VALUES
+                 (zeroblob(32),x'0000000000000000',1,0),
+                 (CAST(x'01'||zeroblob(31) AS BLOB),x'ffffffffffffffff',1,0),
+                 (CAST(x'02'||zeroblob(31) AS BLOB),NULL,0,1);
+             INSERT INTO submission_token_scope VALUES
+                 (CAST(x'01'||zeroblob(31) AS BLOB),zeroblob(32))",
+            2,
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        for rebuild in [false, true] {
+            let destination = temp.root.join(if rebuild { "rebuild" } else { "review" });
+            if rebuild {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    2,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap();
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 2, MAX_BYTES, TIMEOUT)
+                    .unwrap();
+            }
+            let conn = open_readonly_database(&destination);
+            assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
+            assert_eq!(table_count(&conn, "submission_tokens"), 4);
+            check_revoked_submission_tokens(&conn).unwrap();
+            check_reviewed_submission_rows(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+            assert!(!destination.join("lock").exists());
+            assert!(RecordStore::open(&destination, Limits::default()).is_err());
+        }
+
+        // 元DBの資格と範囲は変更せず、転送だけの経路も失効させない。
+        let destination = temp.root.join("transfer");
+        prepare_backup_restore(&source, &destination, 2, MAX_BYTES, TIMEOUT).unwrap();
+        let conn = open_readonly_database(&destination);
+        check_submission_token_copy(&conn, &original, Instant::now() + TIMEOUT, false).unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
+        conn.close().unwrap();
+
+        // 未知triggerは失効前に拒否する。異常な書込みは実行しない。
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let before = stored_identity(&conn);
+        conn.execute_batch(
+            "CREATE TRIGGER unexpected_token_update AFTER UPDATE ON submission_tokens
+             BEGIN DELETE FROM submission_receipts; END",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_restore_submission_token_layout(&conn, Instant::now() + TIMEOUT),
+            Err(StorageError::UnsupportedFormat)
+        ));
+        conn.execute_batch("DROP TRIGGER unexpected_token_update")
+            .unwrap();
+        // 最終照合の失敗を注入し、namespace更新と失効が同時に巻き戻ることを確認。
+        let verified = verify::check_backup(&source, 2, MAX_BYTES, TIMEOUT).unwrap();
+        assert!(matches!(
+            mark_restore_for_review_with_checks(
+                &mut conn,
+                Instant::now() + TIMEOUT,
+                &verified.verification.created_at,
+                |_| Ok(()),
+                |_| Ok(()),
+                |tx, prepared| {
+                    assert!(prepared);
+                    revoke_restored_submission_tokens(tx, Instant::now() + TIMEOUT)?;
+                    check_revoked_submission_tokens(tx)?;
+                    Err(StorageError::Capacity)
+                },
+            ),
+            Err(StorageError::Capacity)
+        ));
+        assert_eq!(stored_identity(&conn), before);
+        check_submission_token_copy(&conn, &original, Instant::now() + TIMEOUT, false).unwrap();
+    }
+
+    #[test]
     fn restore_relist_submission_tokens_preserve_policy_and_reject_changes() {
         let temp = Temp::new();
         // 試験専用の照合値。期限なし、過去期限、u64最大、空範囲、失効済みを含む。
@@ -7458,6 +7658,12 @@ mod tests {
             prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
             Err(StorageError::RestoreRelistPending)
         ));
+        let staged = open_staging_database_for_check(&destination);
+        let source_conn = open_readonly_database(&source);
+        check_submission_token_copy(&staged, &source_conn, Instant::now() + TIMEOUT, false)
+            .unwrap();
+        staged.close().unwrap();
+        source_conn.close().unwrap();
         persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
 
         // 制約・外部キーに違反しない期限改変でも元DBとの照合は拒否する。
@@ -13063,7 +13269,7 @@ mod tests {
 
         let destination = temp.root.join("restore");
         assert!(matches!(
-            transfer(backup, &destination),
+            transfer(&backup, &destination),
             Err(StorageError::Corrupt)
         ));
         assert_eq!(
@@ -13083,7 +13289,7 @@ mod tests {
         stdfs::write(&file, vec![0; size]).unwrap();
         let destination = temp.root.join("restore");
         assert!(matches!(
-            transfer(backup, &destination),
+            transfer(&backup, &destination),
             Err(StorageError::Corrupt)
         ));
         assert!(destination.join(DB).is_file());
