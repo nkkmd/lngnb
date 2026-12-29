@@ -518,7 +518,7 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
     source_listing::prepare_relist_reference_schema(&tx)?;
     tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
     tx.commit()?;
-    // 一次表・根拠・起動検査・保持整理・投稿受付・公開来歴の同じ対象集合を両照合で使う。
+    // 一次表・根拠・起動検査・保持整理・投稿受付・公開来歴・同期設定の対象集合を共用する。
     const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
         ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
         ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files'),
@@ -528,7 +528,8 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
         ('submission_receipts'),('submission_rate_events'),('auto_publication_changes'),
         ('revision_first_receipts'),('publication_changes'),('pin_changes'),
         ('history_pin_by_knowledge'),('admin_config'),('history_admin_config'),
-        ('history_blob_retention')";
+        ('history_blob_retention'),('replication_sources'),('replication_schedules'),
+        ('replication_public_sources'),('replication_public_scopes')";
     // 表と所属objectに加え、外部から対象名を参照する明示objectも照合する。
     // 名前の文字列検査は保守的な拒否であり、全schemaの依存解析ではない。
     const OBJECTS: &str = "SELECT s.type,s.name,s.tbl_name,s.sql FROM main.sqlite_schema s
@@ -5360,6 +5361,27 @@ mod tests {
             r#"CREATE TABLE extra_auto_publication_child (id INTEGER REFERENCES "AUTO_PUBLICATION_CHANGES"(generation))"#,
             "CREATE TABLE extra_first_receipt_child (id BLOB REFERENCES revision_first_receipts(record_id))",
             "CREATE TABLE extra_publication_child (id INTEGER REFERENCES publication_changes(generation))",
+            "ALTER TABLE replication_sources ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE replication_schedules ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE replication_public_sources ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE replication_public_scopes ADD COLUMN unexpected INTEGER",
+            "CREATE INDEX extra_source_index ON replication_sources(url)",
+            "CREATE TRIGGER extra_source_trigger AFTER INSERT ON history
+             BEGIN DELETE FROM replication_public_scopes; END",
+            r#"CREATE VIEW extra_schedule_view AS SELECT * FROM "REPLICATION_SCHEDULES""#,
+            r#"CREATE TABLE extra_source_child (id INTEGER REFERENCES "REPLICATION_SOURCES"(generation))"#,
+            "CREATE TABLE extra_public_source_child (id INTEGER REFERENCES replication_public_sources(source_generation))",
+            "CREATE TABLE extra_schedule_child (
+                source_generation INTEGER,profile TEXT,knowledge BLOB,genesis BLOB,scope TEXT,mode TEXT,
+                FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
+                REFERENCES replication_schedules(source_generation,profile,knowledge,genesis,scope,mode)
+             )",
+            "CREATE TABLE extra_public_scope_child (
+                knowledge BLOB,genesis BLOB,scope TEXT,profile TEXT,source_generation INTEGER,mode TEXT,
+                FOREIGN KEY(knowledge,genesis,scope,profile,source_generation,mode)
+                REFERENCES replication_public_scopes(knowledge,genesis,scope,profile,source_generation,mode)
+             )",
+            "DROP TABLE replication_schedule_attempts",
             "DROP VIEW quarantine_blob_usage",
             "DROP VIEW stored_record_sizes;
              CREATE VIEW stored_record_sizes AS
@@ -5450,6 +5472,8 @@ mod tests {
             ("auto_publication_changes", "generation"),
             ("revision_first_receipts", "record_id"),
             ("publication_changes", "generation"),
+            ("replication_sources", "generation"),
+            ("replication_public_sources", "source_generation"),
         ] {
             add_unknown(parent, column);
             assert!(matches!(
@@ -5482,6 +5506,8 @@ mod tests {
             ("auto_publication_changes", "generation"),
             ("revision_first_receipts", "record_id"),
             ("publication_changes", "generation"),
+            ("replication_sources", "generation"),
+            ("replication_public_sources", "source_generation"),
         ] {
             verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
             verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
