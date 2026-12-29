@@ -1152,6 +1152,21 @@ fn detached_candidate_definition() -> Result<String> {
         ))
 }
 
+// 比較用の空DBにだけ、初回58で導入済みとなる保全・待機表を作る。
+// 同期元への正当な外部キー参照を通常DDLと同じ基準で抽出できるようにする。
+pub(in crate::storage) fn prepare_relist_reference_history_schema(
+    tx: &Transaction<'_>,
+) -> Result<()> {
+    let (_, evidence) = RELIST_STAGING_SCHEMA
+        .split_once(';')
+        .ok_or(StorageError::Corrupt)?;
+    tx.execute_batch(&detached_candidate_definition()?)?;
+    tx.execute_batch(evidence)?;
+    tx.execute_batch(RELIST_RESOLUTION_SCHEMA)?;
+    tx.execute_batch(RELIST_REVIEW_CLOCK_SCHEMA)?;
+    Ok(())
+}
+
 fn check_relist_table_definitions(
     conn: &Connection,
     existing_tables: usize,
