@@ -505,6 +505,14 @@ fn check_reopened_ordinary_review(
                 checked_hold_generations(conn, backup.deadline)?;
                 check_initial_relist_records(conn, Limits::default(), backup.deadline)?;
                 check_reviewed_record_rows(conn, &original, rebuilt, backup.deadline)?;
+                if rebuilt {
+                    check_rebuilt_evidence_set(
+                        conn,
+                        &original,
+                        &backup.inventory,
+                        backup.deadline,
+                    )?;
+                }
                 check_ordinary_review_identity(
                     conn,
                     &original,
@@ -1401,6 +1409,72 @@ fn check_reviewed_record_rows(
                 }
             }
             Ok(())
+        })
+    })
+}
+
+// 全体再評価は通常保存Recordだけを対象とし、真正な現存Blobとの長さ矛盾を
+// 全件保存する。旧根拠の全列照合とは別に、元の署名済みbytesと照合済みBlob集合
+// から期待根拠を再導出する。評価表や保存済み根拠を期待値に使わない。
+fn check_rebuilt_evidence_set(
+    conn: &Connection,
+    original: &Connection,
+    inventory: &[BackupBlob],
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            let mut inputs = original.prepare("SELECT id,length(bytes) FROM records ORDER BY id")?;
+            let mut rows = inputs.query([])?;
+            let mut evidence = conn.prepare(
+                "SELECT record_id,blob_id,actual_length FROM known_invalid ORDER BY record_id",
+            )?;
+            let mut actual = evidence.query([])?;
+            while let Some(row) = rows.next()? {
+                check_time(deadline)?;
+                records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+                let id: [u8; 32] = row.get(0)?;
+                let size: i64 = row.get(1)?;
+                if size <= 0 || size > crate::cbor::MAX_RECORD as i64 {
+                    return Err(StorageError::Corrupt);
+                }
+                bytes = bytes
+                    .checked_sub(size as u64)
+                    .ok_or(StorageError::BudgetExceeded)?;
+                let record = RecordStore::checked_stored_record(original, &id)?;
+                let payload = record.payload().map_err(|_| StorageError::Corrupt)?;
+                let Some((blob, declared)) = payload else {
+                    continue;
+                };
+                let blob_id = Id {
+                    kind: Kind::Blob,
+                    bytes: blob,
+                };
+                let Some(present) = find_blob(inventory, blob_id) else {
+                    continue;
+                };
+                if present.byte_length == declared {
+                    continue;
+                }
+                let saved = actual.next()?.ok_or(StorageError::Corrupt)?;
+                if saved.get::<_, [u8; 32]>(0)? != id
+                    || saved.get::<_, [u8; 32]>(1)? != blob
+                    || saved.get::<_, u64>(2)? != present.byte_length
+                {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+            if actual.next()?.is_some() {
+                return Err(StorageError::Corrupt);
+            }
+            check_time(deadline)
         })
     })
 }
@@ -6371,7 +6445,7 @@ mod tests {
 
     #[test]
     fn ordinary_restore_rechecks_record_evidence_without_repair() {
-        use crate::storage::evaluation::tests::{bytes, rev};
+        use crate::storage::evaluation::tests::{bytes, key, rev, set};
 
         let temp = Temp::new();
         let mut writer = temp.store().begin().unwrap();
@@ -6383,7 +6457,18 @@ mod tests {
         let bad = rev(&[], 15, "old evidence");
         let new_bad = rev(&[], 16, "unevaluated evidence");
         let admitted = rev(&[], 14, "admitted quarantine");
-        let pending = rev(&[], 14, "pending quarantine");
+        let pending = rev(&[], 17, "quarantine length mismatch");
+        let mut missing_body = rev(&[], 18, "missing payload").body().clone();
+        let crate::cbor::Value::Map(fields) = &mut missing_body else {
+            panic!("map");
+        };
+        let payload = &mut fields.iter_mut().find(|(k, _)| k == "payload").unwrap().1;
+        set(
+            payload,
+            "blob_id",
+            crate::cbor::Value::Bytes(crate::id::blob_id(b"not held").bytes.to_vec()),
+        );
+        let missing = LocalRecord::sign(missing_body, &key()).unwrap();
         writer.insert(&genesis).unwrap();
         writer
             .save_pin(knowledge, Some(genesis.id()), "fixture pin")
@@ -6409,6 +6494,7 @@ mod tests {
         writer.revalidate(EvaluationLimits::default()).unwrap();
         // 復元後の全体再評価で初めて根拠が確定する署名済みRecord。
         writer.insert(&new_bad).unwrap();
+        writer.insert(&missing).unwrap();
         writer.finish().unwrap();
         let source = temp.root.join("backup");
         RecordStore::begin_stopped_backup(
@@ -6455,8 +6541,23 @@ mod tests {
                     "DROP TRIGGER evidence_no_update;
                      UPDATE known_invalid SET generation=(SELECT generation FROM evaluation_state)",
                 ),
+                (
+                    "new-evidence-missing",
+                    "DROP TRIGGER evidence_no_delete;
+                     DELETE FROM known_invalid WHERE generation=(SELECT generation FROM evaluation_state)",
+                ),
+                (
+                    "extra-evidence",
+                    "INSERT INTO known_invalid
+                     SELECT a.record_id,k.reason,k.blob_id,k.actual_length,k.rules,k.generation,k.at
+                     FROM quarantine_admissions a CROSS JOIN known_invalid k LIMIT 1",
+                ),
             ] {
-                if name == "old-evidence-reclassified" && !rebuilt {
+                let needs_rebuild = matches!(
+                    name,
+                    "old-evidence-reclassified" | "new-evidence-missing" | "extra-evidence"
+                );
+                if needs_rebuild && !rebuilt {
                     continue;
                 }
                 let destination = temp.root.join(format!("record-restore-{rebuilt}-{name}"));
@@ -6475,7 +6576,7 @@ mod tests {
                         .unwrap()
                 };
                 let conn = Connection::open(destination.join(DB)).unwrap();
-                assert_eq!(table_count(&conn, "records"), 4);
+                assert_eq!(table_count(&conn, "records"), 5);
                 assert_eq!(table_count(&conn, "quarantine_records"), 2);
                 assert_eq!(table_count(&conn, "quarantine_admissions"), 1);
                 let expected_evidence = if rebuilt { 2 } else { 1 };
@@ -6496,9 +6597,31 @@ mod tests {
                         .exists([])
                         .unwrap()
                 );
+                if name == "new-evidence-missing" {
+                    let source_conn = open_readonly_database(&source);
+                    // 旧根拠の全行照合と局所検査は通るが、期待集合は欠けている。
+                    let deadline = Instant::now() + TIMEOUT;
+                    check_reviewed_record_rows(&conn, &source_conn, true, deadline).unwrap();
+                    source_conn.close().unwrap();
+                }
                 conn.close().unwrap();
                 let damaged = stdfs::read(destination.join(DB)).unwrap();
                 let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
+                if name == "extra-evidence" {
+                    let original = verify::open_database(&verified.database).unwrap();
+                    let restored = open_staging_database_for_check(&destination);
+                    assert!(matches!(
+                        check_rebuilt_evidence_set(
+                            &restored,
+                            &original,
+                            &verified.inventory,
+                            verified.deadline
+                        ),
+                        Err(StorageError::Corrupt)
+                    ));
+                    restored.close().unwrap();
+                    original.close().unwrap();
+                }
                 let target = directory(&destination).unwrap();
                 fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
                 assert!(
