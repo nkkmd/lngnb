@@ -517,6 +517,9 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
     prepare_initial_schema(&tx)?;
     source_listing::prepare_relist_reference_schema(&tx)?;
     tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
+    // 通常初期化時ではなく、復元で再設定した不変triggerの保存定義を比較する。
+    tx.execute_batch("DROP TRIGGER disclosure_history_no_delete;")?;
+    tx.execute_batch(disclosures::RESTORED_HISTORY_DELETE_TRIGGER)?;
     // 監査継承表は存在する場合だけ正当なDDLを比較基準に加える。
     // 欠損した一部のobjectを「表なし」とみなさない。
     if publication_history::check_layout(conn)? {
@@ -5401,6 +5404,10 @@ mod tests {
             r#"CREATE VIEW extra_audit_view AS SELECT * FROM "HISTORY""#,
             "CREATE TABLE extra_state_child (id INTEGER REFERENCES storage_state(singleton))",
             r#"CREATE TABLE extra_audit_child (id INTEGER REFERENCES "HISTORY"(generation))"#,
+            "DROP TRIGGER disclosure_history_no_delete",
+            "DROP TRIGGER disclosure_history_no_delete;
+             CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
+             BEGIN SELECT 1; END",
             "DROP VIEW quarantine_blob_usage",
             "DROP VIEW stored_record_sizes;
              CREATE VIEW stored_record_sizes AS
@@ -5453,6 +5460,14 @@ mod tests {
         source_listing::prepare_relist_reference_schema(&tx).unwrap();
         tx.execute_batch(disclosures::ARCHIVE_SCHEMA).unwrap();
         let check = || check_initial_relist_storage_layout(&tx, Instant::now() + TIMEOUT);
+        // 通常初期化時と従来の実復元後では、同じ不変triggerでも保存DDLの空白が異なる。
+        assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+        tx.execute_batch(
+            "DROP TRIGGER disclosure_history_no_delete;
+        CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
+        BEGIN SELECT RAISE(ABORT,'immutable_disclosure_history'); END;",
+        )
+        .unwrap();
         check().unwrap();
         for definition in publication_history::INHERITANCE_SCHEMA {
             tx.execute_batch(definition).unwrap();
