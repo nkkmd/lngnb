@@ -506,7 +506,7 @@ fn check_reopened_ordinary_review(
                 check_initial_relist_records(conn, Limits::default(), backup.deadline)?;
                 check_reviewed_record_rows(conn, &original, rebuilt, backup.deadline)?;
                 if rebuilt {
-                    check_rebuilt_evidence_set(
+                    check_rebuilt_record_inputs(
                         conn,
                         &original,
                         &backup.inventory,
@@ -1559,10 +1559,10 @@ fn check_reviewed_record_rows(
     })
 }
 
-// 全体再評価は通常保存Recordだけを対象とし、真正な現存Blobとの長さ矛盾を
-// 全件保存する。旧根拠の全列照合とは別に、元の署名済みbytesと照合済みBlob集合
-// から期待根拠を再導出する。評価表や保存済み根拠を期待値に使わない。
-fn check_rebuilt_evidence_set(
+// 元の署名済み通常Recordから親参照・本文宣言を再導出する。
+// 真正な現存Blobとの長さ矛盾も同じ走査で照合する。旧根拠の全列照合とは別で、
+// 評価表・親依存台帳・保存済み根拠を期待値に使わない。
+fn check_rebuilt_record_inputs(
     conn: &Connection,
     original: &Connection,
     inventory: &[BackupBlob],
@@ -1577,6 +1577,7 @@ fn check_rebuilt_evidence_set(
         sql_inspection::run(original, budget, || {
             let mut records = limits.scan_records;
             let mut bytes = limits.scan_bytes;
+            let mut edges = EvaluationLimits::default().edges;
             let mut inputs =
                 original.prepare("SELECT id,length(bytes) FROM records ORDER BY id")?;
             let mut rows = inputs.query([])?;
@@ -1584,6 +1585,13 @@ fn check_rebuilt_evidence_set(
                 "SELECT record_id,blob_id,actual_length FROM known_invalid ORDER BY record_id",
             )?;
             let mut actual = evidence.query([])?;
+            let mut parent_edges =
+                conn.prepare("SELECT child,parent FROM parent_edges ORDER BY child,parent")?;
+            let mut parents = parent_edges.query([])?;
+            let mut projections = conn.prepare(
+                "SELECT record_id,payload_blob,declared_length FROM evaluations ORDER BY record_id",
+            )?;
+            let mut payloads = projections.query([])?;
             while let Some(row) = rows.next()? {
                 check_time(deadline)?;
                 records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
@@ -1596,7 +1604,24 @@ fn check_rebuilt_evidence_set(
                     .checked_sub(size as u64)
                     .ok_or(StorageError::BudgetExceeded)?;
                 let record = RecordStore::checked_stored_record(original, &id)?;
+                for parent in record.parents().map_err(|_| StorageError::Corrupt)? {
+                    check_time(deadline)?;
+                    edges = edges.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+                    let saved = parents.next()?.ok_or(StorageError::Corrupt)?;
+                    let saved_child: [u8; 32] = saved.get(0)?;
+                    let saved_parent: [u8; 32] = saved.get(1)?;
+                    if (saved_child, saved_parent) != (id, parent) {
+                        return Err(StorageError::Corrupt);
+                    }
+                }
                 let payload = record.payload().map_err(|_| StorageError::Corrupt)?;
+                let saved = payloads.next()?.ok_or(StorageError::Corrupt)?;
+                if saved.get::<_, [u8; 32]>(0)? != id
+                    || saved.get::<_, Option<[u8; 32]>>(1)? != payload.map(|(blob, _)| blob)
+                    || saved.get::<_, Option<u64>>(2)? != payload.map(|(_, length)| length)
+                {
+                    return Err(StorageError::Corrupt);
+                }
                 let Some((blob, declared)) = payload else {
                     continue;
                 };
@@ -1618,7 +1643,10 @@ fn check_rebuilt_evidence_set(
                     return Err(StorageError::Corrupt);
                 }
             }
-            if actual.next()?.is_some() {
+            let extra_evidence = actual.next()?.is_some();
+            let extra_parent = parents.next()?.is_some();
+            let extra_payload = payloads.next()?.is_some();
+            if extra_evidence || extra_parent || extra_payload {
                 return Err(StorageError::Corrupt);
             }
             check_time(deadline)
@@ -6885,7 +6913,7 @@ mod tests {
                     let original = verify::open_database(&verified.database).unwrap();
                     let restored = open_staging_database_for_check(&destination);
                     assert!(matches!(
-                        check_rebuilt_evidence_set(
+                        check_rebuilt_record_inputs(
                             &restored,
                             &original,
                             &verified.inventory,
@@ -6915,6 +6943,127 @@ mod tests {
                 assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
                 assert!(!destination.join("lock").exists());
             }
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_signed_evaluation_inputs_without_repair() {
+        use crate::storage::evaluation::tests::rev;
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = crate::storage::tests::fixture();
+        let parent = rev(&[], 14, "parent");
+        let absent = rev(&[], 14, "absent parent");
+        let quarantine = rev(&[parent.id()], 14, "quarantine parent");
+        let child = rev(&[parent.id(), absent.id(), quarantine.id()], 14, "child");
+        writer.insert(&genesis).unwrap();
+        writer.insert(&parent).unwrap();
+        writer.insert(&child).unwrap();
+        writer.receive_record(&quarantine).unwrap();
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let original = stdfs::read(source.join(DB)).unwrap();
+
+        for (name, damage) in [
+            ("missing-edge", "DELETE FROM parent_edges"),
+            (
+                "extra-edge",
+                "INSERT INTO parent_edges SELECT parent,child FROM parent_edges
+                 WHERE parent IN (SELECT id FROM records) LIMIT 1",
+            ),
+            (
+                "changed-edge",
+                "UPDATE parent_edges SET parent=zeroblob(32)
+                 WHERE parent=(SELECT min(parent) FROM parent_edges)",
+            ),
+            (
+                "changed-length",
+                "UPDATE evaluations SET declared_length=declared_length+1
+                 WHERE payload_blob IS NOT NULL",
+            ),
+            (
+                "changed-blob",
+                "UPDATE evaluations SET payload_blob=zeroblob(32)
+                 WHERE payload_blob IS NOT NULL",
+            ),
+            (
+                "missing-payload",
+                "UPDATE evaluations SET payload_blob=NULL,declared_length=NULL
+                 WHERE payload_blob IS NOT NULL",
+            ),
+            (
+                "extra-payload",
+                "UPDATE evaluations SET payload_blob=zeroblob(32),declared_length=0
+                 WHERE payload_blob IS NULL",
+            ),
+        ] {
+            let destination = temp.root.join(format!("signed-inputs-{name}"));
+            let report = rebuild_backup_restore_for_review(
+                &source,
+                &destination,
+                0,
+                MAX_BYTES,
+                TIMEOUT,
+                EvaluationLimits::default(),
+            )
+            .unwrap();
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_eq!(table_count(&conn, "records"), 3);
+            assert_eq!(table_count(&conn, "quarantine_records"), 1);
+            assert_eq!(table_count(&conn, "parent_edges"), 3);
+            for signed_parent in [parent.id(), absent.id(), quarantine.id()] {
+                assert!(
+                    conn.prepare("SELECT 1 FROM parent_edges WHERE child=?1 AND parent=?2")
+                        .unwrap()
+                        .exists([child.id().bytes, signed_parent.bytes])
+                        .unwrap()
+                );
+            }
+            conn.execute_batch(damage).unwrap();
+            assert!(conn.changes() > 0, "{name}");
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(
+                matches!(
+                    check_reopened_ordinary_review(
+                        &target,
+                        &destination,
+                        &verified,
+                        true,
+                        (report.namespace, report.generation)
+                    ),
+                    Err(StorageError::Corrupt)
+                ),
+                "{name}"
+            );
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
     }
