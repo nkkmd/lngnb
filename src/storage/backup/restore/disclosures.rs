@@ -520,6 +520,9 @@ pub(super) fn check_ordinary_reviewed(
             check_reviewed_local(conn, rebuilt, deadline)?;
             if rebuilt {
                 check_rebuilt_search_index(conn, original, deadline)?;
+                crate::storage::publication::check_restored_citation_inputs(
+                    conn, original, limits, deadline, false,
+                )?;
             }
             let definition = |db: &Connection, table: &str| -> Result<Option<String>> {
                 Ok(db

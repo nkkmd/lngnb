@@ -6,6 +6,7 @@ mod catalog;
 mod citation_index;
 pub(crate) use citation_index::CitationQuery;
 pub(super) use citation_index::CitationSnapshot;
+pub(in crate::storage) use citation_index::check_restored_citation_inputs;
 pub use citation_index::{CitationDirection, CitationIndexResult, PublicCitation};
 
 const CURRENT_CANDIDATE_STATES: &str = "SELECT h.record_id,r.visible_payload,r.visible_reason,

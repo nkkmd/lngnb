@@ -91,6 +91,98 @@ impl RecordWriter {
     }
 }
 
+// 一時索引の全行を署名済み通常公開Revisionから再導出する。
+// 確定後の再openでは一時索引自体は存在しないため、同じ入力・容量予算を
+// 元DBから再検査するだけとし、query_onlyを解除せず一時表も作らない。
+// 呼出側の読取りtransactionとSQL検査予算内で実行する。
+pub(in crate::storage) fn check_restored_citation_inputs(
+    conn: &Connection,
+    original: &Connection,
+    limits: Limits,
+    deadline: Instant,
+    verify_cache: bool,
+) -> Result<()> {
+    let mut input_left = limits.scan_bytes;
+    let mut cache_left = limits.scan_bytes;
+    let mut sources = 0u64;
+    let mut edge_count = 0u64;
+    let mut candidates = conn.prepare(
+        "SELECT knowledge_id,genesis,record_id FROM disclosure_records
+         WHERE visible_scope=X'' AND record_id<>genesis ORDER BY record_id",
+    )?;
+    let mut rows = candidates.query([])?;
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline || sources >= limits.scan_records {
+            return Err(StorageError::BudgetExceeded);
+        }
+        let candidate =
+            fixed_ids(row.get(0)?, row.get(1)?, row.get(2)?).ok_or(StorageError::Corrupt)?;
+        let (knowledge, genesis, revision) = candidate.ids();
+        let record = RecordStore::read_record_with_byte_budget(original, revision, input_left)?
+            .ok_or(StorageError::Corrupt)?;
+        input_left -= record.bytes().len() as u64;
+        if record.kind() != RecordKind::Revision
+            || record.identity().knowledge != knowledge.bytes
+            || record.genesis().map_err(|_| StorageError::Corrupt)? != genesis.bytes
+        {
+            return Err(StorageError::Corrupt);
+        }
+        let edges = revision_citations(&record).unwrap_or_default();
+        let charge = 128 + 768 * edges.len() as u64;
+        cache_left = cache_left
+            .checked_sub(charge)
+            .ok_or(StorageError::BudgetExceeded)?;
+        sources += 1;
+        edge_count += edges.len() as u64;
+        if verify_cache {
+            let actual: Option<u64> = conn
+                .query_row(
+                    "SELECT charge FROM temp.citation_sources WHERE revision=?1",
+                    [revision.bytes],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if actual != Some(charge) {
+                return Err(StorageError::Corrupt);
+            }
+            let mut stmt = conn.prepare_cached(
+                "SELECT knowledge,genesis,revision,intent FROM temp.citation_edges
+                 WHERE source=?1 ORDER BY knowledge,genesis,revision",
+            )?;
+            let mut actual = stmt.query([revision.bytes])?;
+            for edge in edges {
+                let (k, g, v) = edge.target.ids();
+                let row = actual.next()?.ok_or(StorageError::Corrupt)?;
+                if row.get::<_, [u8; 32]>(0)? != k.bytes
+                    || row.get::<_, [u8; 32]>(1)? != g.bytes
+                    || row.get::<_, [u8; 32]>(2)? != v.bytes
+                    || row.get::<_, Option<String>>(3)? != edge.intent
+                {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+            if actual.next()?.is_some() {
+                return Err(StorageError::Corrupt);
+            }
+        }
+    }
+    if verify_cache {
+        let count: (u64, u64) = conn.query_row(
+            "SELECT (SELECT count(*) FROM temp.citation_sources),
+                    (SELECT count(*) FROM temp.citation_edges)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if count != (sources, edge_count) {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(StorageError::BudgetExceeded);
+    }
+    Ok(())
+}
+
 impl RecordStore {
     /// 復元先の索引を一時領域に組み立て、全通常公開Revisionを処理できたことを照合する。
     pub(in crate::storage) fn check_restored_citation_index(
@@ -121,7 +213,12 @@ impl RecordStore {
         if !complete {
             return Err(StorageError::BudgetExceeded);
         }
-        Ok(())
+        let inspection_deadline = started
+            .checked_add(budget.elapsed)
+            .ok_or(StorageError::BudgetExceeded)?;
+        sql_inspection::run(tx, budget.within(started, budget.elapsed), || {
+            check_restored_citation_inputs(tx, tx, self.limits, inspection_deadline, true)
+        })
     }
 
     fn citation_target(
@@ -572,6 +669,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(eligible, 2);
+        store.conn.pragma_update(None, "query_only", true).unwrap();
+        let source_bytes = std::fs::read(backup.join(DB)).unwrap();
+        let original = Connection::open_with_flags(
+            backup.join(DB),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let tx = store.conn.unchecked_transaction().unwrap();
+        check_restored_citation_inputs(
+            &tx,
+            &original,
+            Limits::default(),
+            Instant::now() + time,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !tx.prepare("SELECT 1 FROM temp.sqlite_schema WHERE name LIKE 'citation_%'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        tx.rollback().unwrap();
+        original.close().unwrap();
+        assert_eq!(std::fs::read(backup.join(DB)).unwrap(), source_bytes);
+        store.conn.pragma_update(None, "query_only", false).unwrap();
         let tx = store.conn.unchecked_transaction().unwrap();
         let actual = store
             .incoming_citations(
@@ -598,6 +721,77 @@ mod tests {
                 .permission,
             PublicationPermission::None
         );
+    }
+
+    #[test]
+    fn restored_citation_cache_rejects_changed_sources_and_edges() {
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let [a, b, c] = [genesis(0x10), genesis(0x20), genesis(0x30)];
+        let target = revision(&a, &[], "target", &[]);
+        let absent = revision(&a, &[], "absent target", &[]);
+        let citing = revision(&b, &[], "citing", &[reference(&target), reference(&absent)]);
+        let untrusted = revision(&c, &[], "untrusted", &[reference(&target)]);
+        for record in [&a, &b, &c, &target, &citing, &untrusted] {
+            writer.insert(record).unwrap();
+        }
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        for record in [&target, &citing] {
+            let (knowledge, genesis, _) = reference(record).ids();
+            writer
+                .save_pin(knowledge, Some(genesis), "fixture pin")
+                .unwrap();
+            published(&mut writer, record, ManualPublicationChange::ApprovePublic);
+        }
+        published(
+            &mut writer,
+            &untrusted,
+            ManualPublicationChange::ApproveUntrusted,
+        );
+        let tx = writer.store.conn.unchecked_transaction().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        writer
+            .store
+            .check_restored_citation_index(&tx, deadline)
+            .unwrap();
+        let check = || check_restored_citation_inputs(&tx, &tx, Limits::default(), deadline, true);
+        let count: (u64, u64) = tx
+            .query_row(
+                "SELECT (SELECT count(*) FROM temp.citation_sources),
+                        (SELECT count(*) FROM temp.citation_edges)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, (2, 2));
+        for damage in [
+            "DELETE FROM temp.citation_sources WHERE charge>128",
+            "UPDATE temp.citation_sources SET charge=charge+1 WHERE charge>128",
+            "DELETE FROM temp.citation_edges",
+            "UPDATE temp.citation_edges SET intent='changed'",
+            "UPDATE temp.citation_edges SET knowledge=zeroblob(32)",
+            "INSERT INTO temp.citation_sources
+             SELECT record_id,128 FROM disclosure_records WHERE length(visible_scope)=32",
+            "INSERT INTO temp.citation_edges
+             SELECT source,knowledge,genesis,zeroblob(32),intent FROM temp.citation_edges LIMIT 1",
+        ] {
+            tx.execute_batch("SAVEPOINT damaged_citation").unwrap();
+            tx.execute_batch(damage).unwrap();
+            assert!(tx.changes() > 0, "{damage}");
+            assert!(matches!(check(), Err(StorageError::Corrupt)), "{damage}");
+            tx.execute_batch("ROLLBACK TO damaged_citation; RELEASE damaged_citation")
+                .unwrap();
+            check().unwrap();
+        }
+        let limited = Limits {
+            scan_records: 1,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            check_restored_citation_inputs(&tx, &tx, limited, deadline, false),
+            Err(StorageError::BudgetExceeded)
+        ));
+        tx.rollback().unwrap();
     }
 
     #[test]
