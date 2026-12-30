@@ -14763,7 +14763,13 @@ mod tests {
             PublicationPermission::Public
         );
         writer
-            .save_auto_publication_rule(crate::record::PROFILE, knowledge, genesis, false, "disable")
+            .save_auto_publication_rule(
+                crate::record::PROFILE,
+                knowledge,
+                genesis,
+                false,
+                "disable",
+            )
             .unwrap();
         writer
             .save_manual_publication_change(
