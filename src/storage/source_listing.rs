@@ -53,6 +53,25 @@ pub use schedule::{
 pub(super) use validation_coverage::VALIDATION_COVERAGE_SCHEMA;
 pub use validation_coverage::ValidationCoverageProgress;
 
+// 対象の通常版で導入済みのDDLだけで比較用DBを作る。
+pub(super) fn prepare_ordinary_reference_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    if !(PRE_REGISTRY_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION).contains(&version) {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    prepare_initial_schema_at(tx, version)?;
+    if version >= PUBLIC_RECORD_SCHEMA_VERSION {
+        public_observation::prepare_record_schema(tx, SCHEMA_VERSION)?;
+    } else if version >= PUBLIC_PAYLOAD_SCHEMA_VERSION {
+        tx.execute_batch(public_observation::LARGE_PUBLIC_PAYLOAD_SCHEMA)?;
+    }
+    if version >= SOURCE_SCHEDULE_SCHEMA_VERSION {
+        schedule::prepare_schedule_schema(tx, PUBLIC_RECORD_SCHEMA_VERSION)?;
+    }
+    schedule::prepare_attempt_reference_schema(tx, version)
+}
+
+pub(super) use restore::prepare_staging_reference_schema;
+
 // 初回58の比較基準用memory DBに、通常初期化DDLから57までの
 // 同じschema移行と復元保全表DDLを適用する。実データの移行や通常利用の許可ではない。
 pub(super) fn prepare_relist_reference_schema(tx: &Transaction<'_>) -> Result<()> {

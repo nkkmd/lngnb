@@ -1016,17 +1016,46 @@ pub use source_registry::{SourceName, SourceRegistration};
 // 通常初期化と復元の隔離memory DBで同じ初期schemaのDDLを使う。
 // namespace、起動印、監査行、形式印の設定は呼出側で行う。
 fn prepare_initial_schema(tx: &Transaction<'_>) -> Result<()> {
+    prepare_initial_schema_at(tx, SCHEMA_VERSION)
+}
+
+// 旧版の比較用memory DBでも、初期schemaまでの同一DDLを順に使う。
+fn prepare_initial_schema_at(tx: &Transaction<'_>, version: i64) -> Result<()> {
     tx.execute_batch(SCHEMA)?;
-    tx.execute_batch(source_registry::SCHEMA)?;
-    tx.execute_batch(source_listing::SCHEMA)?;
-    tx.execute_batch(source_listing::PROGRESS_SCHEMA)?;
-    tx.execute_batch(source_listing::RETRY_SCHEMA)?;
-    tx.execute_batch(source_listing::PARENT_SCHEMA)?;
-    tx.execute_batch(source_listing::OBSERVATION_SCHEMA)?;
-    tx.execute_batch(source_listing::RECORD_COVERAGE_SCHEMA)?;
-    tx.execute_batch(source_listing::PAYLOAD_COVERAGE_SCHEMA)?;
-    tx.execute_batch(source_listing::VALIDATION_COVERAGE_SCHEMA)?;
-    tx.execute_batch(source_listing::PUBLIC_OBSERVATION_SCHEMA)?;
+    for (since, schema) in [
+        (REGISTRY_SCHEMA_VERSION, source_registry::SCHEMA),
+        (COMPLETE_LISTING_SCHEMA_VERSION, source_listing::SCHEMA),
+        (
+            LISTING_PROGRESS_SCHEMA_VERSION,
+            source_listing::PROGRESS_SCHEMA,
+        ),
+        (RECORD_RETRY_SCHEMA_VERSION, source_listing::RETRY_SCHEMA),
+        (
+            PARENT_FRONTIER_SCHEMA_VERSION,
+            source_listing::PARENT_SCHEMA,
+        ),
+        (
+            LISTING_OBSERVATION_SCHEMA_VERSION,
+            source_listing::OBSERVATION_SCHEMA,
+        ),
+        (
+            RECORD_COVERAGE_SCHEMA_VERSION,
+            source_listing::RECORD_COVERAGE_SCHEMA,
+        ),
+        (
+            PAYLOAD_COVERAGE_SCHEMA_VERSION,
+            source_listing::PAYLOAD_COVERAGE_SCHEMA,
+        ),
+        (
+            VALIDATION_COVERAGE_SCHEMA_VERSION,
+            source_listing::VALIDATION_COVERAGE_SCHEMA,
+        ),
+        (SCHEMA_VERSION, source_listing::PUBLIC_OBSERVATION_SCHEMA),
+    ] {
+        if version >= since {
+            tx.execute_batch(schema)?;
+        }
+    }
     Ok(())
 }
 
