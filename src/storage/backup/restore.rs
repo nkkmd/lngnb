@@ -92,6 +92,7 @@ fn prepare_review(
         |bytes| check_capacity(&target, Limits::default(), bytes),
         |tx| {
             check_restore_submission_token_layout(tx, deadline)?;
+            check_ordinary_admin_config(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
         |tx, prepared| {
@@ -100,6 +101,7 @@ fn prepare_review(
             if prepared {
                 revoke_restored_submission_tokens(tx, deadline)?;
                 check_reviewed_submission_rows(tx, &original, deadline)?;
+                check_ordinary_admin_config(tx, &original, deadline)?;
                 check_reviewed_blob_ledger_rows(tx, &original, deadline)?;
                 check_reviewed_blob_hold_rows(tx, &original, deadline)?;
                 check_reviewed_record_evidence_rows(tx, &original, deadline)?;
@@ -499,6 +501,7 @@ fn check_reopened_ordinary_review(
                 recheck_original_database(backup)?;
                 check_restore_submission_token_layout(conn, backup.deadline)?;
                 check_reviewed_submission_rows(conn, &original, backup.deadline)?;
+                check_ordinary_admin_config(conn, &original, backup.deadline)?;
                 // 再評価で生成される根拠や派生台帳と、変更しないBlob台帳を区別する。
                 check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
                 check_reviewed_blob_hold_rows(conn, &original, backup.deadline)?;
@@ -1819,6 +1822,32 @@ fn check_reviewed_admin_config(
             compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)
         })
     })
+}
+
+// 通常復元では旧schemaにも共通の管理受理設定DDLだけを要求する。
+// 初回58の保全専用表は比較基準に含めない。
+fn check_ordinary_admin_config(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    check_time(deadline)?;
+    let mut reference = Connection::open_in_memory()?;
+    let tx = reference.transaction()?;
+    prepare_initial_schema(&tx)?;
+    tx.commit()?;
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        check_restore_storage_objects(
+            conn,
+            &reference,
+            "VALUES ('admin_config'),('history_admin_config')",
+            deadline,
+        )
+    })?;
+    check_reviewed_admin_config(conn, original, deadline)
 }
 
 // 現行pinだけでなく、採用・変更・解除の連続性を検査する。
@@ -13848,6 +13877,134 @@ mod tests {
                 .is_err()
         );
         assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_admin_config_without_repair() {
+        let temp = Temp::new();
+        let (source, expected, _) = backup_with_admin_config(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+
+        for (name, rebuilt, damage, structural) in [
+            (
+                "value",
+                false,
+                "UPDATE admin_config SET max_new_records=101",
+                false,
+            ),
+            ("missing", true, "DELETE FROM admin_config", false),
+            (
+                "consistent-value",
+                true,
+                "UPDATE admin_config SET max_new_records=101;
+                 UPDATE history SET reason='admin_config_v1:5000,101,500,1'
+                 WHERE generation=(SELECT generation FROM admin_config)",
+                false,
+            ),
+            (
+                "changed-index",
+                true,
+                "DROP INDEX history_admin_config;
+                 CREATE INDEX history_admin_config ON history(generation)",
+                true,
+            ),
+            (
+                "unknown-trigger",
+                false,
+                "CREATE TRIGGER unknown_config AFTER UPDATE ON storage_state
+                 BEGIN UPDATE admin_config SET max_new_records=101; END",
+                true,
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_eq!(admin_config::load(&conn).unwrap(), Some(expected));
+            conn.execute_batch(damage).unwrap();
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let result = check_reopened_ordinary_review(
+                &target,
+                &destination,
+                &verified,
+                rebuilt,
+                (report.namespace, report.generation),
+            );
+            if structural {
+                assert!(
+                    matches!(result, Err(StorageError::UnsupportedFormat)),
+                    "{name}"
+                );
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+            }
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_admin_config_check_rolls_back_review() {
+        let temp = Temp::new();
+        let (source, _, _) = backup_with_admin_config(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("rollback");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = open_readonly_database(&source);
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let identity = stored_identity(&conn);
+        let deadline = Instant::now() + TIMEOUT;
+        assert!(matches!(
+            mark_restore_for_review_with_checks(
+                &mut conn,
+                deadline,
+                TEST_BACKUP_TIME,
+                |_| Ok(()),
+                |tx| check_ordinary_admin_config(tx, &original, deadline),
+                |tx, prepared| {
+                    assert!(prepared);
+                    tx.execute_batch(
+                        "UPDATE admin_config SET max_new_records=101;
+                         UPDATE history SET reason='admin_config_v1:5000,101,500,1'
+                         WHERE generation=(SELECT generation FROM admin_config)",
+                    )?;
+                    check_initial_admin_config(tx, deadline)?;
+                    check_ordinary_admin_config(tx, &original, deadline)
+                }
+            ),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stored_identity(&conn), identity);
+        check_ordinary_admin_config(&conn, &original, deadline).unwrap();
+        assert!(!destination.join("lock").exists());
+        conn.close().unwrap();
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
     fn backup_with_quarantine_retention(
