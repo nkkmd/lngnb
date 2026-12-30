@@ -433,6 +433,65 @@ fn check_rebuilt_heads(conn: &Connection, deadline: Instant) -> Result<()> {
     )
 }
 
+// 検索索引は容量・予算により省略可能。欠損は署名済みRecordへの
+// fallbackを妨げないが、確定済みの行に誤った不一致判定を許さない。
+fn check_rebuilt_search_index(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    use crate::record::metadata_search::{SEARCH_RULES, normalized_revision_values};
+    use crate::storage::search_index::digest;
+    use rusqlite::types::ValueRef;
+
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut statement = conn.prepare(
+        "SELECT i.record_id,i.values_json,i.digest,
+                COALESCE(r.record_id<>r.genesis AND i.visible_scope=r.visible_scope
+                 AND i.namespace=g.namespace AND i.generation=g.generation AND i.rules=?1,0)
+         FROM metadata_search_index i
+         LEFT JOIN disclosure_records r ON r.record_id=i.record_id
+         LEFT JOIN disclosure_generations g
+           ON g.knowledge_id=r.knowledge_id AND g.scope_genesis=r.visible_scope
+         ORDER BY i.record_id",
+    )?;
+    let mut rows = statement.query([SEARCH_RULES])?;
+    let mut previous = None;
+    while let Some(row) = rows.next()? {
+        check_time(deadline)?;
+        records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+        if !row.get::<_, bool>(3)? {
+            return Err(StorageError::Corrupt);
+        }
+        let id = Id {
+            kind: Kind::Record,
+            bytes: row.get(0)?,
+        };
+        if previous.is_some_and(|prior| prior >= id.bytes) {
+            return Err(StorageError::Corrupt);
+        }
+        previous = Some(id.bytes);
+        let ValueRef::Text(saved) = row.get_ref(1)? else {
+            return Err(StorageError::Corrupt);
+        };
+        bytes = bytes
+            .checked_sub(saved.len() as u64)
+            .ok_or(StorageError::BudgetExceeded)?;
+        let record = checked_record(original, id, &mut bytes)?;
+        if record.identity().kind != RecordKind::Revision {
+            return Err(StorageError::Corrupt);
+        }
+        let values = normalized_revision_values(&record).map_err(|_| StorageError::Corrupt)?;
+        let values = serde_json::to_string(&values).map_err(|_| StorageError::Corrupt)?;
+        if saved != values.as_bytes() || row.get_ref(2)? != ValueRef::Blob(&digest(id, &values)) {
+            return Err(StorageError::Corrupt);
+        }
+    }
+    check_time(deadline)
+}
+
 // 元バックアップの現系列と退役系列を合算し、更新後の退役台帳と
 // 全行・全列で独立に照合する。新系列は元の範囲だけを非開示で開始する。
 pub(super) fn check_reviewed(
@@ -459,6 +518,9 @@ pub(super) fn check_ordinary_reviewed(
         sql_inspection::run(original, budget, || {
             check_archive_layout(original, false)?;
             check_reviewed_local(conn, rebuilt, deadline)?;
+            if rebuilt {
+                check_rebuilt_search_index(conn, original, deadline)?;
+            }
             let definition = |db: &Connection, table: &str| -> Result<Option<String>> {
                 Ok(db
                     .query_row(

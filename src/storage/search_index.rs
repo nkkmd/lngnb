@@ -4,7 +4,7 @@ use crate::record::metadata_search::{MetadataQuery, SEARCH_RULES, normalized_rev
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 
-fn digest(id: Id, values: &str) -> [u8; 32] {
+pub(super) fn digest(id: Id, values: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"lngnb:metadata-search-index:1\0");
     hash.update(id.bytes);

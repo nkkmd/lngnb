@@ -7798,6 +7798,162 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_restore_rechecks_metadata_search_index_without_repair() {
+        use crate::storage::{evaluation::tests::rev, search_index::digest};
+
+        for pinned in [false, true] {
+            let temp = Temp::new();
+            let mut writer = temp.store().begin().unwrap();
+            let root = crate::storage::tests::fixture();
+            let genesis = root.id();
+            let knowledge = Id {
+                kind: Kind::Knowledge,
+                bytes: root.identity().knowledge,
+            };
+            let visible = rev(&[], 14, "Ｓtraße 資料");
+            let private = rev(&[], 14, "private");
+            for record in [&root, &visible, &private] {
+                writer.insert(record).unwrap();
+            }
+            writer.revalidate(EvaluationLimits::default()).unwrap();
+            if pinned {
+                writer
+                    .save_pin(knowledge, Some(genesis), "fixture pin")
+                    .unwrap();
+            }
+            let (approved, other) = if pinned {
+                (
+                    ManualPublicationChange::ApprovePublic,
+                    ManualPublicationChange::ApproveUntrusted,
+                )
+            } else {
+                (
+                    ManualPublicationChange::ApproveUntrusted,
+                    ManualPublicationChange::ApprovePublic,
+                )
+            };
+            for id in [genesis, visible.id()] {
+                writer
+                    .save_manual_publication_change(id, approved, "fixture")
+                    .unwrap();
+            }
+            writer
+                .save_manual_publication_change(private.id(), other, "private candidate")
+                .unwrap();
+            writer.finish().unwrap();
+            let source = temp.root.join("backup");
+            RecordStore::begin_stopped_backup(
+                &temp.data(),
+                Limits::default(),
+                &source,
+                BackupBudget {
+                    blobs: 0,
+                    bytes: MAX_BYTES,
+                    snapshot_time: TIMEOUT,
+                },
+            )
+            .unwrap()
+            .copy_all_and_complete(TIMEOUT)
+            .unwrap();
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            for (name, damage) in [
+                ("missing-cache", "DELETE FROM metadata_search_index"),
+                (
+                    "generation",
+                    "UPDATE metadata_search_index SET generation=generation+1",
+                ),
+                (
+                    "scope",
+                    "UPDATE metadata_search_index SET visible_scope=zeroblob(32)",
+                ),
+                ("rules", "UPDATE metadata_search_index SET rules='old'"),
+                ("digest", "UPDATE metadata_search_index SET digest=zeroblob(32)"),
+                ("values", "UPDATE metadata_search_index SET values_json='[]'"),
+                ("consistent-forgery", ""),
+                ("genesis-cache", ""),
+                ("private-cache", ""),
+            ] {
+                if !pinned && !matches!(name, "missing-cache" | "consistent-forgery") {
+                    continue;
+                }
+                let destination = temp.root.join(name);
+                let report = rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap();
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                assert_eq!(table_count(&conn, "metadata_search_index"), 1);
+                let values: String = conn
+                    .query_row(
+                        "SELECT values_json FROM metadata_search_index WHERE record_id=?1",
+                        [visible.id().bytes],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let values: Vec<String> = serde_json::from_str(&values).unwrap();
+                assert!(values.iter().any(|value| value == "strasse 資料"));
+                let changed = match name {
+                    "consistent-forgery" => conn
+                        .execute(
+                            "UPDATE metadata_search_index SET values_json='[]',digest=?1",
+                            [digest(visible.id(), "[]")],
+                        )
+                        .unwrap(),
+                    "genesis-cache" | "private-cache" => {
+                        let id = if name == "genesis-cache" {
+                            genesis
+                        } else {
+                            private.id()
+                        };
+                        conn.execute(
+                            "INSERT INTO metadata_search_index
+                             SELECT ?1,visible_scope,namespace,generation,rules,values_json,digest
+                             FROM metadata_search_index LIMIT 1",
+                            [id.bytes],
+                        )
+                        .unwrap()
+                    }
+                    _ => conn.execute(damage, []).unwrap(),
+                };
+                assert_eq!(changed, 1, "{name}");
+                assert!(
+                    !conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                let result = check_reopened_ordinary_review(
+                    &target,
+                    &destination,
+                    &verified,
+                    true,
+                    (report.namespace, report.generation),
+                );
+                if name == "missing-cache" {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+                }
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                assert!(!destination.join("lock").exists());
+            }
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
     fn restore_relist_record_evidence_preserves_original_rows() {
         use crate::storage::evaluation::tests::{bytes, rev};
 
