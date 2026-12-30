@@ -93,6 +93,7 @@ fn prepare_review(
         |tx| {
             check_restore_submission_token_layout(tx, deadline)?;
             check_ordinary_saved_settings(tx, &original, deadline)?;
+            check_ordinary_inheritance_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
         |tx, prepared| {
@@ -105,6 +106,9 @@ fn prepare_review(
                 check_reviewed_blob_ledger_rows(tx, &original, deadline)?;
                 check_reviewed_blob_hold_rows(tx, &original, deadline)?;
                 check_reviewed_record_evidence_rows(tx, &original, deadline)?;
+                check_reviewed_relist_inheritance(tx, &original, deadline)?;
+            } else {
+                check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
             // 分離前の準備形式では元資格の状態を変えない。
             recheck_original_database(&backup)?;
@@ -531,6 +535,7 @@ fn check_reopened_ordinary_review(
                     expected,
                     backup.deadline,
                 )?;
+                check_reviewed_ordinary_inheritance(conn, &original, backup.deadline)?;
                 recheck_original_database(backup)
             })();
             original
@@ -3470,6 +3475,15 @@ fn check_initial_relist_inheritance(
     conn: &Connection,
     deadline: Instant,
 ) -> Result<InitialRelistInheritance> {
+    check_relist_inheritance_at(conn, None, deadline)
+}
+
+// 再評価後は現在世代でなく、元DBから導出した復元世代のリンクを照合する。
+fn check_relist_inheritance_at(
+    conn: &Connection,
+    restore_generation: Option<i64>,
+    deadline: Instant,
+) -> Result<InitialRelistInheritance> {
     let now = Instant::now();
     let limits = Limits::default();
     let budget = limits
@@ -3478,11 +3492,15 @@ fn check_initial_relist_inheritance(
     let present = sql_inspection::run(conn, budget, || publication_history::check_layout(conn))?;
     let holds = checked_hold_generations(conn, deadline)?;
     sql_inspection::run(conn, budget, || {
-        let generation: i64 = conn.query_row(
+        let current: i64 = conn.query_row(
             "SELECT generation FROM storage_state WHERE singleton=1",
             [],
             |row| row.get(0),
         )?;
+        let generation = restore_generation.unwrap_or(current);
+        if generation > current {
+            return Err(StorageError::Corrupt);
+        }
         let policies = select_relist_inherited_policies(conn, holds, generation, deadline)?;
         if !present {
             if !policies.is_empty() {
@@ -3542,6 +3560,66 @@ fn check_reviewed_relist_inheritance(
     deadline: Instant,
 ) -> Result<()> {
     let local = check_initial_relist_inheritance(conn, deadline)?;
+    check_reviewed_inheritance_rows(conn, original, local, deadline)
+}
+
+fn check_reviewed_ordinary_inheritance(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let budget = Limits::default()
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    let generation = sql_inspection::run(original, budget, || {
+        let old: i64 = original.query_row(
+            "SELECT generation FROM storage_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        old.checked_add(1).ok_or(StorageError::Corrupt)
+    })?;
+    let local = check_relist_inheritance_at(conn, Some(generation), deadline)?;
+    check_reviewed_inheritance_rows(conn, original, local, deadline)
+}
+
+fn check_ordinary_inheritance_copy(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let old = publication_history::check_layout(original)?;
+            if publication_history::check_layout(conn)? != old {
+                return Err(StorageError::Corrupt);
+            }
+            if old {
+                let query = "SELECT * FROM restored_publication_history
+                             ORDER BY policy_generation,restore_generation";
+                let mut left = original.prepare(query)?;
+                let mut right = conn.prepare(query)?;
+                let mut records = limits.scan_records;
+                let mut bytes = limits.scan_bytes;
+                compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+            }
+            check_time(deadline)
+        })
+    })
+}
+
+fn check_reviewed_inheritance_rows(
+    conn: &Connection,
+    original: &Connection,
+    local: InitialRelistInheritance,
+    deadline: Instant,
+) -> Result<()> {
     let now = Instant::now();
     let limits = Limits::default();
     let budget = limits
@@ -15456,6 +15534,132 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_restore_rechecks_inheritance_without_repair() {
+        let temp = Temp::new();
+        let (source, _) = backup_with_publication(&temp, true);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        let (_, old_generation, _) = stored_identity(&original);
+        let restore_generation = old_generation + 1;
+        original.close().unwrap();
+
+        for (name, rebuilt, structural) in [
+            ("missing-link", false, false),
+            ("missing-link-rebuilt", true, false),
+            ("extra-trigger", true, true),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            if rebuilt {
+                assert!(report.generation > restore_generation);
+            } else {
+                assert_eq!(report.generation, restore_generation);
+            }
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_eq!(table_count(&conn, "restored_publication_history"), 2);
+            if structural {
+                conn.execute_batch(
+                    "CREATE TRIGGER extra_inheritance_trigger AFTER INSERT ON records
+                     BEGIN DELETE FROM restored_publication_history; END;",
+                )
+                .unwrap();
+            } else {
+                conn.execute_batch("DROP TRIGGER restored_publication_history_no_delete")
+                    .unwrap();
+                assert_eq!(
+                    conn.execute(
+                        "DELETE FROM restored_publication_history
+                         WHERE restore_generation=?1",
+                        [restore_generation],
+                    )
+                    .unwrap(),
+                    2
+                );
+                conn.execute_batch(publication_history::INHERITANCE_SCHEMA[2])
+                    .unwrap();
+            }
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            let original = open_readonly_database(&source);
+            let result =
+                check_reviewed_ordinary_inheritance(&conn, &original, Instant::now() + TIMEOUT);
+            if structural {
+                assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)));
+            }
+            original.close().unwrap();
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let result = check_reopened_ordinary_review(
+                &target,
+                &destination,
+                &verified,
+                rebuilt,
+                (report.namespace, report.generation),
+            );
+            if structural {
+                assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)));
+            }
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        let destination = temp.root.join("rollback");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = open_readonly_database(&source);
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let identity = stored_identity(&conn);
+        let deadline = Instant::now() + TIMEOUT;
+        assert!(matches!(
+            mark_restore_for_review_with_checks(
+                &mut conn,
+                deadline,
+                TEST_BACKUP_TIME,
+                |_| Ok(()),
+                |tx| check_ordinary_inheritance_copy(tx, &original, deadline),
+                |tx, prepared| {
+                    assert!(prepared);
+                    tx.execute_batch("DROP TRIGGER restored_publication_history_no_delete")?;
+                    tx.execute("DELETE FROM restored_publication_history", [])?;
+                    tx.execute_batch(publication_history::INHERITANCE_SCHEMA[2])?;
+                    check_reviewed_relist_inheritance(tx, &original, deadline)
+                }
+            ),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stored_identity(&conn), identity);
+        check_ordinary_inheritance_copy(&conn, &original, deadline).unwrap();
+        conn.close().unwrap();
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
     fn restore_relist_review_requires_no_unneeded_inheritance_table() {
         let temp = Temp::new();
         let (source, _) = completed_backup(&temp);
@@ -15509,6 +15713,21 @@ mod tests {
             Connection::open_with_flags(snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let tx = conn.transaction().unwrap();
         let deadline = Instant::now() + TIMEOUT;
+        check_ordinary_inheritance_copy(&tx, &second_original, deadline).unwrap();
+        tx.execute_batch(
+            "SAVEPOINT before_inheritance;
+             DROP TRIGGER restored_publication_history_no_delete;
+             DELETE FROM restored_publication_history",
+        )
+        .unwrap();
+        tx.execute_batch(publication_history::INHERITANCE_SCHEMA[2])
+            .unwrap();
+        assert!(matches!(
+            check_ordinary_inheritance_copy(&tx, &second_original, deadline),
+            Err(StorageError::Corrupt)
+        ));
+        tx.execute_batch("ROLLBACK TO before_inheritance; RELEASE before_inheritance")
+            .unwrap();
         let layout_changes = [
             "DROP TRIGGER restored_publication_history_no_update",
             "DROP TRIGGER restored_publication_history_no_delete",
@@ -15551,7 +15770,10 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let check = || check_reviewed_relist_inheritance(&tx, &second_original, deadline);
+        let check = || {
+            check_reviewed_relist_inheritance(&tx, &second_original, deadline)?;
+            check_reviewed_ordinary_inheritance(&tx, &second_original, deadline)
+        };
         check().unwrap();
         assert_eq!(table_count(&tx, "restored_publication_history"), 4);
         for change in layout_changes {
