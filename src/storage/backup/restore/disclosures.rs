@@ -403,6 +403,125 @@ pub(super) fn check_reviewed(
     })
 }
 
+// 再評価の入力・全判定値を独立照合した後に実行する。
+// 元の許可とpinから候補全件を導出し、現在の開示行を期待値に使わない。
+pub(super) fn check_rebuilt_projection(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    use rusqlite::types::ValueRef;
+
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            let mut source = original.prepare("SELECT id FROM records ORDER BY id")?;
+            let mut inputs = source.query([])?;
+            let mut projection = conn.prepare(
+                "SELECT record_id,knowledge_id,genesis,visible_scope,visible_payload,visible_reason
+                 FROM disclosure_records ORDER BY record_id",
+            )?;
+            let mut actual = projection.query([])?;
+            let mut evaluated = conn.prepare(
+                "SELECT validation='valid' AND NOT EXISTS(
+                     SELECT 1 FROM known_invalid k WHERE k.record_id=e.record_id),
+                     payload,CASE WHEN payload='unavailable' AND payload_reason IN
+                     ('transfer_hash_mismatch','transfer_failed','storage_corruption')
+                     THEN payload_reason END FROM evaluations e WHERE record_id=?1",
+            )?;
+            let mut pins = std::collections::BTreeMap::<[u8; 32], Option<Id>>::new();
+            while let Some(input) = inputs.next()? {
+                check_time(deadline)?;
+                records = records.checked_sub(1).ok_or(StorageError::BudgetExceeded)?;
+                let id = Id {
+                    kind: Kind::Record,
+                    bytes: input.get(0)?,
+                };
+                let permission = load_permission(original, id)?.ok_or(StorageError::Corrupt)?;
+                if load_permission(conn, id)? != Some(permission) {
+                    return Err(StorageError::Corrupt);
+                }
+                if permission.explicitly_stopped
+                    || permission.permission == PublicationPermission::None
+                {
+                    continue;
+                }
+                let record = checked_record(original, id, &mut bytes)?;
+                let knowledge = Id {
+                    kind: Kind::Knowledge,
+                    bytes: record.identity().knowledge,
+                };
+                let genesis = record.genesis().map_err(|_| StorageError::Corrupt)?;
+                let pin = match pins.get(&knowledge.bytes) {
+                    Some(pin) => *pin,
+                    None => {
+                        let pin = load_pin(original, knowledge)?;
+                        if load_pin(conn, knowledge)? != pin {
+                            return Err(StorageError::Corrupt);
+                        }
+                        if let Some(pin) = pin {
+                            check_genesis(original, pin, knowledge.bytes, &mut bytes)?;
+                        }
+                        pins.insert(knowledge.bytes, pin);
+                        pin
+                    }
+                };
+                let anchor = if pin.is_some_and(|p| p.bytes == genesis) {
+                    PublicationAnchor::Pinned
+                } else {
+                    PublicationAnchor::Untrusted
+                };
+                let (valid, payload, reason): (bool, Option<String>, Option<String>) =
+                    evaluated.query_row([id.bytes], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let class = RecordPublication::assess(
+                    permission.permission,
+                    valid.then_some(Validation::Valid),
+                    anchor,
+                    permission.explicitly_stopped,
+                    DistributionGate::Open,
+                );
+                let scope = match class {
+                    RecordPublication::Public => Some(Vec::new()),
+                    RecordPublication::UntrustedPublic => Some(genesis.to_vec()),
+                    RecordPublication::Private => None,
+                };
+                let (payload, reason) = if scope.is_some() {
+                    (payload, reason)
+                } else {
+                    (None, None)
+                };
+                let saved = actual.next()?.ok_or(StorageError::Corrupt)?;
+                let scope = scope.as_deref().map_or(ValueRef::Null, ValueRef::Blob);
+                let payload = payload
+                    .as_deref()
+                    .map_or(ValueRef::Null, |s| ValueRef::Text(s.as_bytes()));
+                let reason = reason
+                    .as_deref()
+                    .map_or(ValueRef::Null, |s| ValueRef::Text(s.as_bytes()));
+                if saved.get::<_, [u8; 32]>(0)? != id.bytes
+                    || saved.get::<_, [u8; 32]>(1)? != knowledge.bytes
+                    || saved.get::<_, [u8; 32]>(2)? != genesis
+                    || saved.get_ref(3)? != scope
+                    || saved.get_ref(4)? != payload
+                    || saved.get_ref(5)? != reason
+                {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+            if actual.next()?.is_some() {
+                return Err(StorageError::Corrupt);
+            }
+            check_time(deadline)
+        })
+    })
+}
+
 pub(super) fn check_saved_restrictions(
     conn: &Connection,
     limits: Limits,
