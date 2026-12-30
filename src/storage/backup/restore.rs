@@ -520,12 +520,7 @@ fn check_reopened_ordinary_review(
                     )?;
                     disclosures::check_rebuilt_projection(conn, &original, backup.deadline)?;
                 }
-                disclosures::check_ordinary_reviewed(
-                    conn,
-                    &original,
-                    rebuilt,
-                    backup.deadline,
-                )?;
+                disclosures::check_ordinary_reviewed(conn, &original, rebuilt, backup.deadline)?;
                 check_ordinary_review_identity(
                     conn,
                     &original,

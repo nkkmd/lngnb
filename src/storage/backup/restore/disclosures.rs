@@ -378,7 +378,13 @@ fn check_rebuilt_series(conn: &Connection, deadline: Instant) -> Result<()> {
         "SELECT namespace,generation,record_id,genesis,visible,payload,reason,rules
          FROM disclosure_history ORDER BY 1,2,3",
     )?;
-    compare_relist_rows(&mut expected, &mut actual, &mut records, &mut bytes, deadline)
+    compare_relist_rows(
+        &mut expected,
+        &mut actual,
+        &mut records,
+        &mut bytes,
+        deadline,
+    )
 }
 
 // 元バックアップの現系列と退役系列を合算し、更新後の退役台帳と
