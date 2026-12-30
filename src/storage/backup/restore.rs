@@ -7103,7 +7103,9 @@ mod tests {
         let blob = crate::id::blob_id(&body);
         writer.put_blob(blob, body.as_slice()).unwrap();
         // 現存する真正本文は過去の転送失敗より優先する。
-        writer.observe_blob_failure(blob, "transfer_failed").unwrap();
+        writer
+            .observe_blob_failure(blob, "transfer_failed")
+            .unwrap();
         writer
             .observe_blob_failure(missing, "transfer_hash_mismatch")
             .unwrap();

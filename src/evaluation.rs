@@ -434,7 +434,9 @@ pub(super) fn check_restored_evaluation(
 
     let start = Instant::now();
     let mut limits = EvaluationLimits::default();
-    limits.elapsed = limits.elapsed.min(deadline.saturating_duration_since(start));
+    limits.elapsed = limits
+        .elapsed
+        .min(deadline.saturating_duration_since(start));
     let budget = Budget { start, limits };
     let sql = Limits::default().sql_inspection;
     let sql = sql.within(start, limits.elapsed);
