@@ -95,14 +95,14 @@ fn prepare_review(
             check_ordinary_saved_settings(tx, &original, deadline)?;
             check_ordinary_inheritance_copy(tx, &original, deadline)?;
             check_ordinary_source_layout(tx, &original, false, deadline)?;
-            check_ordinary_source_settings(tx, &original, deadline)?;
+            check_ordinary_source_rows(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
         |tx, prepared| {
             check_restore_submission_token_layout(tx, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)?;
             check_ordinary_source_layout(tx, &original, !prepared, deadline)?;
-            check_ordinary_source_settings(tx, &original, deadline)?;
+            check_ordinary_source_rows(tx, &original, deadline)?;
             if prepared {
                 revoke_restored_submission_tokens(tx, deadline)?;
                 check_reviewed_submission_rows(tx, &original, deadline)?;
@@ -511,7 +511,7 @@ fn check_reopened_ordinary_review(
                 check_reviewed_submission_rows(conn, &original, backup.deadline)?;
                 check_ordinary_saved_settings(conn, &original, backup.deadline)?;
                 check_ordinary_source_layout(conn, &original, false, backup.deadline)?;
-                check_ordinary_source_settings(conn, &original, backup.deadline)?;
+                check_ordinary_source_rows(conn, &original, backup.deadline)?;
                 // 再評価で生成される根拠や派生台帳と、変更しないBlob台帳を区別する。
                 check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
                 check_reviewed_blob_hold_rows(conn, &original, backup.deadline)?;
@@ -926,7 +926,7 @@ fn check_ordinary_source_layout(
     source_listing::prepare_ordinary_reference_schema(&tx, version)?;
     tx.commit()?;
     const TARGETS: &str = "VALUES ('replication_sources'),('replication_schedules'),
-        ('replication_public_sources'),('replication_public_scopes')";
+        ('replication_public_sources'),('replication_public_scopes'),('replication_listings')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -3065,19 +3065,19 @@ fn check_reviewed_source_settings(
     original: &Connection,
     deadline: Instant,
 ) -> Result<()> {
-    check_source_setting_rows(conn, original, true, deadline)
+    check_source_rows(conn, original, true, deadline)
 }
 
-// 通常復元・候補保存では元schemaの導入範囲を変えない。
-fn check_ordinary_source_settings(
+// 通常復元・候補保存では元schemaの導入範囲と旧確定一覧の全行を維持する。
+fn check_ordinary_source_rows(
     conn: &Connection,
     original: &Connection,
     deadline: Instant,
 ) -> Result<()> {
-    check_source_setting_rows(conn, original, false, deadline)
+    check_source_rows(conn, original, false, deadline)
 }
 
-fn check_source_setting_rows(
+fn check_source_rows(
     conn: &Connection,
     original: &Connection,
     initial_layout: bool,
@@ -3102,7 +3102,17 @@ fn check_source_setting_rows(
                 ),
                 ("replication_public_sources", SCHEMA_VERSION, "1,2"),
                 ("replication_public_scopes", SCHEMA_VERSION, "1,2,3,4,5,6"),
+                (
+                    "replication_listings",
+                    COMPLETE_LISTING_SCHEMA_VERSION,
+                    "1,2,3,4,5,6",
+                ),
             ] {
+                // 初回58では不整合な確定一覧を独立保全表に分離済み。
+                // 通常経路だけで元の確定一覧そのものの全行一致を要求する。
+                if initial_layout && table == "replication_listings" {
+                    continue;
+                }
                 check_time(deadline)?;
                 let query = format!("SELECT * FROM main.{table} ORDER BY {order}");
                 if version < since {
@@ -13272,7 +13282,7 @@ mod tests {
             };
             assert_eq!(report.legacy_public_observations.len(), 1);
             let conn = Connection::open(destination.join(DB)).unwrap();
-            check_ordinary_source_settings(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+            check_ordinary_source_rows(&conn, &original, Instant::now() + TIMEOUT).unwrap();
             assert_eq!(conn.execute(change, []).unwrap(), 1);
             assert!(
                 !conn
@@ -13289,7 +13299,7 @@ mod tests {
                 source_listing::checked_public_observations(&conn, &generations, deadline).unwrap();
             }
             assert!(matches!(
-                check_ordinary_source_settings(&conn, &original, Instant::now() + TIMEOUT),
+                check_ordinary_source_rows(&conn, &original, Instant::now() + TIMEOUT),
                 Err(StorageError::Corrupt)
             ));
             conn.close().unwrap();
@@ -13334,23 +13344,171 @@ mod tests {
                         if before_review {
                             damage(tx)?;
                         }
-                        check_ordinary_source_settings(tx, &original, deadline)
+                        check_ordinary_source_rows(tx, &original, deadline)
                     },
                     |tx, prepared| {
                         assert!(prepared);
                         damage(tx)?;
-                        check_ordinary_source_settings(tx, &original, deadline)
+                        check_ordinary_source_rows(tx, &original, deadline)
                     }
                 ),
                 Err(StorageError::Corrupt)
             ));
             assert_eq!(stored_identity(&conn), identity);
-            check_ordinary_source_settings(&conn, &original, deadline).unwrap();
+            check_ordinary_source_rows(&conn, &original, deadline).unwrap();
             conn.close().unwrap();
             assert!(!destination.join("lock").exists());
         }
         original.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_complete_listings_without_repair() {
+        let temp = Temp::new();
+        let source = backup_with_listings(&temp);
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        for (name, change, rebuilt, layout) in [
+            (
+                "expiry",
+                "UPDATE replication_listings SET expires_at='2000-01-01T00:20:00.000Z'",
+                false,
+                false,
+            ),
+            ("missing", "DELETE FROM replication_listings", true, false),
+            (
+                "index",
+                "CREATE INDEX extra_listing_index ON replication_listings(observed_at)",
+                true,
+                true,
+            ),
+            (
+                "trigger",
+                "CREATE TRIGGER extra_listing_trigger AFTER INSERT ON records
+                 BEGIN DELETE FROM replication_listings; END;",
+                false,
+                true,
+            ),
+            (
+                "foreign-key",
+                "CREATE TABLE extra_listing_child (
+                     source_generation INTEGER,profile TEXT,knowledge BLOB,genesis BLOB,
+                     scope TEXT,mode TEXT,
+                     FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
+                     REFERENCES replication_listings(source_generation,profile,knowledge,genesis,scope,mode)
+                 )",
+                false,
+                true,
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            check_ordinary_source_rows(&conn, &original, deadline).unwrap();
+            conn.execute_batch(change).unwrap();
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            if layout {
+                assert!(matches!(
+                    check_ordinary_source_layout(&conn, &original, false, deadline),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+            } else {
+                let sources = source_registry::checked_generations(&conn, deadline).unwrap();
+                let checked = source_listing::checked_restore_listings(
+                    &conn,
+                    &sources,
+                    TEST_BACKUP_TIME,
+                    deadline,
+                )
+                .unwrap();
+                assert!(checked.unconfirmed.is_empty());
+                assert!(matches!(
+                    check_ordinary_source_rows(&conn, &original, deadline),
+                    Err(StorageError::Corrupt)
+                ));
+            }
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let result = check_reopened_ordinary_review(
+                &target,
+                &destination,
+                &verified,
+                rebuilt,
+                (report.namespace, report.generation),
+            );
+            if layout {
+                assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)));
+            }
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        for before_review in [true, false] {
+            let destination = temp.root.join(format!("listing-rollback-{before_review}"));
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            let damage = |tx: &Transaction<'_>| -> Result<()> {
+                tx.execute(
+                    "UPDATE replication_listings SET expires_at='2000-01-01T00:20:00.000Z'",
+                    [],
+                )?;
+                Ok(())
+            };
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx)?;
+                        }
+                        check_ordinary_source_rows(tx, &original, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(prepared);
+                        damage(tx)?;
+                        check_ordinary_source_rows(tx, &original, deadline)
+                    }
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_source_rows(&conn, &original, deadline).unwrap();
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
     }
 
     #[test]
@@ -13554,11 +13712,11 @@ mod tests {
             source_registry::schema_version(&original).unwrap(),
             SCHEMA_VERSION
         );
-        check_ordinary_source_settings(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+        check_ordinary_source_rows(&conn, &original, Instant::now() + TIMEOUT).unwrap();
         conn.execute_batch("CREATE TABLE replication_schedules (unexpected INTEGER)")
             .unwrap();
         assert!(matches!(
-            check_ordinary_source_settings(&conn, &original, Instant::now() + TIMEOUT),
+            check_ordinary_source_rows(&conn, &original, Instant::now() + TIMEOUT),
             Err(StorageError::Corrupt)
         ));
         conn.close().unwrap();
