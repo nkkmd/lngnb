@@ -518,6 +518,7 @@ fn check_reopened_ordinary_review(
                         &backup.inventory,
                         backup.deadline,
                     )?;
+                    disclosures::check_rebuilt_projection(conn, &original, backup.deadline)?;
                 }
                 check_ordinary_review_identity(
                     conn,
@@ -7245,6 +7246,199 @@ mod tests {
         }
         original.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_disclosure_projection_without_repair() {
+        use crate::storage::evaluation::tests::rev;
+
+        for pinned in [false, true] {
+            let temp = Temp::new();
+            let mut writer = temp.store().begin().unwrap();
+            let root = crate::storage::tests::fixture();
+            let genesis = root.id();
+            let knowledge = Id {
+                kind: Kind::Knowledge,
+                bytes: root.identity().knowledge,
+            };
+            let visible = rev(&[], 14, "visible");
+            let other_scope = rev(&[], 14, "other permission");
+            let stopped = rev(&[], 14, "stopped");
+            let never = rev(&[], 14, "never approved");
+            let absent = rev(&[], 14, "absent parent");
+            let pending = rev(&[absent.id()], 14, "pending");
+            for record in [&root, &visible, &other_scope, &stopped, &never, &pending] {
+                writer.insert(record).unwrap();
+            }
+            writer.revalidate(EvaluationLimits::default()).unwrap();
+            if pinned {
+                writer
+                    .save_pin(knowledge, Some(genesis), "fixture pin")
+                    .unwrap();
+            }
+            let approved = if pinned {
+                ManualPublicationChange::ApprovePublic
+            } else {
+                ManualPublicationChange::ApproveUntrusted
+            };
+            let other = if pinned {
+                ManualPublicationChange::ApproveUntrusted
+            } else {
+                ManualPublicationChange::ApprovePublic
+            };
+            for id in [visible.id(), pending.id(), stopped.id()] {
+                writer
+                    .save_manual_publication_change(id, approved, "fixture")
+                    .unwrap();
+            }
+            writer
+                .save_manual_publication_change(other_scope.id(), other, "other")
+                .unwrap();
+            writer
+                .save_manual_publication_change(
+                    stopped.id(),
+                    ManualPublicationChange::Revoke,
+                    "stop",
+                )
+                .unwrap();
+            writer.finish().unwrap();
+            let source = temp.root.join("backup");
+            RecordStore::begin_stopped_backup(
+                &temp.data(),
+                Limits::default(),
+                &source,
+                BackupBudget {
+                    blobs: 0,
+                    bytes: MAX_BYTES,
+                    snapshot_time: TIMEOUT,
+                },
+            )
+            .unwrap()
+            .copy_all_and_complete(TIMEOUT)
+            .unwrap();
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+
+            for (name, target_id, damage) in [
+                (
+                    "missing-candidate",
+                    pending.id(),
+                    "DELETE FROM disclosure_records WHERE record_id=?1",
+                ),
+                (
+                    "changed-knowledge",
+                    visible.id(),
+                    "UPDATE disclosure_records SET knowledge_id=zeroblob(32) WHERE record_id=?1",
+                ),
+                (
+                    "changed-genesis",
+                    visible.id(),
+                    "UPDATE disclosure_records SET genesis=zeroblob(32) WHERE record_id=?1",
+                ),
+                (
+                    "hidden-visible",
+                    visible.id(),
+                    "UPDATE disclosure_records SET visible_scope=NULL,visible_payload=NULL
+                     WHERE record_id=?1",
+                ),
+                (
+                    "wrong-scope",
+                    visible.id(),
+                    "UPDATE disclosure_records SET visible_scope=zeroblob(32) WHERE record_id=?1",
+                ),
+                (
+                    "invented-payload",
+                    visible.id(),
+                    "UPDATE disclosure_records SET visible_payload='verified' WHERE record_id=?1",
+                ),
+                (
+                    "invented-failure",
+                    visible.id(),
+                    "UPDATE disclosure_records SET visible_payload='unavailable',
+                     visible_reason='transfer_failed' WHERE record_id=?1",
+                ),
+                (
+                    "extra-stopped",
+                    stopped.id(),
+                    "INSERT INTO disclosure_records(record_id,knowledge_id,genesis)
+                     SELECT ?1,knowledge_id,genesis FROM disclosure_records LIMIT 1",
+                ),
+                (
+                    "extra-unapproved",
+                    never.id(),
+                    "INSERT INTO disclosure_records(record_id,knowledge_id,genesis)
+                     SELECT ?1,knowledge_id,genesis FROM disclosure_records LIMIT 1",
+                ),
+            ] {
+                if !pinned && !matches!(name, "hidden-visible" | "wrong-scope") {
+                    continue;
+                }
+                let destination = temp.root.join(format!("projection-{name}"));
+                let report = rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap();
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                assert_eq!(table_count(&conn, "disclosure_records"), 3);
+                let expected_scope = if pinned {
+                    vec![]
+                } else {
+                    genesis.bytes.to_vec()
+                };
+                let saved: (Vec<u8>, String) = conn
+                    .query_row(
+                        "SELECT visible_scope,visible_payload FROM disclosure_records
+                         WHERE record_id=?1",
+                        [visible.id().bytes],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(saved, (expected_scope, "missing".into()));
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT count(*) FROM disclosure_records WHERE visible_scope IS NULL",
+                        [],
+                        |r| r.get::<_, u64>(0),
+                    )
+                    .unwrap(),
+                    2
+                );
+                assert_eq!(conn.execute(damage, [target_id.bytes]).unwrap(), 1);
+                assert!(
+                    !conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                assert!(
+                    matches!(
+                        check_reopened_ordinary_review(
+                            &target,
+                            &destination,
+                            &verified,
+                            true,
+                            (report.namespace, report.generation)
+                        ),
+                        Err(StorageError::Corrupt)
+                    ),
+                    "pinned={pinned}: {name}"
+                );
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                assert!(!destination.join("lock").exists());
+            }
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
     }
 
     #[test]
