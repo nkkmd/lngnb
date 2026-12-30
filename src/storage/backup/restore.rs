@@ -1845,14 +1845,16 @@ fn check_ordinary_saved_settings(
             &reference,
             "VALUES ('admin_config'),('history_admin_config'),
                     ('pin_changes'),('history_pin_by_knowledge'),('auto_publication_changes'),
-                    ('revision_first_receipts')",
+                    ('revision_first_receipts'),('publication_changes'),
+                    ('history_publication_by_record')",
             deadline,
         )
     })?;
     check_reviewed_admin_config(conn, original, deadline)?;
     check_reviewed_pin_changes(conn, original, deadline)?;
     check_reviewed_auto_publication_rules(conn, original, deadline)?;
-    check_reviewed_revision_receipts(conn, original, deadline)
+    check_reviewed_revision_receipts(conn, original, deadline)?;
+    check_reviewed_publication_decisions(conn, original, deadline)
 }
 
 // 現行pinだけでなく、採用・変更・解除の連続性を検査する。
@@ -14716,6 +14718,291 @@ mod tests {
                     |tx, prepared| {
                         assert!(prepared);
                         damage(tx, "missing-null")?;
+                        check_ordinary_saved_settings(tx, &original, deadline)
+                    }
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_saved_settings(&conn, &original, deadline).unwrap();
+            conn.close().unwrap();
+            original.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_publication_decisions_without_repair() {
+        use crate::storage::{evaluation::tests::rev, tests::fixture};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let root = fixture();
+        let genesis = root.id();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: root.identity().knowledge,
+        };
+        let revision = rev(&[], 14, "restore decision");
+        let pending = rev(&[], 14, "not yet evaluated");
+        writer.insert(&root).unwrap();
+        writer.save_pin(knowledge, Some(genesis), "pin").unwrap();
+        writer
+            .save_auto_publication_rule(crate::record::PROFILE, knowledge, genesis, true, "enable")
+            .unwrap();
+        writer.insert(&revision).unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        assert_eq!(
+            writer
+                .store
+                .saved_publication_permission(revision.id())
+                .unwrap()
+                .unwrap()
+                .permission,
+            PublicationPermission::Public
+        );
+        writer
+            .save_auto_publication_rule(
+                crate::record::PROFILE,
+                knowledge,
+                genesis,
+                false,
+                "disable",
+            )
+            .unwrap();
+        writer
+            .save_manual_publication_change(
+                revision.id(),
+                ManualPublicationChange::Revoke,
+                "explicit publication stop for restore fixture",
+            )
+            .unwrap();
+        writer
+            .save_manual_publication_change(
+                revision.id(),
+                ManualPublicationChange::ApproveUntrusted,
+                "manual approval",
+            )
+            .unwrap();
+        writer.save_pin(knowledge, None, "release").unwrap();
+        writer.save_pin(knowledge, Some(genesis), "repin").unwrap();
+        writer
+            .save_auto_publication_rule(
+                crate::record::PROFILE,
+                knowledge,
+                genesis,
+                true,
+                "enable again",
+            )
+            .unwrap();
+        // 有効規則のもとで受信した未評価版も、復元時には自動公開しない。
+        writer.insert(&pending).unwrap();
+        writer.finish().unwrap();
+
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        let mut statement = original
+            .prepare(
+                "SELECT decision,rule_generation FROM publication_changes
+                 WHERE record_id=?1 ORDER BY generation",
+            )
+            .unwrap();
+        let expected: Vec<(String, Option<i64>)> = statement
+            .query_map([revision.id().bytes], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(expected.len(), 3);
+        assert_eq!(expected[0].0, "auto_public");
+        assert!(expected[0].1.is_some());
+        assert_eq!(expected[1], ("revoke".to_owned(), None));
+        assert_eq!(expected[2], ("approve_untrusted".to_owned(), None));
+        assert_eq!(table_count(&original, "publication_changes"), 3);
+        drop(statement);
+        original.close().unwrap();
+
+        let damage = |conn: &Connection, name: &str| -> Result<()> {
+            match name {
+                "consistent-last" | "missing-revoke" | "auto-as-manual" => {
+                    let (trigger_name, change) = match name {
+                        "consistent-last" => (
+                            "publication_changes_no_update",
+                            "UPDATE publication_changes SET decision='approve_public'
+                             WHERE generation=(SELECT max(generation) FROM publication_changes)",
+                        ),
+                        "missing-revoke" => (
+                            "publication_changes_no_delete",
+                            "DELETE FROM publication_changes WHERE decision='revoke'",
+                        ),
+                        _ => (
+                            "publication_changes_no_update",
+                            "UPDATE publication_changes SET decision='approve_untrusted',
+                             rule_generation=NULL WHERE decision='auto_public'",
+                        ),
+                    };
+                    let trigger: String = conn.query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE name=?1",
+                        [trigger_name],
+                        |r| r.get(0),
+                    )?;
+                    conn.execute_batch(&format!("DROP TRIGGER {trigger_name}"))?;
+                    assert_eq!(conn.execute(change, [])?, 1);
+                    conn.execute_batch(&trigger)?;
+                }
+                "wrong-audit" => {
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE history SET reason='manual'
+                             WHERE generation=(SELECT min(generation) FROM publication_changes)",
+                            [],
+                        )?,
+                        1
+                    );
+                }
+                "changed-index" => conn.execute_batch(
+                    "DROP INDEX history_publication_by_record;
+                     CREATE INDEX history_publication_by_record ON history(generation)",
+                )?,
+                "missing-trigger" => {
+                    conn.execute_batch("DROP TRIGGER publication_changes_no_delete")?;
+                }
+                "unknown-view" => conn.execute_batch(
+                    "CREATE VIEW extra_decision_view AS SELECT * FROM publication_changes",
+                )?,
+                "unknown-child" => conn.execute_batch(
+                    "CREATE TABLE extra_decision_child (
+                     generation INTEGER REFERENCES publication_changes(generation))",
+                )?,
+                _ => unreachable!(),
+            }
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            if name == "consistent-last" {
+                // 最新手動決定の種別は局所監査だけでは区別できない。
+                check_initial_publication_decisions(conn, Instant::now() + TIMEOUT)?;
+            }
+            Ok(())
+        };
+
+        for (name, rebuilt, structural) in [
+            ("consistent-last", false, false),
+            ("missing-revoke", true, false),
+            ("auto-as-manual", false, false),
+            ("wrong-audit", true, false),
+            ("changed-index", true, true),
+            ("missing-trigger", false, true),
+            ("unknown-view", true, true),
+            ("unknown-child", false, true),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_eq!(table_count(&conn, "publication_changes"), 3);
+            let mut statement = conn
+                .prepare(
+                    "SELECT decision,rule_generation FROM publication_changes
+                     WHERE record_id=?1 ORDER BY generation",
+                )
+                .unwrap();
+            let actual: Vec<(String, Option<i64>)> = statement
+                .query_map([revision.id().bytes], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(actual, expected);
+            drop(statement);
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM publication_changes WHERE record_id=?1")
+                    .unwrap()
+                    .exists([pending.id().bytes])
+                    .unwrap()
+            );
+            assert!(
+                conn.prepare(
+                    "SELECT 1 FROM revision_first_receipts f
+                     JOIN auto_publication_changes c ON c.generation=f.rule_generation
+                     WHERE f.record_id=?1 AND c.enabled=1",
+                )
+                .unwrap()
+                .exists([pending.id().bytes])
+                .unwrap()
+            );
+            damage(&conn, name).unwrap();
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let result = check_reopened_ordinary_review(
+                &target,
+                &destination,
+                &verified,
+                rebuilt,
+                (report.namespace, report.generation),
+            );
+            if structural {
+                assert!(
+                    matches!(result, Err(StorageError::UnsupportedFormat)),
+                    "{name}"
+                );
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+            }
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+
+        for (name, before_review) in [("rollback-before", true), ("rollback-after", false)] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let original = open_readonly_database(&source);
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx, "consistent-last")?;
+                        }
+                        check_ordinary_saved_settings(tx, &original, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(prepared);
+                        damage(tx, "missing-revoke")?;
                         check_ordinary_saved_settings(tx, &original, deadline)
                     }
                 ),
