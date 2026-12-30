@@ -1152,6 +1152,12 @@ fn detached_candidate_definition() -> Result<String> {
         ))
 }
 
+// 新規候補保存直後の形式-1の比較用。元の通常版とは追加の外部キーが異なる。
+pub(in crate::storage) fn prepare_staging_reference_schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(RELIST_STAGING_SCHEMA)?;
+    Ok(())
+}
+
 // 比較用の空DBにだけ、初回58で導入済みとなる保全・待機表を作る。
 // 同期元への正当な外部キー参照を通常DDLと同じ基準で抽出できるようにする。
 pub(in crate::storage) fn prepare_relist_reference_history_schema(

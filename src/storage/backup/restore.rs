@@ -94,12 +94,14 @@ fn prepare_review(
             check_restore_submission_token_layout(tx, deadline)?;
             check_ordinary_saved_settings(tx, &original, deadline)?;
             check_ordinary_inheritance_copy(tx, &original, deadline)?;
+            check_ordinary_source_layout(tx, &original, false, deadline)?;
             check_ordinary_source_settings(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
         |tx, prepared| {
             check_restore_submission_token_layout(tx, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)?;
+            check_ordinary_source_layout(tx, &original, !prepared, deadline)?;
             check_ordinary_source_settings(tx, &original, deadline)?;
             if prepared {
                 revoke_restored_submission_tokens(tx, deadline)?;
@@ -508,6 +510,7 @@ fn check_reopened_ordinary_review(
                 check_restore_submission_token_layout(conn, backup.deadline)?;
                 check_reviewed_submission_rows(conn, &original, backup.deadline)?;
                 check_ordinary_saved_settings(conn, &original, backup.deadline)?;
+                check_ordinary_source_layout(conn, &original, false, backup.deadline)?;
                 check_ordinary_source_settings(conn, &original, backup.deadline)?;
                 // 再評価で生成される根拠や派生台帳と、変更しないBlob台帳を区別する。
                 check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
@@ -897,6 +900,46 @@ fn check_restore_submission_token_layout(conn: &Connection, deadline: Instant) -
             "VALUES ('submission_tokens'),('submission_token_scope')",
             deadline,
         )
+    })
+}
+
+// 元の通常版の構造を基準にする。候補保存直後のみ、正当な保全表からの
+// 追加参照も基準へ加える。元DB自身の未知依存も拒否する。
+fn check_ordinary_source_layout(
+    conn: &Connection,
+    original: &Connection,
+    staged: bool,
+    deadline: Instant,
+) -> Result<()> {
+    check_time(deadline)?;
+    let version = source_registry::schema_version(original)?;
+    let expected = if staged {
+        RELIST_STAGING_VERSION
+    } else {
+        version
+    };
+    if source_registry::schema_version(conn)? != expected {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    let mut reference = Connection::open_in_memory()?;
+    let tx = reference.transaction()?;
+    source_listing::prepare_ordinary_reference_schema(&tx, version)?;
+    tx.commit()?;
+    const TARGETS: &str = "VALUES ('replication_sources'),('replication_schedules'),
+        ('replication_public_sources'),('replication_public_scopes')";
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(original, budget, || {
+        check_restore_storage_objects(original, &reference, TARGETS, deadline)
+    })?;
+    if staged {
+        let tx = reference.transaction()?;
+        source_listing::prepare_staging_reference_schema(&tx)?;
+        tx.commit()?;
+    }
+    sql_inspection::run(conn, budget, || {
+        check_restore_storage_objects(conn, &reference, TARGETS, deadline)
     })
 }
 
@@ -13308,6 +13351,195 @@ mod tests {
         }
         original.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_source_layout_distinguishes_supported_versions() {
+        for version in PRE_REGISTRY_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+            let make = || {
+                let mut conn = Connection::open_in_memory().unwrap();
+                let tx = conn.transaction().unwrap();
+                source_listing::prepare_ordinary_reference_schema(&tx, version).unwrap();
+                tx.pragma_update(None, "user_version", version).unwrap();
+                tx.commit().unwrap();
+                conn
+            };
+            let original = make();
+            let mut conn = make();
+            let deadline = Instant::now() + TIMEOUT;
+            source_registry::check_schema(&conn, version).unwrap();
+            source_listing::check_schema(&conn, version).unwrap();
+            check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+            let tx = conn.transaction().unwrap();
+            if version >= REGISTRY_SCHEMA_VERSION {
+                tx.execute_batch(
+                    "CREATE TABLE extra_source_child (
+                         g INTEGER REFERENCES replication_sources(generation))",
+                )
+                .unwrap();
+            } else {
+                tx.execute_batch("CREATE VIEW replication_sources AS SELECT 1")
+                    .unwrap();
+            }
+            assert!(matches!(
+                check_ordinary_source_layout(&tx, &original, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            tx.rollback().unwrap();
+            check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+            if version >= SOURCE_ATTEMPT_SCHEMA_VERSION {
+                let tx = conn.transaction().unwrap();
+                tx.execute_batch("DROP TABLE replication_schedule_attempts")
+                    .unwrap();
+                assert!(matches!(
+                    check_ordinary_source_layout(&tx, &original, false, deadline),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                tx.rollback().unwrap();
+            }
+            if version >= COMPLETE_LISTING_SCHEMA_VERSION {
+                let tx = conn.transaction().unwrap();
+                source_listing::prepare_staging_reference_schema(&tx).unwrap();
+                tx.pragma_update(None, "user_version", RELIST_STAGING_VERSION)
+                    .unwrap();
+                check_ordinary_source_layout(&tx, &original, true, deadline).unwrap();
+                assert!(matches!(
+                    check_ordinary_source_layout(&tx, &original, false, deadline),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                tx.rollback().unwrap();
+            }
+            original
+                .execute_batch("CREATE VIEW extra_source_view AS SELECT * FROM replication_sources")
+                .unwrap();
+            assert!(matches!(
+                check_ordinary_source_layout(&conn, &original, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+        }
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_source_layout_without_repair() {
+        let temp = Temp::new();
+        let source = backup_with_schedules(&temp);
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        for (name, change, rebuilt) in [
+            (
+                "extra-index",
+                "CREATE INDEX extra_source_index ON replication_sources(url)",
+                false,
+            ),
+            (
+                "extra-trigger",
+                "CREATE TRIGGER extra_source_trigger AFTER INSERT ON records
+                 BEGIN DELETE FROM replication_schedules; END;",
+                true,
+            ),
+            (
+                "extra-view",
+                "CREATE VIEW extra_source_view AS SELECT * FROM replication_public_scopes",
+                false,
+            ),
+            (
+                "extra-child",
+                "CREATE TABLE extra_source_child (
+                     g INTEGER REFERENCES replication_public_sources(source_generation))",
+                true,
+            ),
+            (
+                "extra-column",
+                "ALTER TABLE replication_schedules ADD COLUMN extra TEXT",
+                false,
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(change).unwrap();
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(
+                check_ordinary_source_layout(&conn, &original, false, Instant::now() + TIMEOUT),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(matches!(
+                check_reopened_ordinary_review(
+                    &target,
+                    &destination,
+                    &verified,
+                    rebuilt,
+                    (report.namespace, report.generation),
+                ),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        for before_review in [true, false] {
+            let destination = temp.root.join(format!("layout-rollback-{before_review}"));
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            let damage = |tx: &Transaction<'_>| -> Result<()> {
+                tx.execute_batch(
+                    "CREATE VIEW extra_source_view AS SELECT * FROM replication_schedules",
+                )?;
+                Ok(())
+            };
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx)?;
+                        }
+                        check_ordinary_source_layout(tx, &original, false, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(prepared);
+                        damage(tx)?;
+                        check_ordinary_source_layout(tx, &original, false, deadline)
+                    }
+                ),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
     }
 
     #[test]

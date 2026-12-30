@@ -5,7 +5,6 @@ use super::*;
 mod large_payload;
 mod large_record;
 
-#[cfg(test)]
 pub(super) use large_payload::LARGE_PUBLIC_PAYLOAD_SCHEMA;
 pub use large_record::PublicRecordProgress;
 

@@ -108,6 +108,16 @@ pub(in crate::storage) fn prepare_attempt_schema_for_test(
     target: i64,
 ) -> Result<()> {
     let tx = conn.transaction()?;
+    prepare_attempt_reference_schema(&tx, target)?;
+    tx.commit()?;
+    Ok(())
+}
+
+// 比較用の空DBにだけ、対象版までの通常の定期実行DDLを適用する。
+pub(in crate::storage) fn prepare_attempt_reference_schema(
+    tx: &Transaction<'_>,
+    target: i64,
+) -> Result<()> {
     for (version, schema) in [
         (SOURCE_ATTEMPT_SCHEMA_VERSION, ATTEMPT_SCHEMA),
         (SOURCE_RECORD_PHASE_SCHEMA_VERSION, RECORD_PHASE_SCHEMA),
@@ -123,7 +133,6 @@ pub(in crate::storage) fn prepare_attempt_schema_for_test(
             tx.pragma_update(None, "user_version", version)?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
