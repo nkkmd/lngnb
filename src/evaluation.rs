@@ -221,7 +221,7 @@ impl RecordStore {
             self.limits
                 .sql_inspection
                 .within(budget.start, limits.elapsed),
-            || self.collect_nodes(&budget, true),
+            || Self::collect_nodes(&self.conn, &budget, true),
         )?;
         let node = nodes.get(&id.bytes).ok_or(StorageError::Corrupt)?;
         let pinned_genesis_publisher = node.identity.kind == RecordKind::Revision
@@ -283,16 +283,16 @@ impl RecordStore {
         self.evaluation_from_nodes(nodes, budget, record_epoch, true)
     }
     fn collect_evaluation_nodes(&self, budget: &Budget) -> Result<(BTreeMap<Key, Node>, i64)> {
-        self.collect_nodes(budget, false)
+        Self::collect_nodes(&self.conn, budget, false)
     }
     fn collect_nodes(
-        &self,
+        conn: &Connection,
         budget: &Budget,
         include_adopted: bool,
     ) -> Result<(BTreeMap<Key, Node>, i64)> {
         let limits = budget.limits;
         budget.check()?;
-        let record_epoch = preparation::epoch(&self.conn)?;
+        let record_epoch = preparation::epoch(conn)?;
         let mut nodes = BTreeMap::new();
         let mut byte_budget = limits.record_bytes;
         let mut edge_budget = limits.edges;
@@ -302,7 +302,7 @@ impl RecordStore {
         } else {
             "SELECT id,length(bytes),0 FROM records ORDER BY id"
         };
-        let mut stmt = self.conn.prepare(query)?;
+        let mut stmt = conn.prepare(query)?;
         let mut rows = stmt.query([])?;
         let mut remaining_records = limits.records;
         while let Some(row) = rows.next()? {
@@ -323,9 +323,10 @@ impl RecordStore {
             let record = if quarantined {
                 let mut scan_key = key.to_vec();
                 scan_key.push(1);
-                Self::checked_stored_record(&self.conn, &scan_key)?
+                Self::checked_stored_record(conn, &scan_key)?
             } else {
-                self.record(record_id(key))?.ok_or(StorageError::Corrupt)?
+                Self::read_record_with_byte_budget(conn, record_id(key), MAX_RECORD as u64)?
+                    .ok_or(StorageError::Corrupt)?
             };
             let node = Node::from_record(&record)?;
             edge_budget = edge_budget
@@ -342,7 +343,7 @@ impl RecordStore {
         record_epoch: i64,
         allow_prepared: bool,
     ) -> Result<Computed> {
-        let known = self.load_known(&nodes, &budget)?;
+        let known = Self::load_known(&self.conn, &nodes, &budget)?;
         let prepared = if allow_prepared {
             blob_preparation::ready(self, &nodes, &budget, record_epoch)?
         } else {
@@ -385,13 +386,13 @@ impl RecordStore {
         })
     }
     fn load_known(
-        &self,
+        conn: &Connection,
         nodes: &BTreeMap<Key, Node>,
         budget: &Budget,
     ) -> Result<BTreeMap<Key, (Key, u64)>> {
         // 既知不正の根拠を入力集合とは別に保持する。再投稿・再索引で消さない。
         let mut known = BTreeMap::new();
-        let mut stmt = self.conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT record_id,blob_id,actual_length,rules FROM known_invalid ORDER BY record_id",
         )?;
         let mut rows = stmt.query([])?;
@@ -419,6 +420,89 @@ impl RecordStore {
         }
         Ok(known)
     }
+}
+
+// 確定後の復元照合用。元DBの一次集合と照合済みの現存Blobから
+// 通常の評価規則を再適用する。元・復元先の評価行や新規根拠を入力にしない。
+pub(super) fn check_restored_evaluation(
+    conn: &Connection,
+    original: &Connection,
+    inventory: &[BackupBlob],
+    deadline: Instant,
+) -> Result<()> {
+    use rusqlite::types::ValueRef;
+
+    let start = Instant::now();
+    let mut limits = EvaluationLimits::default();
+    limits.elapsed = limits
+        .elapsed
+        .min(deadline.saturating_duration_since(start));
+    let budget = Budget { start, limits };
+    let sql = Limits::default().sql_inspection;
+    let sql = sql.within(start, limits.elapsed);
+    sql_inspection::run(conn, sql, || {
+        sql_inspection::run(original, sql, || {
+            let (nodes, _) = RecordStore::collect_nodes(original, &budget, false)?;
+            let known = RecordStore::load_known(original, &nodes, &budget)?;
+            let mut facts = BTreeMap::new();
+            let mut remaining_bytes = limits.blob_bytes;
+            let mut failures = original.prepare("SELECT reason FROM blob_failures WHERE id=?1")?;
+            for node in nodes.values() {
+                budget.check()?;
+                let Some((id, _)) = node.payload else {
+                    continue;
+                };
+                if facts.contains_key(&id) {
+                    continue;
+                }
+                let fact = if let Ok(index) = inventory.binary_search_by_key(&id, |b| b.id.bytes) {
+                    let length = inventory[index].byte_length;
+                    remaining_bytes = remaining_bytes
+                        .checked_sub(length)
+                        .ok_or(StorageError::BudgetExceeded)?;
+                    BlobFact::Verified(length)
+                } else {
+                    let reason = failures.query_row([id], |r| r.get(0)).optional()?;
+                    blob_preparation::failure(reason)?
+                        .map(BlobFact::TransferFailed)
+                        .unwrap_or(BlobFact::Missing)
+                };
+                facts.insert(id, fact);
+            }
+            for (id, length) in known.values() {
+                budget.check()?;
+                if matches!(facts[id], BlobFact::Verified(n) if n != *length) {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+            let expected = evaluate_graph(&nodes, &facts, &known, &budget)?;
+            let mut statement = conn.prepare(
+                "SELECT record_id,validation,payload,reason,related,payload_reason
+                 FROM evaluations ORDER BY record_id",
+            )?;
+            let mut rows = statement.query([])?;
+            fn text(s: Option<&'static str>) -> ValueRef<'static> {
+                s.map_or(ValueRef::Null, |v| ValueRef::Text(v.as_bytes()))
+            }
+            for value in expected {
+                budget.check()?;
+                let row = rows.next()?.ok_or(StorageError::Corrupt)?;
+                if row.get::<_, Key>(0)? != value.record_id.bytes
+                    || row.get_ref(1)? != text(Some(value.validation.text()))
+                    || row.get_ref(2)? != text(value.payload_status.map(PayloadStatus::text))
+                    || row.get_ref(3)? != text(value.reason.map(Reason::code))
+                    || row.get::<_, Option<Key>>(4)? != value.related.map(|id| id.bytes)
+                    || row.get_ref(5)? != text(value.payload_reason.map(PayloadReason::code))
+                {
+                    return Err(StorageError::Corrupt);
+                }
+            }
+            if rows.next()?.is_some() {
+                return Err(StorageError::Corrupt);
+            }
+            budget.check()
+        })
+    })
 }
 
 fn base_result(node: &Node, nodes: &BTreeMap<Key, Node>) -> Option<(Validation, Reason, Id)> {

@@ -63,7 +63,7 @@ fn payload_epoch(conn: &Connection) -> Result<i64> {
         |r| r.get(0),
     )?)
 }
-fn failure(s: Option<String>) -> Result<Option<PayloadReason>> {
+pub(super) fn failure(s: Option<String>) -> Result<Option<PayloadReason>> {
     match s.as_deref() {
         None => Ok(None),
         Some("transfer_hash_mismatch") => Ok(Some(PayloadReason::TransferHashMismatch)),
@@ -584,7 +584,7 @@ impl EvaluationJob {
         };
         let (record_epoch, nodes) = preparation::ready(&self.writer.store, &budget)?
             .ok_or(StorageError::EvaluationInputPending)?;
-        let known = self.writer.store.load_known(&nodes, &budget)?;
+        let known = RecordStore::load_known(&self.writer.store.conn, &nodes, &budget)?;
         let saved = load(&self.writer.store, &budget)?;
         let (current, dir) = inventory(&self.writer.store, &nodes, &budget, record_epoch)?;
         if current.progress().storage_fault {
