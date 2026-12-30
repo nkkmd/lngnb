@@ -319,6 +319,7 @@ fn check_reviewed_local(conn: &Connection, rebuilt: bool, deadline: Instant) -> 
     }
     if rebuilt {
         check_rebuilt_series(conn, deadline)?;
+        check_rebuilt_heads(conn, deadline)?;
     } else if conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM disclosure_generations WHERE generation<>1)
              OR EXISTS(SELECT knowledge_id,scope_genesis FROM disclosure_generations
@@ -378,6 +379,51 @@ fn check_rebuilt_series(conn: &Connection, deadline: Instant) -> Result<()> {
         "SELECT namespace,generation,record_id,genesis,visible,payload,reason,rules
          FROM disclosure_history ORDER BY 1,2,3",
     )?;
+    compare_relist_rows(
+        &mut expected,
+        &mut actual,
+        &mut records,
+        &mut bytes,
+        deadline,
+    )
+}
+
+// 照合済みの開示候補と署名済み親参照から、範囲ごとの極大Revisionを導出する。
+// 非開示の中間版も辿り、Genesis自体はheadsに含めない。
+fn check_rebuilt_heads(conn: &Connection, deadline: Instant) -> Result<()> {
+    let limits = Limits::default();
+    let limit = limits.scan_records.saturating_add(1);
+    let cte = format!(
+        "WITH RECURSIVE members(knowledge_id,scope_genesis,id) AS MATERIALIZED (
+             SELECT knowledge_id,visible_scope,record_id FROM disclosure_records
+             WHERE visible_scope IS NOT NULL AND record_id<>genesis LIMIT {limit}
+         ), ancestors(knowledge_id,scope_genesis,id) AS (
+             SELECT m.knowledge_id,m.scope_genesis,p.parent
+             FROM members m JOIN parent_edges p ON p.child=m.id
+             UNION
+             SELECT a.knowledge_id,a.scope_genesis,p.parent
+             FROM ancestors a JOIN parent_edges p ON p.child=a.id LIMIT {limit}
+         )"
+    );
+    if conn.query_row(
+        &format!(
+            "{cte} SELECT (SELECT count(*) FROM members)>={limit}
+                     OR (SELECT count(*) FROM ancestors)>={limit}"
+        ),
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StorageError::BudgetExceeded);
+    }
+    let mut expected = conn.prepare(&format!(
+        "{cte} SELECT knowledge_id,scope_genesis,id FROM members
+         EXCEPT SELECT knowledge_id,scope_genesis,id FROM ancestors ORDER BY 1,2,3"
+    ))?;
+    let mut actual = conn.prepare(
+        "SELECT knowledge_id,scope_genesis,record_id FROM disclosure_heads ORDER BY 1,2,3",
+    )?;
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
     compare_relist_rows(
         &mut expected,
         &mut actual,

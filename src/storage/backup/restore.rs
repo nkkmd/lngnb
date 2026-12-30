@@ -7656,6 +7656,148 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_restore_rechecks_disclosure_heads_without_repair() {
+        use crate::storage::evaluation::tests::rev;
+
+        for pinned in [false, true] {
+            let temp = Temp::new();
+            let mut writer = temp.store().begin().unwrap();
+            let root = crate::storage::tests::fixture();
+            let genesis = root.id();
+            let knowledge = Id {
+                kind: Kind::Knowledge,
+                bytes: root.identity().knowledge,
+            };
+            let ancestor = rev(&[], 14, "ancestor");
+            let intermediate = rev(&[ancestor.id()], 14, "private intermediate");
+            let head = rev(&[intermediate.id()], 14, "head");
+            let branch = rev(&[ancestor.id()], 14, "branch");
+            for record in [&root, &ancestor, &intermediate, &head, &branch] {
+                writer.insert(record).unwrap();
+            }
+            writer.revalidate(EvaluationLimits::default()).unwrap();
+            if pinned {
+                writer
+                    .save_pin(knowledge, Some(genesis), "fixture pin")
+                    .unwrap();
+            }
+            let approved = if pinned {
+                ManualPublicationChange::ApprovePublic
+            } else {
+                ManualPublicationChange::ApproveUntrusted
+            };
+            for id in [genesis, ancestor.id(), head.id(), branch.id()] {
+                writer
+                    .save_manual_publication_change(id, approved, "fixture")
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            let source = temp.root.join("backup");
+            RecordStore::begin_stopped_backup(
+                &temp.data(),
+                Limits::default(),
+                &source,
+                BackupBudget {
+                    blobs: 0,
+                    bytes: MAX_BYTES,
+                    snapshot_time: TIMEOUT,
+                },
+            )
+            .unwrap()
+            .copy_all_and_complete(TIMEOUT)
+            .unwrap();
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            for (name, id, damage) in [
+                (
+                    "missing-head",
+                    head.id(),
+                    "DELETE FROM disclosure_heads WHERE record_id=?1",
+                ),
+                (
+                    "ancestor-head",
+                    ancestor.id(),
+                    "INSERT INTO disclosure_heads
+                     SELECT knowledge_id,scope_genesis,?1 FROM disclosure_heads LIMIT 1",
+                ),
+                (
+                    "private-head",
+                    intermediate.id(),
+                    "INSERT INTO disclosure_heads
+                     SELECT knowledge_id,scope_genesis,?1 FROM disclosure_heads LIMIT 1",
+                ),
+                (
+                    "genesis-head",
+                    genesis,
+                    "INSERT INTO disclosure_heads
+                     SELECT knowledge_id,scope_genesis,?1 FROM disclosure_heads LIMIT 1",
+                ),
+            ] {
+                if !pinned && name != "ancestor-head" {
+                    continue;
+                }
+                let destination = temp.root.join(name);
+                let report = rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap();
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                assert_eq!(table_count(&conn, "disclosure_heads"), 2);
+                let scope = if pinned {
+                    vec![]
+                } else {
+                    genesis.bytes.to_vec()
+                };
+                for id in [head.id(), branch.id()] {
+                    let present: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM disclosure_heads
+                             WHERE knowledge_id=?1 AND scope_genesis=?2 AND record_id=?3)",
+                            params![knowledge.bytes, scope, id.bytes],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert!(present);
+                }
+                assert_eq!(conn.execute(damage, [id.bytes]).unwrap(), 1);
+                assert!(
+                    !conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                assert!(
+                    matches!(
+                        check_reopened_ordinary_review(
+                            &target,
+                            &destination,
+                            &verified,
+                            true,
+                            (report.namespace, report.generation)
+                        ),
+                        Err(StorageError::Corrupt)
+                    ),
+                    "pinned={pinned}: {name}"
+                );
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                assert!(!destination.join("lock").exists());
+            }
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
     fn restore_relist_record_evidence_preserves_original_rows() {
         use crate::storage::evaluation::tests::{bytes, rev};
 
