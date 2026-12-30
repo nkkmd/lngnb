@@ -13243,8 +13243,7 @@ mod tests {
                 let generations = source_registry::checked_generations(&conn, deadline).unwrap();
                 source_listing::checked_schedule_generations(&conn, &generations, deadline)
                     .unwrap();
-                source_listing::checked_public_observations(&conn, &generations, deadline)
-                    .unwrap();
+                source_listing::checked_public_observations(&conn, &generations, deadline).unwrap();
             }
             assert!(matches!(
                 check_ordinary_source_settings(&conn, &original, Instant::now() + TIMEOUT),
