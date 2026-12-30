@@ -255,6 +255,10 @@ pub(super) fn apply(tx: &Transaction<'_>, scopes: usize, deadline: Instant) -> R
 // 初回の開示系列と退役台帳の局所関係。元DBとの全行比較とは区別する。
 // 呼出側の読取りtransactionとSQL検査予算内で実行する。
 pub(super) fn check_initial_reviewed(conn: &Connection, deadline: Instant) -> Result<()> {
+    check_reviewed_local(conn, false, deadline)
+}
+
+fn check_reviewed_local(conn: &Connection, rebuilt: bool, deadline: Instant) -> Result<()> {
     check_time(deadline)?;
     check_archive_layout(conn, true)?;
     let limits = Limits::default();
@@ -264,6 +268,7 @@ pub(super) fn check_initial_reviewed(conn: &Connection, deadline: Instant) -> Re
         "disclosure_generations",
         "retired_disclosure_generations",
         "retired_disclosure_history",
+        "disclosure_history",
     ] {
         let mut statement = conn.prepare(&format!("SELECT * FROM {table}"))?;
         let columns = statement.column_count();
@@ -290,35 +295,96 @@ pub(super) fn check_initial_reviewed(conn: &Connection, deadline: Instant) -> Re
     // ただし集合の両側の同時欠損や、退役世代の真正性は元DBとの比較が必要。
     let invalid: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM disclosure_generations g
-                  WHERE generation<>1 OR typeof(namespace)<>'blob' OR length(namespace)<>32
+                  WHERE generation<1 OR typeof(namespace)<>'blob' OR length(namespace)<>32
                      OR EXISTS(SELECT 1 FROM retired_disclosure_generations r
                                WHERE r.namespace=g.namespace))
              OR EXISTS(SELECT namespace FROM disclosure_generations
                        GROUP BY namespace HAVING count(*)<>1)
              OR EXISTS(SELECT knowledge_id,scope_genesis FROM disclosure_generations
-                       EXCEPT SELECT knowledge_id,scope_genesis FROM retired_disclosure_generations)
+                       GROUP BY knowledge_id,scope_genesis HAVING count(*)<>1)
              OR EXISTS(SELECT knowledge_id,scope_genesis FROM retired_disclosure_generations
                        EXCEPT SELECT knowledge_id,scope_genesis FROM disclosure_generations)
              OR EXISTS(SELECT 1 FROM retired_disclosure_history h
                        LEFT JOIN retired_disclosure_generations r ON h.namespace=r.namespace
                        WHERE r.namespace IS NULL OR h.generation>r.generation
                           OR (length(r.scope_genesis)=32 AND h.genesis<>r.scope_genesis))
-             OR EXISTS(SELECT 1 FROM disclosure_history)
-             OR EXISTS(SELECT 1 FROM metadata_search_index)
-             OR EXISTS(SELECT 1 FROM disclosure_heads)
-             OR EXISTS(SELECT 1 FROM disclosure_records
-                       WHERE visible_scope IS NOT NULL OR visible_payload IS NOT NULL
-                          OR visible_reason IS NOT NULL)
-             OR (SELECT count(*) FROM evaluation_state WHERE singleton=1 AND dirty=1)<>1
+             OR (SELECT count(*) FROM evaluation_state WHERE singleton=1 AND dirty=(NOT ?1))<>1
              OR EXISTS(SELECT 1 FROM main.sqlite_schema
                        WHERE name='restore_disclosure_namespaces')",
-        [],
+        [rebuilt],
         |row| row.get(0),
     )?;
     if invalid {
         return Err(StorageError::Corrupt);
     }
+    if rebuilt {
+        check_rebuilt_series(conn, deadline)?;
+    } else if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM disclosure_generations WHERE generation<>1)
+             OR EXISTS(SELECT knowledge_id,scope_genesis FROM disclosure_generations
+                       EXCEPT SELECT knowledge_id,scope_genesis FROM retired_disclosure_generations)
+             OR EXISTS(SELECT 1 FROM disclosure_history)
+             OR EXISTS(SELECT 1 FROM metadata_search_index)
+             OR EXISTS(SELECT 1 FROM disclosure_heads)
+             OR EXISTS(SELECT 1 FROM disclosure_records
+                       WHERE visible_scope IS NOT NULL OR visible_payload IS NOT NULL
+                          OR visible_reason IS NOT NULL)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StorageError::Corrupt);
+    }
     check_time(deadline)
+}
+
+// 旧範囲は世代1で予約し、再評価で開示があれば一度だけ進める。
+// 新範囲は開示がある場合だけ世代1で作られる。候補台帳の照合後に呼ぶ。
+fn check_rebuilt_series(conn: &Connection, deadline: Instant) -> Result<()> {
+    if conn.query_row(
+        "WITH scopes AS (
+             SELECT DISTINCT knowledge_id,visible_scope AS scope_genesis
+             FROM disclosure_records WHERE visible_scope IS NOT NULL
+         ), expected AS (
+             SELECT knowledge_id,scope_genesis,
+                    CASE WHEN EXISTS(SELECT 1 FROM scopes s
+                         WHERE s.knowledge_id=r.knowledge_id AND s.scope_genesis=r.scope_genesis)
+                         THEN 2 ELSE 1 END AS generation
+             FROM retired_disclosure_generations r
+             UNION
+             SELECT knowledge_id,scope_genesis,1 FROM scopes s
+             WHERE NOT EXISTS(SELECT 1 FROM retired_disclosure_generations r
+                  WHERE r.knowledge_id=s.knowledge_id AND r.scope_genesis=s.scope_genesis)
+         ), actual AS (
+             SELECT knowledge_id,scope_genesis,generation FROM disclosure_generations
+         )
+         SELECT EXISTS(SELECT * FROM expected EXCEPT SELECT * FROM actual)
+             OR EXISTS(SELECT * FROM actual EXCEPT SELECT * FROM expected)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(StorageError::Corrupt);
+    }
+    let limits = Limits::default();
+    let mut records = limits.scan_records;
+    let mut bytes = limits.scan_bytes;
+    let mut expected = conn.prepare(
+        "SELECT g.namespace,g.generation,r.record_id,r.genesis,1,r.visible_payload,
+                r.visible_reason,'lngnb-validation-1'
+         FROM disclosure_records r JOIN disclosure_generations g
+           ON g.knowledge_id=r.knowledge_id AND g.scope_genesis=r.visible_scope
+         WHERE r.visible_scope IS NOT NULL ORDER BY 1,2,3",
+    )?;
+    let mut actual = conn.prepare(
+        "SELECT namespace,generation,record_id,genesis,visible,payload,reason,rules
+         FROM disclosure_history ORDER BY 1,2,3",
+    )?;
+    compare_relist_rows(
+        &mut expected,
+        &mut actual,
+        &mut records,
+        &mut bytes,
+        deadline,
+    )
 }
 
 // 元バックアップの現系列と退役系列を合算し、更新後の退役台帳と
@@ -326,6 +392,16 @@ pub(super) fn check_initial_reviewed(conn: &Connection, deadline: Instant) -> Re
 pub(super) fn check_reviewed(
     conn: &Connection,
     original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    check_ordinary_reviewed(conn, original, false, deadline)
+}
+
+// 通常経路も旧退役台帳を照合する。再評価後にだけ新開示系列・履歴を認める。
+pub(super) fn check_ordinary_reviewed(
+    conn: &Connection,
+    original: &Connection,
+    rebuilt: bool,
     deadline: Instant,
 ) -> Result<()> {
     let now = Instant::now();
@@ -336,7 +412,7 @@ pub(super) fn check_reviewed(
     sql_inspection::run(conn, budget, || {
         sql_inspection::run(original, budget, || {
             check_archive_layout(original, false)?;
-            check_initial_reviewed(conn, deadline)?;
+            check_reviewed_local(conn, rebuilt, deadline)?;
             let definition = |db: &Connection, table: &str| -> Result<Option<String>> {
                 Ok(db
                     .query_row(
@@ -396,7 +472,14 @@ pub(super) fn check_reviewed(
             }
             compare(
                 "SELECT knowledge_id,scope_genesis FROM disclosure_generations ORDER BY 1,2",
-                "SELECT knowledge_id,scope_genesis FROM disclosure_generations ORDER BY 1,2",
+                if rebuilt {
+                    "SELECT g.knowledge_id,g.scope_genesis FROM disclosure_generations g
+                     WHERE EXISTS(SELECT 1 FROM retired_disclosure_generations r
+                         WHERE r.knowledge_id=g.knowledge_id AND r.scope_genesis=g.scope_genesis)
+                     ORDER BY 1,2"
+                } else {
+                    "SELECT knowledge_id,scope_genesis FROM disclosure_generations ORDER BY 1,2"
+                },
             )?;
             check_time(deadline)
         })

@@ -520,6 +520,7 @@ fn check_reopened_ordinary_review(
                     )?;
                     disclosures::check_rebuilt_projection(conn, &original, backup.deadline)?;
                 }
+                disclosures::check_ordinary_reviewed(conn, &original, rebuilt, backup.deadline)?;
                 check_ordinary_review_identity(
                     conn,
                     &original,
@@ -7432,6 +7433,219 @@ mod tests {
                         Err(StorageError::Corrupt)
                     ),
                     "pinned={pinned}: {name}"
+                );
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                assert!(!destination.join("lock").exists());
+            }
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_disclosure_series_and_history_without_repair() {
+        use crate::storage::evaluation::tests::rev;
+
+        for new_scope in [false, true] {
+            let temp = Temp::new();
+            let mut writer = temp.store().begin().unwrap();
+            let root = crate::storage::tests::fixture();
+            let genesis = root.id();
+            let knowledge = Id {
+                kind: Kind::Knowledge,
+                bytes: root.identity().knowledge,
+            };
+            writer.insert(&root).unwrap();
+            writer.revalidate(EvaluationLimits::default()).unwrap();
+            writer
+                .save_manual_publication_change(
+                    genesis,
+                    ManualPublicationChange::ApproveUntrusted,
+                    "old scope",
+                )
+                .unwrap();
+            writer
+                .save_manual_publication_change(genesis, ManualPublicationChange::Revoke, "stop")
+                .unwrap();
+            writer
+                .save_pin(knowledge, Some(genesis), "fixture pin")
+                .unwrap();
+            if !new_scope {
+                writer
+                    .save_manual_publication_change(
+                        genesis,
+                        ManualPublicationChange::ApprovePublic,
+                        "old public scope",
+                    )
+                    .unwrap();
+            }
+            let revision = rev(&[], 14, "newly evaluated");
+            writer.insert(&revision).unwrap();
+            writer
+                .save_manual_publication_change(
+                    revision.id(),
+                    ManualPublicationChange::ApprovePublic,
+                    "approval before evaluation",
+                )
+                .unwrap();
+            writer.finish().unwrap();
+            let source = temp.root.join("backup");
+            RecordStore::begin_stopped_backup(
+                &temp.data(),
+                Limits::default(),
+                &source,
+                BackupBudget {
+                    blobs: 0,
+                    bytes: MAX_BYTES,
+                    snapshot_time: TIMEOUT,
+                },
+            )
+            .unwrap()
+            .copy_all_and_complete(TIMEOUT)
+            .unwrap();
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+
+            for (name, rebuilt, trigger, damage) in [
+                (
+                    "old-generation",
+                    false,
+                    Some("retired_disclosure_generations_no_update"),
+                    "UPDATE retired_disclosure_generations SET generation=generation+1",
+                ),
+                (
+                    "old-history",
+                    true,
+                    Some("retired_disclosure_history_no_update"),
+                    "UPDATE retired_disclosure_history SET rules='changed'",
+                ),
+                (
+                    "current-generation",
+                    true,
+                    None,
+                    "UPDATE disclosure_generations SET generation=generation+1",
+                ),
+                (
+                    "missing-scope",
+                    true,
+                    None,
+                    "DELETE FROM disclosure_generations WHERE length(scope_genesis)=32",
+                ),
+                (
+                    "extra-scope",
+                    true,
+                    None,
+                    "INSERT INTO disclosure_generations VALUES(zeroblob(32),X'',zeroblob(32),1)",
+                ),
+                (
+                    "old-namespace",
+                    true,
+                    None,
+                    "UPDATE disclosure_generations SET namespace=(
+                         SELECT namespace FROM retired_disclosure_generations
+                         WHERE length(scope_genesis)=32)
+                     WHERE length(scope_genesis)=32",
+                ),
+                (
+                    "missing-history",
+                    true,
+                    Some("disclosure_history_no_delete"),
+                    "DELETE FROM disclosure_history",
+                ),
+                (
+                    "extra-history",
+                    true,
+                    None,
+                    "INSERT INTO disclosure_history
+                     SELECT namespace,generation+1,record_id,genesis,visible,payload,reason,rules
+                     FROM disclosure_history LIMIT 1",
+                ),
+                (
+                    "changed-history",
+                    true,
+                    Some("disclosure_history_no_update"),
+                    "UPDATE disclosure_history SET rules='changed'",
+                ),
+            ] {
+                if new_scope && !matches!(name, "current-generation" | "missing-history") {
+                    continue;
+                }
+                let destination = temp.root.join(name);
+                let report = if rebuilt {
+                    rebuild_backup_restore_for_review(
+                        &source,
+                        &destination,
+                        0,
+                        MAX_BYTES,
+                        TIMEOUT,
+                        EvaluationLimits::default(),
+                    )
+                    .unwrap()
+                } else {
+                    prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                        .unwrap()
+                };
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                assert_eq!(
+                    table_count(&conn, "retired_disclosure_generations"),
+                    if new_scope { 1 } else { 2 }
+                );
+                if rebuilt {
+                    let generation: i64 = conn
+                        .query_row(
+                            "SELECT generation FROM disclosure_generations WHERE scope_genesis=X''",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(generation, if new_scope { 1 } else { 2 });
+                    assert_eq!(
+                        table_count(&conn, "disclosure_history"),
+                        if new_scope { 1 } else { 2 }
+                    );
+                } else {
+                    assert_eq!(table_count(&conn, "disclosure_history"), 0);
+                }
+                let definition: Option<String> = trigger.map(|name| {
+                    conn.query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?1",
+                        [name],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                });
+                if let Some(trigger) = trigger {
+                    conn.execute_batch(&format!("DROP TRIGGER {trigger}"))
+                        .unwrap();
+                }
+                conn.execute_batch(damage).unwrap();
+                assert!(conn.changes() > 0, "{name}");
+                if let Some(definition) = definition {
+                    conn.execute_batch(&definition).unwrap();
+                }
+                assert!(
+                    !conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                assert!(
+                    matches!(
+                        check_reopened_ordinary_review(
+                            &target,
+                            &destination,
+                            &verified,
+                            rebuilt,
+                            (report.namespace, report.generation)
+                        ),
+                        Err(StorageError::Corrupt)
+                    ),
+                    "new_scope={new_scope}: {name}"
                 );
                 assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
                 assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
