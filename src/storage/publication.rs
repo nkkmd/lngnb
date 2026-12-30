@@ -5,6 +5,7 @@ use super::*;
 mod catalog;
 mod citation_index;
 pub(crate) use citation_index::CitationQuery;
+pub(in crate::storage) use citation_index::check_restored_citation_inputs;
 pub(super) use citation_index::CitationSnapshot;
 pub use citation_index::{CitationDirection, CitationIndexResult, PublicCitation};
 
