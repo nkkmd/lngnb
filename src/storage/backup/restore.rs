@@ -1844,13 +1844,15 @@ fn check_ordinary_saved_settings(
             conn,
             &reference,
             "VALUES ('admin_config'),('history_admin_config'),
-                    ('pin_changes'),('history_pin_by_knowledge'),('auto_publication_changes')",
+                    ('pin_changes'),('history_pin_by_knowledge'),('auto_publication_changes'),
+                    ('revision_first_receipts')",
             deadline,
         )
     })?;
     check_reviewed_admin_config(conn, original, deadline)?;
     check_reviewed_pin_changes(conn, original, deadline)?;
-    check_reviewed_auto_publication_rules(conn, original, deadline)
+    check_reviewed_auto_publication_rules(conn, original, deadline)?;
+    check_reviewed_revision_receipts(conn, original, deadline)
 }
 
 // 現行pinだけでなく、採用・変更・解除の連続性を検査する。
@@ -14442,6 +14444,287 @@ mod tests {
             ));
             assert_eq!(stored_identity(&conn), identity);
             assert_eq!(table_count(&conn, "auto_publication_changes"), 5);
+            check_ordinary_saved_settings(&conn, &original, deadline).unwrap();
+            conn.close().unwrap();
+            original.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_revision_receipts_without_repair() {
+        use crate::storage::{evaluation::tests::rev, tests::fixture};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let root = fixture();
+        let genesis = root.id();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: root.identity().knowledge,
+        };
+        let before = rev(&[], 14, "before");
+        let legacy = rev(&[], 14, "legacy");
+        let first = rev(&[], 14, "first");
+        let isolated = rev(&[], 14, "isolated");
+        let dual = rev(&[], 14, "dual");
+        let late = rev(&[], 14, "late");
+        writer.insert(&root).unwrap();
+        writer.save_pin(knowledge, Some(genesis), "pin").unwrap();
+        writer.insert(&before).unwrap();
+        writer.insert(&legacy).unwrap();
+        writer
+            .save_auto_publication_rule(crate::record::PROFILE, knowledge, genesis, true, "on")
+            .unwrap();
+        writer.insert(&first).unwrap();
+        writer.receive_record(&isolated).unwrap();
+        writer.receive_record(&dual).unwrap();
+        writer
+            .save_auto_publication_rule(crate::record::PROFILE, knowledge, genesis, false, "off")
+            .unwrap();
+        writer
+            .save_auto_publication_rule(
+                crate::record::PROFILE,
+                knowledge,
+                genesis,
+                true,
+                "on again",
+            )
+            .unwrap();
+        writer.insert(&dual).unwrap();
+        writer.receive_record(&dual).unwrap();
+        writer.insert(&late).unwrap();
+        writer.finish().unwrap();
+
+        // 旧来歴なしの保存版を試験用領域で作り、NULL行とは区別する。
+        let conn = Connection::open(temp.data().join(DB)).unwrap();
+        let delete_trigger: String = conn
+            .query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE name='revision_first_receipts_no_delete'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute_batch("DROP TRIGGER revision_first_receipts_no_delete")
+            .unwrap();
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM revision_first_receipts WHERE record_id=?1",
+                [legacy.id().bytes],
+            )
+            .unwrap(),
+            1
+        );
+        conn.execute_batch(&delete_trigger).unwrap();
+        conn.close().unwrap();
+
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        let (first_generation, last_generation, disabled): (i64, i64, i64) = original
+            .query_row(
+                "SELECT min(generation),max(generation),
+                        max(CASE WHEN enabled=0 THEN generation END)
+                 FROM auto_publication_changes",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        original.close().unwrap();
+
+        let damage = |conn: &Connection, name: &str| -> Result<()> {
+            match name {
+                "isolated" | "dual" | "disabled" | "normal" => {
+                    let (id, generation) = match name {
+                        "isolated" => (isolated.id(), last_generation),
+                        "dual" => (dual.id(), last_generation),
+                        "disabled" => (isolated.id(), disabled),
+                        _ => (late.id(), first_generation),
+                    };
+                    let trigger: String = conn.query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE name='revision_first_receipts_no_update'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    conn.execute_batch("DROP TRIGGER revision_first_receipts_no_update")?;
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE revision_first_receipts SET rule_generation=?1 WHERE record_id=?2",
+                            params![generation, id.bytes],
+                        )?,
+                        1
+                    );
+                    conn.execute_batch(&trigger)?;
+                }
+                "missing-null" => {
+                    conn.execute_batch("DROP TRIGGER revision_first_receipts_no_delete")?;
+                    assert_eq!(
+                        conn.execute(
+                            "DELETE FROM revision_first_receipts WHERE record_id=?1",
+                            [before.id().bytes],
+                        )?,
+                        1
+                    );
+                    conn.execute_batch(&delete_trigger)?;
+                }
+                "invented-null" | "genesis-receipt" => {
+                    let id = if name == "invented-null" {
+                        legacy.id()
+                    } else {
+                        genesis
+                    };
+                    assert_eq!(
+                        conn.execute(
+                            "INSERT INTO revision_first_receipts VALUES(?1,NULL)",
+                            [id.bytes],
+                        )?,
+                        1
+                    );
+                }
+                "missing-trigger" => {
+                    conn.execute_batch("DROP TRIGGER revision_first_receipts_no_update")?;
+                }
+                "unknown-view" => conn.execute_batch(
+                    "CREATE VIEW extra_received_view AS SELECT * FROM revision_first_receipts",
+                )?,
+                "unknown-child" => conn.execute_batch(
+                    "CREATE TABLE extra_received_child (
+                     id BLOB REFERENCES revision_first_receipts(record_id))",
+                )?,
+                _ => unreachable!(),
+            }
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            if matches!(
+                name,
+                "isolated" | "dual" | "missing-null" | "invented-null"
+            ) {
+                // 局所検査だけでは区別できない来歴も元DBとの全行比較で拒否する。
+                check_initial_revision_receipts(conn, Instant::now() + TIMEOUT)?;
+            }
+            Ok(())
+        };
+
+        for (name, rebuilt, structural) in [
+            ("isolated", false, false),
+            ("dual", true, false),
+            ("disabled", false, false),
+            ("normal", true, false),
+            ("missing-null", false, false),
+            ("invented-null", true, false),
+            ("genesis-receipt", false, false),
+            ("missing-trigger", true, true),
+            ("unknown-view", false, true),
+            ("unknown-child", false, true),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_eq!(table_count(&conn, "revision_first_receipts"), 5);
+            assert_eq!(table_count(&conn, "publication_changes"), 0);
+            for (record, expected) in [
+                (&before, None),
+                (&first, Some(first_generation)),
+                (&isolated, Some(first_generation)),
+                (&dual, Some(first_generation)),
+                (&late, Some(last_generation)),
+            ] {
+                let actual: Option<i64> = conn
+                    .query_row(
+                        "SELECT rule_generation FROM revision_first_receipts WHERE record_id=?1",
+                        [record.id().bytes],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(actual, expected);
+            }
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM revision_first_receipts WHERE record_id=?1")
+                    .unwrap()
+                    .exists([legacy.id().bytes])
+                    .unwrap()
+            );
+            damage(&conn, name).unwrap();
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let result = check_reopened_ordinary_review(
+                &target,
+                &destination,
+                &verified,
+                rebuilt,
+                (report.namespace, report.generation),
+            );
+            if structural {
+                assert!(
+                    matches!(result, Err(StorageError::UnsupportedFormat)),
+                    "{name}"
+                );
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+            }
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+
+        for (name, before_review) in [("rollback-before", true), ("rollback-after", false)] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let original = open_readonly_database(&source);
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx, "isolated")?;
+                        }
+                        check_ordinary_saved_settings(tx, &original, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(prepared);
+                        damage(tx, "missing-null")?;
+                        check_ordinary_saved_settings(tx, &original, deadline)
+                    }
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
             check_ordinary_saved_settings(&conn, &original, deadline).unwrap();
             conn.close().unwrap();
             original.close().unwrap();
