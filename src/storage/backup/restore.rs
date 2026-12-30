@@ -7867,8 +7867,14 @@ mod tests {
                     "UPDATE metadata_search_index SET visible_scope=zeroblob(32)",
                 ),
                 ("rules", "UPDATE metadata_search_index SET rules='old'"),
-                ("digest", "UPDATE metadata_search_index SET digest=zeroblob(32)"),
-                ("values", "UPDATE metadata_search_index SET values_json='[]'"),
+                (
+                    "digest",
+                    "UPDATE metadata_search_index SET digest=zeroblob(32)",
+                ),
+                (
+                    "values",
+                    "UPDATE metadata_search_index SET values_json='[]'",
+                ),
                 ("consistent-forgery", ""),
                 ("genesis-cache", ""),
                 ("private-cache", ""),
