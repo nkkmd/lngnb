@@ -14608,10 +14608,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
-            if matches!(
-                name,
-                "isolated" | "dual" | "missing-null" | "invented-null"
-            ) {
+            if matches!(name, "isolated" | "dual" | "missing-null" | "invented-null") {
                 // 局所検査だけでは区別できない来歴も元DBとの全行比較で拒否する。
                 check_initial_revision_receipts(conn, Instant::now() + TIMEOUT)?;
             }
