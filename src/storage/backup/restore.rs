@@ -512,6 +512,12 @@ fn check_reopened_ordinary_review(
                         &backup.inventory,
                         backup.deadline,
                     )?;
+                    evaluation::check_restored_evaluation(
+                        conn,
+                        &original,
+                        &backup.inventory,
+                        backup.deadline,
+                    )?;
                 }
                 check_ordinary_review_identity(
                     conn,
@@ -7066,6 +7072,177 @@ mod tests {
             assert!(!destination.join("lock").exists());
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_evaluation_values_despite_matching_audit() {
+        use crate::storage::evaluation::tests::{bytes, key, rev, set};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let genesis = crate::storage::tests::fixture();
+        let good = rev(&[], 14, "verified");
+        let bad = rev(&[], 15, "length conflict");
+        let child = rev(&[bad.id()], 14, "invalid parent");
+        let missing = crate::id::blob_id(b"not held");
+        let mut body = rev(&[], 14, "failed transfer").body().clone();
+        let crate::cbor::Value::Map(fields) = &mut body else {
+            panic!("map");
+        };
+        let payload = &mut fields.iter_mut().find(|(k, _)| k == "payload").unwrap().1;
+        set(
+            payload,
+            "blob_id",
+            crate::cbor::Value::Bytes(missing.bytes.to_vec()),
+        );
+        let failed = LocalRecord::sign(body, &key()).unwrap();
+        for record in [&genesis, &good, &bad, &child, &failed] {
+            writer.insert(record).unwrap();
+        }
+        let body = bytes();
+        let blob = crate::id::blob_id(&body);
+        writer.put_blob(blob, body.as_slice()).unwrap();
+        // 現存する真正本文は過去の転送失敗より優先する。
+        writer.observe_blob_failure(blob, "transfer_failed").unwrap();
+        writer
+            .observe_blob_failure(missing, "transfer_hash_mismatch")
+            .unwrap();
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 1,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        let (_, old_generation, _) = stored_identity(&original);
+
+        for (name, target_id, damage) in [
+            (
+                "validation",
+                bad.id(),
+                "UPDATE evaluations SET validation='valid' WHERE record_id=?1",
+            ),
+            (
+                "payload",
+                good.id(),
+                "UPDATE evaluations SET payload='missing' WHERE record_id=?1",
+            ),
+            (
+                "reason",
+                child.id(),
+                "UPDATE evaluations SET reason='missing_parent' WHERE record_id=?1",
+            ),
+            (
+                "related",
+                child.id(),
+                "UPDATE evaluations SET related=zeroblob(32) WHERE record_id=?1",
+            ),
+            (
+                "payload-reason",
+                failed.id(),
+                "UPDATE evaluations SET payload_reason='transfer_failed' WHERE record_id=?1",
+            ),
+        ] {
+            let destination = temp.root.join(format!("evaluation-values-{name}"));
+            let report = rebuild_backup_restore_for_review(
+                &source,
+                &destination,
+                1,
+                MAX_BYTES,
+                TIMEOUT,
+                EvaluationLimits::default(),
+            )
+            .unwrap();
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            for (id, validation, payload, reason) in [
+                (good.id(), "valid", "verified", None),
+                (
+                    bad.id(),
+                    "invalid",
+                    "unavailable",
+                    Some("declared_length_mismatch"),
+                ),
+                (child.id(), "invalid", "verified", Some("invalid_parent")),
+                (failed.id(), "valid", "unavailable", None),
+            ] {
+                let saved: (String, String, Option<String>) = conn
+                    .query_row(
+                        "SELECT validation,payload,reason FROM evaluations WHERE record_id=?1",
+                        [id.bytes],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (saved.0.as_str(), saved.1.as_str(), saved.2.as_deref()),
+                    (validation, payload, reason)
+                );
+            }
+            assert_eq!(conn.execute(damage, [target_id.bytes]).unwrap(), 1);
+            // 評価行だけでなく新規監査を同じ誤った内容に合わせる。
+            let mut statement = conn
+                .prepare(
+                    "SELECT record_id,validation,payload,reason,related,payload_reason
+                     FROM evaluations WHERE record_id=?1",
+                )
+                .unwrap();
+            let mut rows = statement.query([target_id.bytes]).unwrap();
+            let mut remaining = MAX_BYTES;
+            let value =
+                restored_evaluation_audit_value(rows.next().unwrap().unwrap(), &mut remaining)
+                    .unwrap();
+            drop(rows);
+            drop(statement);
+            assert_eq!(
+                conn.execute(
+                    "UPDATE history SET new_state=?1 WHERE target=?2 AND generation>?3
+                     AND reason='record_dependency_evaluation'",
+                    params![value, target_id.bytes, old_generation],
+                )
+                .unwrap(),
+                1
+            );
+            check_ordinary_review_identity(
+                &conn,
+                &original,
+                true,
+                (report.namespace, report.generation),
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap();
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(
+                matches!(
+                    check_reopened_ordinary_review(
+                        &target,
+                        &destination,
+                        &verified,
+                        true,
+                        (report.namespace, report.generation)
+                    ),
+                    Err(StorageError::Corrupt)
+                ),
+                "{name}"
+            );
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
     #[test]
