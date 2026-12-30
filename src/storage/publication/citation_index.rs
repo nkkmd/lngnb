@@ -730,12 +730,7 @@ mod tests {
         let [a, b, c] = [genesis(0x10), genesis(0x20), genesis(0x30)];
         let target = revision(&a, &[], "target", &[]);
         let absent = revision(&a, &[], "absent target", &[]);
-        let citing = revision(
-            &b,
-            &[],
-            "citing",
-            &[reference(&target), reference(&absent)],
-        );
+        let citing = revision(&b, &[], "citing", &[reference(&target), reference(&absent)]);
         let untrusted = revision(&c, &[], "untrusted", &[reference(&target)]);
         for record in [&a, &b, &c, &target, &citing, &untrusted] {
             writer.insert(record).unwrap();
