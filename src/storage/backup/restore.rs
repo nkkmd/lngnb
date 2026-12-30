@@ -92,7 +92,7 @@ fn prepare_review(
         |bytes| check_capacity(&target, Limits::default(), bytes),
         |tx| {
             check_restore_submission_token_layout(tx, deadline)?;
-            check_ordinary_admin_config(tx, &original, deadline)?;
+            check_ordinary_saved_settings(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
         |tx, prepared| {
@@ -101,7 +101,7 @@ fn prepare_review(
             if prepared {
                 revoke_restored_submission_tokens(tx, deadline)?;
                 check_reviewed_submission_rows(tx, &original, deadline)?;
-                check_ordinary_admin_config(tx, &original, deadline)?;
+                check_ordinary_saved_settings(tx, &original, deadline)?;
                 check_reviewed_blob_ledger_rows(tx, &original, deadline)?;
                 check_reviewed_blob_hold_rows(tx, &original, deadline)?;
                 check_reviewed_record_evidence_rows(tx, &original, deadline)?;
@@ -501,7 +501,7 @@ fn check_reopened_ordinary_review(
                 recheck_original_database(backup)?;
                 check_restore_submission_token_layout(conn, backup.deadline)?;
                 check_reviewed_submission_rows(conn, &original, backup.deadline)?;
-                check_ordinary_admin_config(conn, &original, backup.deadline)?;
+                check_ordinary_saved_settings(conn, &original, backup.deadline)?;
                 // 再評価で生成される根拠や派生台帳と、変更しないBlob台帳を区別する。
                 check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
                 check_reviewed_blob_hold_rows(conn, &original, backup.deadline)?;
@@ -1824,9 +1824,9 @@ fn check_reviewed_admin_config(
     })
 }
 
-// 通常復元では旧schemaにも共通の管理受理設定DDLだけを要求する。
+// 通常復元では旧schemaにも共通の管理受理設定・pin変更DDLを要求する。
 // 初回58の保全専用表は比較基準に含めない。
-fn check_ordinary_admin_config(
+fn check_ordinary_saved_settings(
     conn: &Connection,
     original: &Connection,
     deadline: Instant,
@@ -1843,11 +1843,13 @@ fn check_ordinary_admin_config(
         check_restore_storage_objects(
             conn,
             &reference,
-            "VALUES ('admin_config'),('history_admin_config')",
+            "VALUES ('admin_config'),('history_admin_config'),
+                    ('pin_changes'),('history_pin_by_knowledge')",
             deadline,
         )
     })?;
-    check_reviewed_admin_config(conn, original, deadline)
+    check_reviewed_admin_config(conn, original, deadline)?;
+    check_reviewed_pin_changes(conn, original, deadline)
 }
 
 // 現行pinだけでなく、採用・変更・解除の連続性を検査する。
@@ -13985,7 +13987,7 @@ mod tests {
                 deadline,
                 TEST_BACKUP_TIME,
                 |_| Ok(()),
-                |tx| check_ordinary_admin_config(tx, &original, deadline),
+                |tx| check_ordinary_saved_settings(tx, &original, deadline),
                 |tx, prepared| {
                     assert!(prepared);
                     tx.execute_batch(
@@ -13994,17 +13996,228 @@ mod tests {
                          WHERE generation=(SELECT generation FROM admin_config)",
                     )?;
                     check_initial_admin_config(tx, deadline)?;
-                    check_ordinary_admin_config(tx, &original, deadline)
+                    check_ordinary_saved_settings(tx, &original, deadline)
                 }
             ),
             Err(StorageError::Corrupt)
         ));
         assert_eq!(stored_identity(&conn), identity);
-        check_ordinary_admin_config(&conn, &original, deadline).unwrap();
+        check_ordinary_saved_settings(&conn, &original, deadline).unwrap();
         assert!(!destination.join("lock").exists());
         conn.close().unwrap();
         original.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_pin_history_without_repair() {
+        use crate::{cbor::Value, storage::tests::fixture};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let root = fixture();
+        let first = root.id();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: root.identity().knowledge,
+        };
+        // 公開試験鍵のみを用い、同一Knowledgeの別Genesisを作る。
+        let key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+        let mut body = root.body().clone();
+        let Value::Map(fields) = &mut body else {
+            panic!("Genesis body");
+        };
+        for (name, value) in fields {
+            if name == "publisher_public_key" {
+                *value = Value::Bytes(key.verifying_key().to_bytes().to_vec());
+            }
+        }
+        let replacement = LocalRecord::sign(body, &key).unwrap();
+        let second = replacement.id();
+        for record in [&root, &replacement] {
+            writer.insert(record).unwrap();
+        }
+        for target in [Some(first), Some(second), None, Some(second)] {
+            assert!(writer.save_pin(knowledge, target, "fixture pin").unwrap());
+        }
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+
+        for (name, rebuilt, structural) in [
+            ("consistent-pin", false, false),
+            ("missing-pin", true, false),
+            ("changed-index", true, true),
+            ("unknown-trigger", false, true),
+            ("unknown-child", false, true),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_eq!(table_count(&conn, "pin_changes"), 4);
+            assert_eq!(pin::load_pin(&conn, knowledge).unwrap(), Some(second));
+            match name {
+                "consistent-pin" => {
+                    let trigger: String = conn
+                        .query_row(
+                            "SELECT sql FROM main.sqlite_schema
+                             WHERE name='pin_changes_no_update'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    conn.execute_batch("DROP TRIGGER pin_changes_no_update")
+                        .unwrap();
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE pin_changes SET new_genesis=?1
+                             WHERE generation=(SELECT max(generation) FROM pin_changes)",
+                            [first.bytes],
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    conn.execute_batch(&trigger).unwrap();
+                    // 局所的に正当な別Genesisの採用も元DBとの比較で拒否する。
+                    check_initial_pin_changes(&conn, Instant::now() + TIMEOUT).unwrap();
+                }
+                "missing-pin" => {
+                    let trigger: String = conn
+                        .query_row(
+                            "SELECT sql FROM main.sqlite_schema
+                             WHERE name='pin_changes_no_delete'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    conn.execute_batch("DROP TRIGGER pin_changes_no_delete")
+                        .unwrap();
+                    assert_eq!(
+                        conn.execute("DELETE FROM pin_changes WHERE new_genesis IS NULL", [])
+                            .unwrap(),
+                        1
+                    );
+                    conn.execute_batch(&trigger).unwrap();
+                }
+                "changed-index" => conn
+                    .execute_batch(
+                        "DROP INDEX history_pin_by_knowledge;
+                         CREATE INDEX history_pin_by_knowledge ON history(target,generation)",
+                    )
+                    .unwrap(),
+                "unknown-trigger" => conn
+                    .execute_batch(
+                        "CREATE TRIGGER extra_pin AFTER UPDATE ON storage_state
+                         BEGIN DELETE FROM pin_changes; END",
+                    )
+                    .unwrap(),
+                "unknown-child" => conn
+                    .execute_batch(
+                        "CREATE TABLE extra_pin_child (
+                         generation INTEGER REFERENCES pin_changes(generation))",
+                    )
+                    .unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let result = check_reopened_ordinary_review(
+                &target,
+                &destination,
+                &verified,
+                rebuilt,
+                (report.namespace, report.generation),
+            );
+            if structural {
+                assert!(
+                    matches!(result, Err(StorageError::UnsupportedFormat)),
+                    "{name}"
+                );
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+            }
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+
+        let destination = temp.root.join("rollback");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = open_readonly_database(&source);
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let identity = stored_identity(&conn);
+        let deadline = Instant::now() + TIMEOUT;
+        assert!(matches!(
+            mark_restore_for_review_with_checks(
+                &mut conn,
+                deadline,
+                TEST_BACKUP_TIME,
+                |_| Ok(()),
+                |tx| check_ordinary_saved_settings(tx, &original, deadline),
+                |tx, prepared| {
+                    assert!(prepared);
+                    let trigger: String = tx.query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE name='pin_changes_no_update'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    tx.execute_batch("DROP TRIGGER pin_changes_no_update")?;
+                    tx.execute(
+                        "UPDATE pin_changes SET new_genesis=?1
+                         WHERE generation=(SELECT max(generation) FROM pin_changes)",
+                        [first.bytes],
+                    )?;
+                    tx.execute_batch(&trigger)?;
+                    check_initial_pin_changes(tx, deadline)?;
+                    check_ordinary_saved_settings(tx, &original, deadline)
+                }
+            ),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stored_identity(&conn), identity);
+        assert_eq!(pin::load_pin(&conn, knowledge).unwrap(), Some(second));
+        check_ordinary_saved_settings(&conn, &original, deadline).unwrap();
+        conn.close().unwrap();
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     fn backup_with_quarantine_retention(
