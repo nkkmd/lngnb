@@ -1844,12 +1844,13 @@ fn check_ordinary_saved_settings(
             conn,
             &reference,
             "VALUES ('admin_config'),('history_admin_config'),
-                    ('pin_changes'),('history_pin_by_knowledge')",
+                    ('pin_changes'),('history_pin_by_knowledge'),('auto_publication_changes')",
             deadline,
         )
     })?;
     check_reviewed_admin_config(conn, original, deadline)?;
-    check_reviewed_pin_changes(conn, original, deadline)
+    check_reviewed_pin_changes(conn, original, deadline)?;
+    check_reviewed_auto_publication_rules(conn, original, deadline)
 }
 
 // 現行pinだけでなく、採用・変更・解除の連続性を検査する。
@@ -14218,6 +14219,235 @@ mod tests {
         original.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_auto_publication_rules_without_repair() {
+        use crate::storage::{evaluation::tests::rev, tests::fixture};
+
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let root = fixture();
+        let genesis = root.id();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: root.identity().knowledge,
+        };
+        writer.insert(&root).unwrap();
+        writer.save_pin(knowledge, Some(genesis), "pin").unwrap();
+        // 規則有効化前の版には遡及適用しない。
+        let before = rev(&[], 14, "before rule");
+        writer.insert(&before).unwrap();
+        for enabled in [true, false, true] {
+            assert!(
+                writer
+                    .save_auto_publication_rule(
+                        crate::record::PROFILE,
+                        knowledge,
+                        genesis,
+                        enabled,
+                        "fixture rule",
+                    )
+                    .unwrap()
+            );
+        }
+        writer.save_pin(knowledge, None, "release").unwrap();
+        writer.save_pin(knowledge, Some(genesis), "repin").unwrap();
+        assert!(
+            writer
+                .save_auto_publication_rule(
+                    crate::record::PROFILE,
+                    knowledge,
+                    genesis,
+                    true,
+                    "enable again",
+                )
+                .unwrap()
+        );
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+
+        let damage = |conn: &Connection, name: &str| -> Result<()> {
+            match name {
+                "consistent-missing" | "missing-release" | "invalid-transition" => {
+                    let (trigger_name, change) = match name {
+                        "consistent-missing" => (
+                            "auto_publication_changes_no_delete",
+                            "DELETE FROM auto_publication_changes
+                             WHERE generation=(SELECT max(generation) FROM auto_publication_changes)",
+                        ),
+                        "missing-release" => (
+                            "auto_publication_changes_no_delete",
+                            "DELETE FROM auto_publication_changes
+                             WHERE generation IN (
+                                 SELECT generation FROM pin_changes WHERE new_genesis IS NULL
+                             )",
+                        ),
+                        _ => (
+                            "auto_publication_changes_no_update",
+                            "UPDATE auto_publication_changes SET enabled=0
+                             WHERE generation=(SELECT max(generation) FROM auto_publication_changes)",
+                        ),
+                    };
+                    let trigger: String = conn.query_row(
+                        "SELECT sql FROM main.sqlite_schema WHERE name=?1",
+                        [trigger_name],
+                        |r| r.get(0),
+                    )?;
+                    if name == "consistent-missing" {
+                        // 最後の規則には受信来歴も公開決定も参照しない。
+                        // 対応監査の種別も変えると、局所規則検査だけでは欠損を判別できない。
+                        assert_eq!(
+                            conn.execute(
+                                "UPDATE history SET new_state='fixture_other_operation'
+                                 WHERE generation=(
+                                     SELECT max(generation) FROM auto_publication_changes
+                                 )",
+                                [],
+                            )?,
+                            1
+                        );
+                    }
+                    conn.execute_batch(&format!("DROP TRIGGER {trigger_name}"))?;
+                    assert_eq!(conn.execute(change, [])?, 1);
+                    conn.execute_batch(&trigger)?;
+                    if name == "consistent-missing" {
+                        check_initial_auto_publication_rules(conn, Instant::now() + TIMEOUT)?;
+                    }
+                }
+                "changed-index" => conn.execute_batch(
+                    "DROP INDEX auto_publication_scope;
+                     CREATE INDEX auto_publication_scope ON auto_publication_changes(generation)",
+                )?,
+                "unknown-trigger" => conn.execute_batch(
+                    "CREATE TRIGGER extra_rule AFTER UPDATE ON storage_state
+                     BEGIN DELETE FROM auto_publication_changes; END",
+                )?,
+                "unknown-view" => conn.execute_batch(
+                    "CREATE VIEW extra_rule_view AS SELECT * FROM auto_publication_changes",
+                )?,
+                "unknown-child" => conn.execute_batch(
+                    "CREATE TABLE extra_rule_child (
+                     generation INTEGER REFERENCES auto_publication_changes(generation))",
+                )?,
+                _ => unreachable!(),
+            }
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            Ok(())
+        };
+
+        for (name, rebuilt, structural) in [
+            ("consistent-missing", false, false),
+            ("missing-release", true, false),
+            ("invalid-transition", false, false),
+            ("changed-index", true, true),
+            ("unknown-trigger", false, true),
+            ("unknown-view", true, true),
+            ("unknown-child", false, true),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            assert_eq!(table_count(&conn, "auto_publication_changes"), 5);
+            assert_eq!(table_count(&conn, "publication_changes"), 0);
+            assert_eq!(table_count(&conn, "revision_first_receipts"), 1);
+            let received: Option<i64> = conn
+                .query_row(
+                    "SELECT rule_generation FROM revision_first_receipts WHERE record_id=?1",
+                    [before.id().bytes],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(received, None);
+            damage(&conn, name).unwrap();
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let result = check_reopened_ordinary_review(
+                &target,
+                &destination,
+                &verified,
+                rebuilt,
+                (report.namespace, report.generation),
+            );
+            if structural {
+                assert!(
+                    matches!(result, Err(StorageError::UnsupportedFormat)),
+                    "{name}"
+                );
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)), "{name}");
+            }
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+
+        // namespace更新前と確定前の両方で同じ独立検査により巻戻す。
+        for (name, before_review) in [("rollback-before", true), ("rollback-after", false)] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let original = open_readonly_database(&source);
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx, "consistent-missing")?;
+                        }
+                        check_ordinary_saved_settings(tx, &original, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(prepared);
+                        damage(tx, "consistent-missing")?;
+                        check_ordinary_saved_settings(tx, &original, deadline)
+                    }
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            assert_eq!(table_count(&conn, "auto_publication_changes"), 5);
+            check_ordinary_saved_settings(&conn, &original, deadline).unwrap();
+            conn.close().unwrap();
+            original.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
     fn backup_with_quarantine_retention(
