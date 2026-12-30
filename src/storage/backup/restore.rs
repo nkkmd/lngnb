@@ -94,11 +94,13 @@ fn prepare_review(
             check_restore_submission_token_layout(tx, deadline)?;
             check_ordinary_saved_settings(tx, &original, deadline)?;
             check_ordinary_inheritance_copy(tx, &original, deadline)?;
+            check_ordinary_source_settings(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
         |tx, prepared| {
             check_restore_submission_token_layout(tx, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)?;
+            check_ordinary_source_settings(tx, &original, deadline)?;
             if prepared {
                 revoke_restored_submission_tokens(tx, deadline)?;
                 check_reviewed_submission_rows(tx, &original, deadline)?;
@@ -506,6 +508,7 @@ fn check_reopened_ordinary_review(
                 check_restore_submission_token_layout(conn, backup.deadline)?;
                 check_reviewed_submission_rows(conn, &original, backup.deadline)?;
                 check_ordinary_saved_settings(conn, &original, backup.deadline)?;
+                check_ordinary_source_settings(conn, &original, backup.deadline)?;
                 // 再評価で生成される根拠や派生台帳と、変更しないBlob台帳を区別する。
                 check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
                 check_reviewed_blob_hold_rows(conn, &original, backup.deadline)?;
@@ -3019,6 +3022,24 @@ fn check_reviewed_source_settings(
     original: &Connection,
     deadline: Instant,
 ) -> Result<()> {
+    check_source_setting_rows(conn, original, true, deadline)
+}
+
+// 通常復元・候補保存では元schemaの導入範囲を変えない。
+fn check_ordinary_source_settings(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    check_source_setting_rows(conn, original, false, deadline)
+}
+
+fn check_source_setting_rows(
+    conn: &Connection,
+    original: &Connection,
+    initial_layout: bool,
+    deadline: Instant,
+) -> Result<()> {
     let now = Instant::now();
     let limits = Limits::default();
     let budget = limits
@@ -3042,11 +3063,17 @@ fn check_reviewed_source_settings(
                 check_time(deadline)?;
                 let query = format!("SELECT * FROM main.{table} ORDER BY {order}");
                 if version < since {
-                    if original
-                        .prepare("SELECT 1 FROM main.sqlite_schema WHERE name=?1")?
-                        .exists([table])?
-                        || conn.prepare(&query)?.exists([])?
-                    {
+                    let has_object = |db: &Connection| -> Result<bool> {
+                        Ok(db
+                            .prepare("SELECT 1 FROM main.sqlite_schema WHERE lower(name)=?1")?
+                            .exists([table])?)
+                    };
+                    let unexpected_target = if initial_layout {
+                        conn.prepare(&query)?.exists([])?
+                    } else {
+                        has_object(conn)?
+                    };
+                    if has_object(original)? || unexpected_target {
                         return Err(StorageError::Corrupt);
                     }
                 } else {
@@ -13094,6 +13121,217 @@ mod tests {
         .copy_all_and_complete(TIMEOUT)
         .unwrap();
         backup
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_source_settings_without_repair() {
+        use crate::replication::listing::{Mode, Scope, Selection};
+        use std::num::NonZeroU32;
+
+        let temp = Temp::new();
+        let sources = register_sources(&temp);
+        let genesis = crate::storage::tests::fixture();
+        let selection = Selection {
+            knowledge: Id {
+                kind: Kind::Knowledge,
+                bytes: genesis.identity().knowledge,
+            },
+            genesis: genesis.id(),
+            scope: Scope::Public,
+            mode: Mode::Metadata,
+        };
+        assert!(
+            RecordStore::set_source_schedule(
+                &temp.data(),
+                sources[0].name(),
+                selection,
+                NonZeroU32::new(120),
+            )
+            .unwrap()
+            .unwrap()
+            .changed
+        );
+        assert_eq!(
+            RecordStore::set_source_freshness_disclosure(
+                &temp.data(),
+                sources[0].name(),
+                selection,
+                true,
+            )
+            .unwrap(),
+            Some(true)
+        );
+        // 旧監査はKnowledge単位。個別modeの過去の真正性は束縛しない。
+        let conn = Connection::open(temp.data().join(DB)).unwrap();
+        conn.execute_batch(
+            "UPDATE history SET reason='source_freshness_disclosed'
+             WHERE reason GLOB 'source_freshness_disclosed:*'",
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        for (name, change, rebuilt) in [
+            (
+                "time",
+                "UPDATE replication_schedules SET configured_at='2000-01-01T00:00:00.000Z'",
+                true,
+            ),
+            (
+                "mode",
+                "UPDATE replication_public_scopes SET mode='with_payloads'",
+                false,
+            ),
+            (
+                "url",
+                "UPDATE replication_sources SET url='https://example.net' WHERE name='first'",
+                false,
+            ),
+            (
+                "scope-missing",
+                "DELETE FROM replication_public_scopes",
+                true,
+            ),
+            (
+                "ref",
+                "UPDATE replication_public_sources SET source_ref=zeroblob(32)",
+                false,
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            assert_eq!(report.legacy_public_observations.len(), 1);
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            check_ordinary_source_settings(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+            assert_eq!(conn.execute(change, []).unwrap(), 1);
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            if matches!(name, "time" | "mode") {
+                let deadline = Instant::now() + TIMEOUT;
+                let generations = source_registry::checked_generations(&conn, deadline).unwrap();
+                source_listing::checked_schedule_generations(&conn, &generations, deadline)
+                    .unwrap();
+                source_listing::checked_public_observations(&conn, &generations, deadline).unwrap();
+            }
+            assert!(matches!(
+                check_ordinary_source_settings(&conn, &original, Instant::now() + TIMEOUT),
+                Err(StorageError::Corrupt)
+            ));
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(matches!(
+                check_reopened_ordinary_review(
+                    &target,
+                    &destination,
+                    &verified,
+                    rebuilt,
+                    (report.namespace, report.generation),
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        for before_review in [true, false] {
+            let destination = temp.root.join(format!("rollback-{before_review}"));
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            let damage = |tx: &Transaction<'_>| -> Result<()> {
+                tx.execute(
+                    "UPDATE replication_public_scopes SET mode='with_payloads'",
+                    [],
+                )?;
+                Ok(())
+            };
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx)?;
+                        }
+                        check_ordinary_source_settings(tx, &original, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(prepared);
+                        damage(tx)?;
+                        check_ordinary_source_settings(tx, &original, deadline)
+                    }
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_source_settings(&conn, &original, deadline).unwrap();
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_source_settings_rejects_unintroduced_table() {
+        let temp = Temp::new();
+        let (source, _) = backup_with_sources(&temp);
+        let destination = temp.root.join("restore");
+        prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = open_readonly_database(&source);
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        assert_eq!(
+            source_registry::schema_version(&original).unwrap(),
+            SCHEMA_VERSION
+        );
+        check_ordinary_source_settings(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+        conn.execute_batch("CREATE TABLE replication_schedules (unexpected INTEGER)")
+            .unwrap();
+        assert!(matches!(
+            check_ordinary_source_settings(&conn, &original, Instant::now() + TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        conn.close().unwrap();
+        original.close().unwrap();
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
