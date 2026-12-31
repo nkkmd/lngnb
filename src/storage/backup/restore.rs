@@ -95,15 +95,15 @@ fn prepare_review(
             check_ordinary_saved_settings(tx, &original, deadline)?;
             check_ordinary_inheritance_copy(tx, &original, deadline)?;
             check_ordinary_source_layout(tx, &original, false, deadline)?;
-            check_ordinary_source_rows(tx, &original, deadline)?;
+            check_ordinary_source_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
         |tx, prepared| {
             check_restore_submission_token_layout(tx, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)?;
             check_ordinary_source_layout(tx, &original, !prepared, deadline)?;
-            check_ordinary_source_rows(tx, &original, deadline)?;
             if prepared {
+                check_ordinary_source_rows(tx, &original, deadline)?;
                 revoke_restored_submission_tokens(tx, deadline)?;
                 check_reviewed_submission_rows(tx, &original, deadline)?;
                 check_ordinary_saved_settings(tx, &original, deadline)?;
@@ -112,6 +112,7 @@ fn prepare_review(
                 check_reviewed_record_evidence_rows(tx, &original, deadline)?;
                 check_reviewed_relist_inheritance(tx, &original, deadline)?;
             } else {
+                check_ordinary_source_copy(tx, &original, deadline)?;
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
             // 分離前の準備形式では元資格の状態を変えない。
@@ -926,7 +927,8 @@ fn check_ordinary_source_layout(
     source_listing::prepare_ordinary_reference_schema(&tx, version)?;
     tx.commit()?;
     const TARGETS: &str = "VALUES ('replication_sources'),('replication_schedules'),
-        ('replication_public_sources'),('replication_public_scopes'),('replication_listings')";
+        ('replication_public_sources'),('replication_public_scopes'),('replication_listings'),
+        ('replication_listing_progress'),('replication_listing_pages')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -3065,7 +3067,7 @@ fn check_reviewed_source_settings(
     original: &Connection,
     deadline: Instant,
 ) -> Result<()> {
-    check_source_rows(conn, original, true, deadline)
+    check_source_rows(conn, original, true, false, deadline)
 }
 
 // 通常復元・候補保存では元schemaの導入範囲と旧確定一覧の全行を維持する。
@@ -3074,13 +3076,24 @@ fn check_ordinary_source_rows(
     original: &Connection,
     deadline: Instant,
 ) -> Result<()> {
-    check_source_rows(conn, original, false, deadline)
+    check_source_rows(conn, original, false, false, deadline)
+}
+
+// 未完了一覧は正常経路の失効判定前と、候補保存のみの場合に全行を維持する。
+// 正常経路の除去後に元の全行一致を要求してはいけない。
+fn check_ordinary_source_copy(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    check_source_rows(conn, original, false, true, deadline)
 }
 
 fn check_source_rows(
     conn: &Connection,
     original: &Connection,
     initial_layout: bool,
+    preserve_progress: bool,
     deadline: Instant,
 ) -> Result<()> {
     let now = Instant::now();
@@ -3107,7 +3120,25 @@ fn check_source_rows(
                     COMPLETE_LISTING_SCHEMA_VERSION,
                     "1,2,3,4,5,6",
                 ),
+                (
+                    "replication_listing_progress",
+                    LISTING_PROGRESS_SCHEMA_VERSION,
+                    "1",
+                ),
+                (
+                    "replication_listing_pages",
+                    LISTING_PROGRESS_SCHEMA_VERSION,
+                    "1,2",
+                ),
             ] {
+                if !preserve_progress
+                    && matches!(
+                        table,
+                        "replication_listing_progress" | "replication_listing_pages"
+                    )
+                {
+                    continue;
+                }
                 // 初回58では不整合な確定一覧を独立保全表に分離済み。
                 // 通常経路だけで元の確定一覧そのものの全行一致を要求する。
                 if initial_layout && table == "replication_listings" {
@@ -4784,6 +4815,9 @@ mod tests {
         let conn = open_readonly_database(&destination);
         assert_eq!(table_count(&conn, "restore_relist_candidates"), 1);
         assert_eq!(table_count(&conn, "replication_listing_pages"), 2);
+        let original = open_readonly_database(&source);
+        check_ordinary_source_copy(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+        original.close().unwrap();
         assert!(matches!(
             check_format(&conn, SqlInspectionBudget::default()),
             Err(StorageError::UnsupportedFormat)
@@ -13512,6 +13546,86 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_restore_rechecks_progress_copy_before_discard_or_staging() {
+        for (candidate, before_review, change) in [
+            (
+                false,
+                true,
+                "UPDATE replication_listing_progress SET expires_at='9998-01-01T00:00:00.000Z'
+                 WHERE id=1",
+            ),
+            (
+                false,
+                true,
+                "UPDATE replication_listing_pages SET ids=zeroblob(32) WHERE progress=1",
+            ),
+            (
+                true,
+                false,
+                "DELETE FROM replication_listing_pages WHERE progress=2",
+            ),
+            (
+                true,
+                false,
+                "UPDATE replication_listing_progress SET expires_at='9998-01-01T00:00:00.000Z'
+                 WHERE id=1",
+            ),
+        ] {
+            let temp = Temp::new();
+            let source = if candidate {
+                backup_with_listing_damage(
+                    &temp,
+                    "UPDATE replication_listings SET record_ids=zeroblob(64)",
+                )
+            } else {
+                backup_with_listings(&temp)
+            };
+            let original_bytes = stdfs::read(source.join(DB)).unwrap();
+            let original = open_readonly_database(&source);
+            let destination = temp.root.join("restore");
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            let damage = |tx: &Transaction<'_>| -> Result<()> {
+                assert_eq!(tx.execute(change, [])?, 1);
+                assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                Ok(())
+            };
+            check_ordinary_source_copy(&conn, &original, deadline).unwrap();
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx)?;
+                        }
+                        check_ordinary_source_copy(tx, &original, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(!prepared);
+                        check_ordinary_source_layout(tx, &original, true, deadline)?;
+                        check_ordinary_source_copy(tx, &original, deadline)?;
+                        damage(tx)?;
+                        check_ordinary_source_copy(tx, &original, deadline)
+                    }
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+            check_ordinary_source_copy(&conn, &original, deadline).unwrap();
+            conn.close().unwrap();
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+            assert!(!destination.join("lock").exists());
+        }
+    }
+
+    #[test]
     fn ordinary_source_layout_rejects_wrong_complete_listing_limit() {
         for (version, expected, wrong) in [
             (COMPLETE_LISTING_SCHEMA_VERSION, "320000", "3200000"),
@@ -13656,6 +13770,24 @@ mod tests {
             (
                 "extra-column",
                 "ALTER TABLE replication_schedules ADD COLUMN extra TEXT",
+                false,
+            ),
+            (
+                "progress-index",
+                "CREATE INDEX extra_progress_index ON replication_listing_progress(started_at)",
+                false,
+            ),
+            (
+                "page-trigger",
+                "CREATE TRIGGER extra_page_trigger AFTER INSERT ON records
+                 BEGIN DELETE FROM replication_listing_pages; END;",
+                true,
+            ),
+            (
+                "page-child",
+                "CREATE TABLE extra_page_child (
+                     id INTEGER,offset INTEGER,
+                     FOREIGN KEY(id,offset) REFERENCES replication_listing_pages(progress,offset))",
                 false,
             ),
         ] {
