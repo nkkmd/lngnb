@@ -981,7 +981,7 @@ fn check_ordinary_source_layout(
     })
 }
 
-// 一次台帳・検査用構造・保持整理台帳は元の通常版のDDLで照合する。
+// 一次台帳・検査用構造・保持整理・受付台帳は元の通常版のDDLで照合する。
 // 正常経路では退役開示履歴からRecordへの参照が増える。候補保存だけでは増えない。
 fn check_ordinary_storage_layout(
     conn: &Connection,
@@ -1005,7 +1005,8 @@ fn check_ordinary_storage_layout(
         ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files'),
         ('manual_blob_holds'),('temporary_blob_holds'),('open_blob_charges'),
         ('blob_cleanup_plans'),('blob_cleanup_runs'),('blob_receipt_facts'),
-        ('quarantine_blob_usage'),('history_blob_retention')";
+        ('quarantine_blob_usage'),('history_blob_retention'),
+        ('submission_receipts'),('submission_rate_events')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -7102,6 +7103,17 @@ mod tests {
                  BEGIN DELETE FROM manual_blob_holds; END",
                 "CREATE VIEW extra_hold_view AS SELECT * FROM blob_cleanup_runs",
                 "CREATE TABLE extra_hold_child (id BLOB REFERENCES temporary_blob_holds(hold_id))",
+                "ALTER TABLE submission_receipts ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE submission_rate_events ADD COLUMN unexpected INTEGER",
+                "DROP INDEX submission_receipt_blob_link",
+                "DROP INDEX submission_receipt_link_ref",
+                "DROP INDEX submission_record_receipt_expiry;
+                 CREATE INDEX submission_record_receipt_expiry ON submission_receipts(received_at,id)",
+                "CREATE INDEX extra_rate_index ON submission_rate_events(tick)",
+                "CREATE TRIGGER extra_rate_trigger AFTER INSERT ON history
+                 BEGIN DELETE FROM submission_rate_events; END",
+                "CREATE VIEW extra_receipt_view AS SELECT * FROM submission_receipts",
+                "CREATE TABLE extra_receipt_child (id BLOB REFERENCES submission_receipts(id))",
             ] {
                 let tx = conn.transaction().unwrap();
                 tx.execute_batch(damage).unwrap();
@@ -7128,6 +7140,55 @@ mod tests {
             ));
             for db in [&original, &conn] {
                 db.execute_batch("ROLLBACK TO same_hold_layout; RELEASE same_hold_layout")
+                    .unwrap();
+            }
+            // 正当な自己参照を削除時cascadeへ置換しても、空表なら行違反はない。
+            let mut statement = original
+                .prepare(
+                    "SELECT sql FROM main.sqlite_schema
+                     WHERE tbl_name='submission_receipts' AND sql IS NOT NULL
+                     ORDER BY type DESC,name",
+                )
+                .unwrap();
+            let definitions = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(definitions.len(), 4);
+            drop(statement);
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("DROP TABLE submission_receipts").unwrap();
+            for definition in &definitions {
+                tx.execute_batch(&definition.replace(
+                    "REFERENCES submission_receipts(hold_id)",
+                    "REFERENCES submission_receipts(hold_id) ON DELETE CASCADE",
+                ))
+                .unwrap();
+            }
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(
+                check_ordinary_storage_layout(&tx, &original, false, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            tx.rollback().unwrap();
+            for db in [&original, &conn] {
+                db.execute_batch(
+                    "SAVEPOINT same_receipt_layout; DROP INDEX submission_receipt_link_ref",
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            for db in [&original, &conn] {
+                db.execute_batch("ROLLBACK TO same_receipt_layout; RELEASE same_receipt_layout")
                     .unwrap();
             }
             // 双方が同じ誤った構造でも通常DDLと一致しなければ拒否する。
@@ -10398,6 +10459,174 @@ mod tests {
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
         assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_submission_receipt_layout_without_repair() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        for candidate in [false, true] {
+            let temp = Temp::new();
+            register_sources(&temp);
+            let mut writer = RecordStore::open(&temp.data(), Limits::default())
+                .unwrap()
+                .begin()
+                .unwrap();
+            let (_, verifier) = writer.issue_submission_token(None, None).unwrap();
+            for source in [
+                SubmissionSource::Open("127.0.0.1".parse().unwrap()),
+                SubmissionSource::Restricted(verifier),
+            ] {
+                assert!(
+                    writer
+                        .reserve_submission_attempt(source, &SubmissionRateLimits::default())
+                        .unwrap()
+                );
+            }
+            let body = bytes();
+            let (_, receipt) = writer
+                .receive_blob_submission(
+                    crate::id::blob_id(&body),
+                    body.as_slice(),
+                    60,
+                    TemporaryLimits::default(),
+                    None,
+                    100,
+                )
+                .unwrap();
+            writer
+                .receive_record_submission(
+                    &rev(&[], 14, "restore receipt layout"),
+                    Some((&receipt.id, &receipt.secret)),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+            let source = backup_registered_sources_with_blob_budget(
+                &temp,
+                if candidate {
+                    "UPDATE replication_listings SET record_ids=zeroblob(64)"
+                } else {
+                    ""
+                },
+                1,
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
+            let original = verify::open_database(&verified.database).unwrap();
+            assert_eq!(table_count(&original, "submission_receipts"), 2);
+            assert_eq!(table_count(&original, "submission_rate_events"), 2);
+            for before_review in [true, false] {
+                let destination = temp.root.join(format!("receipt-rollback-{before_review}"));
+                prepare_backup_restore(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                let identity = stored_identity(&conn);
+                let deadline = Instant::now() + TIMEOUT;
+                let damage = |tx: &Transaction<'_>| -> Result<()> {
+                    tx.execute_batch(
+                        "CREATE TRIGGER extra_rate_trigger AFTER INSERT ON history
+                         BEGIN DELETE FROM submission_rate_events; END",
+                    )?;
+                    Ok(())
+                };
+                assert!(matches!(
+                    mark_restore_for_review_with_checks(
+                        &mut conn,
+                        deadline,
+                        TEST_BACKUP_TIME,
+                        |_| Ok(()),
+                        |tx| {
+                            if before_review {
+                                damage(tx)?;
+                            }
+                            check_ordinary_storage_layout(tx, &original, false, false, deadline)
+                        },
+                        |tx, prepared| {
+                            assert_eq!(prepared, !candidate);
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )?;
+                            damage(tx)?;
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )
+                        }
+                    ),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert_eq!(stored_identity(&conn), identity);
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
+                check_submission_token_copy(&conn, &original, deadline, false).unwrap();
+                assert_eq!(table_count(&conn, "submission_receipts"), 2);
+                assert_eq!(table_count(&conn, "submission_rate_events"), 2);
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            let destination = temp.root.join("review");
+            if candidate {
+                assert!(matches!(
+                    prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+                    Err(StorageError::RestoreRelistPending)
+                ));
+                let conn = open_staging_database_for_check(&destination);
+                let deadline = Instant::now() + TIMEOUT;
+                check_ordinary_storage_layout(&conn, &original, true, false, deadline).unwrap();
+                check_submission_token_copy(&conn, &original, deadline, false).unwrap();
+                assert_eq!(table_count(&conn, "submission_receipts"), 2);
+                assert_eq!(table_count(&conn, "submission_rate_events"), 2);
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            } else {
+                let report = rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    1,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap();
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                let deadline = Instant::now() + TIMEOUT;
+                check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
+                check_reviewed_submission_rows(&conn, &original, deadline).unwrap();
+                conn.execute_batch("DROP INDEX submission_receipt_link_ref")
+                    .unwrap();
+                // 保存行と参照先が一致していても索引欠損を検出する。
+                check_reviewed_submission_rows(&conn, &original, deadline).unwrap();
+                assert!(matches!(
+                    check_ordinary_storage_layout(&conn, &original, false, true, deadline),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert!(
+                    !conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                assert!(matches!(
+                    check_reopened_ordinary_review(
+                        &target,
+                        &destination,
+                        &verified,
+                        true,
+                        (report.namespace, report.generation),
+                        report.progress_checked_at.as_deref(),
+                    ),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                assert!(!destination.join("lock").exists());
+            }
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
     }
 
     #[test]
