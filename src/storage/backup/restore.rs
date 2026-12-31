@@ -950,7 +950,7 @@ fn check_ordinary_source_layout(
         ('replication_public_sources'),('replication_public_scopes'),('replication_listings'),
         ('replication_listing_progress'),('replication_listing_pages'),
         ('replication_listing_observations'),('replication_parent_frontier'),
-        ('replication_record_attempts')";
+        ('replication_record_attempts'),('replication_schedule_attempts')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -3158,6 +3158,11 @@ fn check_source_rows(
                     "1,2,3,4,5,6,7",
                 ),
                 (
+                    "replication_schedule_attempts",
+                    SOURCE_ATTEMPT_SCHEMA_VERSION,
+                    "1,2,3,4,5,6",
+                ),
+                (
                     "replication_listing_progress",
                     LISTING_PROGRESS_SCHEMA_VERSION,
                     "1",
@@ -3185,6 +3190,7 @@ fn check_source_rows(
                             | "replication_listing_observations"
                             | "replication_parent_frontier"
                             | "replication_record_attempts"
+                            | "replication_schedule_attempts"
                     )
                 {
                     continue;
@@ -14099,6 +14105,279 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_restore_rechecks_schedule_attempts_without_repair() {
+        let temp = Temp::new();
+        let source = backup_with_schedule_attempt_mode(
+            &temp,
+            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+            crate::replication::listing::Mode::WithPayloads,
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        for (name, change, rebuilt, layout) in [
+            (
+                "attempt-time",
+                "UPDATE replication_schedule_attempts SET last_clock=last_clock+1,
+                 next_attempt=next_attempt+1",
+                false,
+                false,
+            ),
+            (
+                "attempt-outcome",
+                "UPDATE replication_schedule_attempts SET outcome='partial'",
+                true,
+                false,
+            ),
+            (
+                "attempt-snapshot",
+                "UPDATE replication_schedule_attempts SET record_snapshot=NULL",
+                false,
+                false,
+            ),
+            (
+                "parent-phase",
+                "UPDATE replication_schedule_attempts SET parent_index=0,parent_owned=1,
+                 outcome='running'",
+                false,
+                false,
+            ),
+            (
+                "payload-phase",
+                "UPDATE replication_schedule_attempts SET payload_index=0,payload_attempts=2,
+                 outcome='partial',next_attempt=last_clock+30",
+                true,
+                false,
+            ),
+            (
+                "evaluation-phase",
+                "UPDATE replication_schedule_attempts SET payload_index=2,evaluation=1",
+                false,
+                false,
+            ),
+            (
+                "attempt-missing",
+                "DELETE FROM replication_schedule_attempts",
+                false,
+                false,
+            ),
+            (
+                "attempt-index",
+                "CREATE INDEX extra_schedule_attempt_index ON replication_schedule_attempts(last_clock)",
+                true,
+                true,
+            ),
+            (
+                "attempt-trigger",
+                "DROP TRIGGER replication_schedule_payload_removed",
+                false,
+                true,
+            ),
+            (
+                "attempt-view",
+                "CREATE VIEW extra_schedule_attempt_view AS SELECT * FROM replication_schedule_attempts",
+                false,
+                true,
+            ),
+            (
+                "attempt-foreign-key",
+                "CREATE TABLE extra_schedule_attempt_child (
+                     source_generation INTEGER,profile TEXT,knowledge BLOB,genesis BLOB,
+                     scope TEXT,mode TEXT,
+                     FOREIGN KEY(source_generation,profile,knowledge,genesis,scope,mode)
+                     REFERENCES replication_schedule_attempts(
+                         source_generation,profile,knowledge,genesis,scope,mode)
+                 )",
+                false,
+                true,
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            check_ordinary_source_rows(&conn, &original, deadline).unwrap();
+            conn.execute_batch(change).unwrap();
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            if layout {
+                assert!(matches!(
+                    check_ordinary_source_layout(&conn, &original, false, deadline),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+            } else {
+                let sources = source_registry::checked_generations(&conn, deadline).unwrap();
+                let checked = source_listing::checked_restore_listings(
+                    &conn,
+                    &sources,
+                    TEST_BACKUP_TIME,
+                    deadline,
+                )
+                .unwrap();
+                assert!(checked.unconfirmed.is_empty());
+                source_listing::checked_schedule_attempts(&conn, &sources, &[], deadline)
+                    .unwrap();
+                assert!(matches!(
+                    check_ordinary_source_rows(&conn, &original, deadline),
+                    Err(StorageError::Corrupt)
+                ));
+            }
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            let result = check_reopened_ordinary_review(
+                &target,
+                &destination,
+                &verified,
+                rebuilt,
+                (report.namespace, report.generation),
+                report.progress_checked_at.as_deref(),
+            );
+            if layout {
+                assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)));
+            }
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        for before_review in [true, false] {
+            let destination = temp
+                .root
+                .join(format!("schedule-attempt-rollback-{before_review}"));
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            let damage = |tx: &Transaction<'_>| -> Result<()> {
+                tx.execute(
+                    "UPDATE replication_schedule_attempts SET outcome='partial'",
+                    [],
+                )?;
+                Ok(())
+            };
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx)?;
+                        }
+                        check_ordinary_source_rows(tx, &original, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(prepared);
+                        damage(tx)?;
+                        check_ordinary_source_rows(tx, &original, deadline)
+                    }
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_source_rows(&conn, &original, deadline).unwrap();
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_preserves_schedule_attempts_during_candidate_staging() {
+        let temp = Temp::new();
+        let source = backup_with_schedule_attempt_and(
+            &temp,
+            SOURCE_EVALUATION_PHASE_SCHEMA_VERSION,
+            crate::replication::listing::Mode::Metadata,
+            |conn| {
+                conn.execute_batch(
+                    "UPDATE replication_listings SET record_ids=zeroblob(64);
+                     UPDATE replication_schedule_attempts SET record_snapshot=(
+                         SELECT snapshot FROM replication_listings WHERE mode='metadata');",
+                )
+                .unwrap();
+            },
+        );
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        for (name, damage) in [
+            (
+                "attempt-time",
+                "UPDATE replication_schedule_attempts SET last_clock=last_clock+1,
+                 next_attempt=next_attempt+1",
+            ),
+            ("attempt-missing", "DELETE FROM replication_schedule_attempts"),
+        ] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| check_ordinary_source_copy(tx, &original, deadline),
+                    |tx, prepared| {
+                        assert!(!prepared);
+                        check_ordinary_source_layout(tx, &original, true, deadline)?;
+                        check_ordinary_source_copy(tx, &original, deadline)?;
+                        tx.execute_batch(damage)?;
+                        assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                        check_ordinary_source_copy(tx, &original, deadline)
+                    }
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+            check_ordinary_source_copy(&conn, &original, deadline).unwrap();
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        let destination = temp.root.join("candidate");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        let conn = open_staging_database_for_check(&destination);
+        assert_eq!(table_count(&conn, "replication_schedule_attempts"), 1);
+        assert_eq!(table_count(&conn, "restore_relist_schedule_evidence"), 1);
+        let deadline = Instant::now() + TIMEOUT;
+        check_ordinary_source_layout(&conn, &original, true, deadline).unwrap();
+        check_ordinary_source_copy(&conn, &original, deadline).unwrap();
+        conn.close().unwrap();
+        assert!(!destination.join("lock").exists());
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+    }
+
+    #[test]
     fn ordinary_restore_rechecks_progress_result_at_same_clock_without_repair() {
         let temp = Temp::new();
         let source = backup_with_listings(&temp);
@@ -14415,6 +14694,10 @@ mod tests {
                     PARENT_FRONTIER_SCHEMA_VERSION,
                 ),
                 ("replication_record_attempts", RECORD_RETRY_SCHEMA_VERSION),
+                (
+                    "replication_schedule_attempts",
+                    SOURCE_ATTEMPT_SCHEMA_VERSION,
+                ),
             ] {
                 let tx = conn.transaction().unwrap();
                 let change = if version < since {
@@ -14423,16 +14706,6 @@ mod tests {
                     format!("DROP TABLE {table}")
                 };
                 tx.execute_batch(&change).unwrap();
-                assert!(matches!(
-                    check_ordinary_source_layout(&tx, &original, false, deadline),
-                    Err(StorageError::UnsupportedFormat)
-                ));
-                tx.rollback().unwrap();
-            }
-            if version >= SOURCE_ATTEMPT_SCHEMA_VERSION {
-                let tx = conn.transaction().unwrap();
-                tx.execute_batch("DROP TABLE replication_schedule_attempts")
-                    .unwrap();
                 assert!(matches!(
                     check_ordinary_source_layout(&tx, &original, false, deadline),
                     Err(StorageError::UnsupportedFormat)
@@ -14717,6 +14990,15 @@ mod tests {
         version: i64,
         mode: crate::replication::listing::Mode,
     ) -> std::path::PathBuf {
+        backup_with_schedule_attempt_and(temp, version, mode, |_| {})
+    }
+
+    fn backup_with_schedule_attempt_and(
+        temp: &Temp,
+        version: i64,
+        mode: crate::replication::listing::Mode,
+        seed: impl FnOnce(&mut Connection),
+    ) -> std::path::PathBuf {
         use crate::replication::listing::{Mode, Scope, Selection};
         use std::num::NonZeroU32;
         let genesis = crate::storage::tests::fixture();
@@ -14769,6 +15051,7 @@ mod tests {
                 )
                 .unwrap();
             }
+            seed(conn);
         })
         .0
     }
@@ -14799,6 +15082,7 @@ mod tests {
                 .unwrap();
             let conn = open_readonly_database(&destination);
             assert_eq!(saved(&conn), saved(&original));
+            check_ordinary_source_rows(&conn, &original, Instant::now() + TIMEOUT).unwrap();
             if version >= SOURCE_RECORD_PHASE_SCHEMA_VERSION {
                 let snapshot: String = conn
                     .query_row(
