@@ -109,7 +109,7 @@ pub(super) const ARCHIVE_SCHEMA: &str = "
 
 // IF NOT EXISTSで旧形式の欠損を暗黙に補修しない。SQLiteが保存する
 // DDL（IF NOT EXISTSと文末のセミコロンを除く）を共通の作成DDLから得る。
-fn check_archive_layout(conn: &Connection, required: bool) -> Result<()> {
+pub(super) fn check_archive_layout(conn: &Connection, required: bool) -> Result<()> {
     let count: usize = conn.query_row(
         "SELECT count(*) FROM main.sqlite_schema WHERE lower(name) GLOB 'retired_disclosure_*'",
         [],
