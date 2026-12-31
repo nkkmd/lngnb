@@ -13819,7 +13819,9 @@ mod tests {
             assert!(!destination.join("lock").exists());
         }
         for before_review in [true, false] {
-            let destination = temp.root.join(format!("observation-rollback-{before_review}"));
+            let destination = temp
+                .root
+                .join(format!("observation-rollback-{before_review}"));
             prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
             let mut conn = Connection::open(destination.join(DB)).unwrap();
             let identity = stored_identity(&conn);
