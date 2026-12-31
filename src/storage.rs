@@ -1052,7 +1052,9 @@ fn prepare_initial_schema_at(tx: &Transaction<'_>, version: i64) -> Result<()> {
         ),
         (SCHEMA_VERSION, source_listing::PUBLIC_OBSERVATION_SCHEMA),
     ] {
-        if version >= since {
+        if version == COMPLETE_LISTING_SCHEMA_VERSION && since == COMPLETE_LISTING_SCHEMA_VERSION {
+            tx.execute_batch(&source_listing::complete_listing_schema_41())?;
+        } else if version >= since {
             tx.execute_batch(schema)?;
         }
     }

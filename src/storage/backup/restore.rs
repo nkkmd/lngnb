@@ -13512,6 +13512,52 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_source_layout_rejects_wrong_complete_listing_limit() {
+        for (version, expected, wrong) in [
+            (COMPLETE_LISTING_SCHEMA_VERSION, "320000", "3200000"),
+            (LISTING_PROGRESS_SCHEMA_VERSION, "3200000", "320000"),
+        ] {
+            let make = || {
+                let mut conn = Connection::open_in_memory().unwrap();
+                let tx = conn.transaction().unwrap();
+                source_listing::prepare_ordinary_reference_schema(&tx, version).unwrap();
+                tx.pragma_update(None, "user_version", version).unwrap();
+                tx.commit().unwrap();
+                conn
+            };
+            let original = make();
+            let conn = make();
+            let deadline = Instant::now() + TIMEOUT;
+            let definition: String = original
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='replication_listings'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            // 旧版の実DDL（PR #286、#287）に保存された上限を直接確認する。
+            assert!(definition.contains(&format!("length(record_ids)<={expected} AND")));
+            let damage = |db: &Connection| {
+                db.execute_batch("DROP TABLE replication_listings;").unwrap();
+                db.execute_batch(&source_listing::SCHEMA.replace("3200000", wrong))
+                    .unwrap();
+            };
+            check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+            damage(&conn);
+            assert!(matches!(
+                check_ordinary_source_layout(&conn, &original, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            // 元DBと保存先に同じ誤ったDDLがあっても受理しない。
+            damage(&original);
+            assert!(matches!(
+                check_ordinary_source_layout(&conn, &original, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+        }
+    }
+
+    #[test]
     fn ordinary_source_layout_distinguishes_supported_versions() {
         for version in PRE_REGISTRY_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
             let make = || {
