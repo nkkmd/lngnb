@@ -97,6 +97,7 @@ fn prepare_review(
             check_ordinary_saved_settings(tx, &original, deadline)?;
             check_ordinary_inheritance_copy(tx, &original, deadline)?;
             check_ordinary_source_layout(tx, &original, false, deadline)?;
+            check_ordinary_primary_layout(tx, &original, false, false, deadline)?;
             check_ordinary_source_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
@@ -104,6 +105,7 @@ fn prepare_review(
             check_restore_submission_token_layout(tx, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)?;
             check_ordinary_source_layout(tx, &original, !prepared, deadline)?;
+            check_ordinary_primary_layout(tx, &original, !prepared, prepared, deadline)?;
             if prepared {
                 check_ordinary_source_rows(tx, &original, deadline)?;
                 check_ordinary_progress_result(
@@ -528,6 +530,7 @@ fn check_reopened_ordinary_review(
                 check_reviewed_submission_rows(conn, &original, backup.deadline)?;
                 check_ordinary_saved_settings(conn, &original, backup.deadline)?;
                 check_ordinary_source_layout(conn, &original, false, backup.deadline)?;
+                check_ordinary_primary_layout(conn, &original, false, true, backup.deadline)?;
                 check_ordinary_source_rows(conn, &original, backup.deadline)?;
                 check_ordinary_progress_result(
                     conn,
@@ -971,6 +974,61 @@ fn check_ordinary_source_layout(
     if staged {
         let tx = reference.transaction()?;
         source_listing::prepare_staging_reference_schema(&tx)?;
+        tx.commit()?;
+    }
+    sql_inspection::run(conn, budget, || {
+        check_restore_storage_objects(conn, &reference, TARGETS, deadline)
+    })
+}
+
+// 一次台帳とその検査用構造は元の通常版のDDLで照合する。
+// 正常経路では退役開示履歴からRecordへの参照が増える。候補保存だけでは増えない。
+fn check_ordinary_primary_layout(
+    conn: &Connection,
+    original: &Connection,
+    staged: bool,
+    reviewed: bool,
+    deadline: Instant,
+) -> Result<()> {
+    check_time(deadline)?;
+    let version = source_registry::schema_version(original)?;
+    let expected = if staged {
+        RELIST_STAGING_VERSION
+    } else {
+        version
+    };
+    if (staged && reviewed) || source_registry::schema_version(conn)? != expected {
+        return Err(StorageError::UnsupportedFormat);
+    }
+    const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
+        ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
+        ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files')";
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    let old_archive = sql_inspection::run(original, budget, || {
+        disclosures::check_archive_layout(original, false)?;
+        Ok(original
+            .prepare("SELECT 1 FROM main.sqlite_schema WHERE name='retired_disclosure_history'")?
+            .exists([])?)
+    })?;
+    let mut reference = Connection::open_in_memory()?;
+    let tx = reference.transaction()?;
+    source_listing::prepare_ordinary_reference_schema(&tx, version)?;
+    if old_archive {
+        tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
+    }
+    tx.commit()?;
+    sql_inspection::run(original, budget, || {
+        check_restore_storage_objects(original, &reference, TARGETS, deadline)
+    })?;
+    if staged || (reviewed && !old_archive) {
+        let tx = reference.transaction()?;
+        if staged {
+            source_listing::prepare_staging_reference_schema(&tx)?;
+        } else {
+            tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
+        }
         tx.commit()?;
     }
     sql_inspection::run(conn, budget, || {
@@ -6994,6 +7052,160 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_primary_layout_checks_versioned_dependencies() {
+        let make = |version| {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let tx = conn.transaction().unwrap();
+            source_listing::prepare_ordinary_reference_schema(&tx, version).unwrap();
+            tx.pragma_update(None, "user_version", version).unwrap();
+            tx.commit().unwrap();
+            conn
+        };
+        for version in PRE_REGISTRY_SCHEMA_VERSION..=SOURCE_EVALUATION_PHASE_SCHEMA_VERSION {
+            let original = make(version);
+            let mut conn = make(version);
+            let deadline = Instant::now() + TIMEOUT;
+            check_ordinary_primary_layout(&conn, &original, false, false, deadline).unwrap();
+            conn.execute_batch(disclosures::ARCHIVE_SCHEMA).unwrap();
+            check_ordinary_primary_layout(&conn, &original, false, true, deadline).unwrap();
+            assert!(matches!(
+                check_ordinary_primary_layout(&conn, &original, false, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            original.execute_batch(disclosures::ARCHIVE_SCHEMA).unwrap();
+            check_ordinary_primary_layout(&conn, &original, false, false, deadline).unwrap();
+            for damage in [
+                "ALTER TABLE records ADD COLUMN unexpected INTEGER",
+                "DROP TRIGGER objects_no_update",
+                "DROP INDEX quarantine_inspection_key",
+                "DROP VIEW stored_record_sizes",
+                "CREATE TRIGGER extra_primary_trigger AFTER INSERT ON history
+                 BEGIN DELETE FROM blob_inspection_files; END",
+                "CREATE VIEW extra_primary_view AS SELECT * FROM quarantine_records",
+                "CREATE TABLE extra_primary_child (id BLOB REFERENCES blob_objects(id))",
+            ] {
+                let tx = conn.transaction().unwrap();
+                tx.execute_batch(damage).unwrap();
+                assert!(
+                    !tx.prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                assert!(matches!(
+                    check_ordinary_primary_layout(&tx, &original, false, false, deadline),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                tx.rollback().unwrap();
+            }
+            // 双方が同じ誤った構造でも通常DDLと一致しなければ拒否する。
+            original
+                .execute_batch("DROP TRIGGER records_no_update")
+                .unwrap();
+            conn.execute_batch("DROP TRIGGER records_no_update")
+                .unwrap();
+            assert!(matches!(
+                check_ordinary_primary_layout(&conn, &original, false, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+        }
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_primary_layout_without_repair() {
+        let temp = Temp::new();
+        let (source, _) = backup_with_sources(&temp);
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = verify::open_database(&verified.database).unwrap();
+        for rebuilt in [false, true] {
+            let destination = temp.root.join(format!("primary-{rebuilt}"));
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            check_ordinary_primary_layout(&conn, &original, false, true, deadline).unwrap();
+            conn.execute_batch("DROP TRIGGER records_no_update")
+                .unwrap();
+            assert!(matches!(
+                check_ordinary_primary_layout(&conn, &original, false, true, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(matches!(
+                check_reopened_ordinary_review(
+                    &target,
+                    &destination,
+                    &verified,
+                    rebuilt,
+                    (report.namespace, report.generation),
+                    report.progress_checked_at.as_deref(),
+                ),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        for before_review in [true, false] {
+            let destination = temp.root.join(format!("primary-rollback-{before_review}"));
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            let damage = |tx: &Transaction<'_>| -> Result<()> {
+                tx.execute_batch(
+                    "CREATE TABLE extra_primary_child (id BLOB REFERENCES records(id))",
+                )?;
+                assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                Ok(())
+            };
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx)?;
+                        }
+                        check_ordinary_primary_layout(tx, &original, false, false, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(prepared);
+                        damage(tx)?;
+                        check_ordinary_primary_layout(tx, &original, false, true, deadline)
+                    }
+                ),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_primary_layout(&conn, &original, false, false, deadline).unwrap();
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
     fn ordinary_restore_rechecks_blob_ledgers_and_holds_without_repair() {
         let temp = Temp::new();
         prepare_blob_ledger_restore_fixture(&temp);
@@ -7039,7 +7251,22 @@ mod tests {
                 assert_eq!(table_count(&conn, "blob_failures"), 2);
                 assert_eq!(table_count(&conn, "manual_blob_holds"), 1);
                 assert_eq!(table_count(&conn, "blob_cleanup_runs"), 1);
+                let definition: Option<String> = damage
+                    .strip_prefix("DROP TRIGGER ")
+                    .and_then(|sql| sql.split_once(';'))
+                    .map(|(trigger, _)| {
+                        conn.query_row(
+                            "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?1",
+                            [trigger],
+                            |r| r.get(0),
+                        )
+                        .unwrap()
+                    });
                 conn.execute_batch(damage).unwrap();
+                // 行検査の試験を構造異常だけで早期終了させない。
+                if let Some(definition) = definition {
+                    conn.execute_batch(&definition).unwrap();
+                }
                 assert!(
                     !conn
                         .prepare("PRAGMA foreign_key_check")
@@ -7344,8 +7571,23 @@ mod tests {
                         .unwrap(),
                     rebuilt
                 );
+                let definition: Option<String> = damage
+                    .strip_prefix("DROP TRIGGER ")
+                    .and_then(|sql| sql.split_once(';'))
+                    .map(|(trigger, _)| {
+                        conn.query_row(
+                            "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?1",
+                            [trigger],
+                            |r| r.get(0),
+                        )
+                        .unwrap()
+                    });
                 conn.execute_batch(damage).unwrap();
                 assert!(conn.changes() > 0, "{name}");
+                // 行検査の試験を構造異常だけで早期終了させない。
+                if let Some(definition) = definition {
+                    conn.execute_batch(&definition).unwrap();
+                }
                 assert!(
                     !conn
                         .prepare("PRAGMA foreign_key_check")
@@ -12967,6 +13209,7 @@ mod tests {
                 |tx, prepared| {
                     assert!(!prepared);
                     check_ordinary_source_layout(tx, &original, true, deadline)?;
+                    check_ordinary_primary_layout(tx, &original, true, false, deadline)?;
                     check_candidate_coverage_copy(tx, &original, deadline)?;
                     tx.execute("DELETE FROM replication_public_record_queue", [])?;
                     assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
@@ -12988,6 +13231,7 @@ mod tests {
         let conn = open_staging_database_for_check(&destination);
         let deadline = Instant::now() + TIMEOUT;
         check_ordinary_source_layout(&conn, &original, true, deadline).unwrap();
+        check_ordinary_primary_layout(&conn, &original, true, false, deadline).unwrap();
         check_candidate_coverage_copy(&conn, &original, deadline).unwrap();
         for table in RESTORE_COVERAGE_TABLES {
             assert_eq!(table_count(&conn, table), 1, "{table}");
