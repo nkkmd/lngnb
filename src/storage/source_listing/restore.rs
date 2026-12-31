@@ -2612,7 +2612,7 @@ pub(in crate::storage) fn discard_restored_progress(
 }
 
 // 子を先に除く。取得の再開台帳とは異なり、以下は再集計可能なキャッシュだけ。
-const RESTORE_COVERAGE_TABLES: [(&str, i64, usize); 11] = [
+pub(in crate::storage) const RESTORE_COVERAGE_TABLES: [(&str, i64, usize); 11] = [
     (
         "replication_record_coverage_queue",
         RECORD_COVERAGE_SCHEMA_VERSION,
