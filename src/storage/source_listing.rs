@@ -70,7 +70,7 @@ pub(super) fn prepare_ordinary_reference_schema(tx: &Transaction<'_>, version: i
     schedule::prepare_attempt_reference_schema(tx, version)
 }
 
-pub(super) use restore::prepare_staging_reference_schema;
+pub(super) use restore::{RESTORE_COVERAGE_TABLES, prepare_staging_reference_schema};
 
 // 初回58の比較基準用memory DBに、通常初期化DDLから57までの
 // 同じschema移行と復元保全表DDLを適用する。実データの移行や通常利用の許可ではない。

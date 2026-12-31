@@ -113,6 +113,7 @@ fn prepare_review(
                     progress_checked_at,
                     deadline,
                 )?;
+                check_ordinary_coverage_empty(tx, deadline)?;
                 revoke_restored_submission_tokens(tx, deadline)?;
                 check_reviewed_submission_rows(tx, &original, deadline)?;
                 check_ordinary_saved_settings(tx, &original, deadline)?;
@@ -122,6 +123,7 @@ fn prepare_review(
                 check_reviewed_relist_inheritance(tx, &original, deadline)?;
             } else {
                 check_ordinary_source_copy(tx, &original, deadline)?;
+                check_candidate_coverage_copy(tx, &original, deadline)?;
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
             // 分離前の準備形式では元資格の状態を変えない。
@@ -533,6 +535,7 @@ fn check_reopened_ordinary_review(
                     progress_checked_at,
                     backup.deadline,
                 )?;
+                check_ordinary_coverage_empty(conn, backup.deadline)?;
                 // 再評価で生成される根拠や派生台帳と、変更しないBlob台帳を区別する。
                 check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
                 check_reviewed_blob_hold_rows(conn, &original, backup.deadline)?;
@@ -950,7 +953,13 @@ fn check_ordinary_source_layout(
         ('replication_public_sources'),('replication_public_scopes'),('replication_listings'),
         ('replication_listing_progress'),('replication_listing_pages'),
         ('replication_listing_observations'),('replication_parent_frontier'),
-        ('replication_record_attempts'),('replication_schedule_attempts')";
+        ('replication_record_attempts'),('replication_schedule_attempts'),
+        ('replication_record_coverage'),('replication_record_coverage_queue'),
+        ('replication_payload_coverage'),('replication_payload_coverage_facts'),
+        ('replication_validation_coverage'),('replication_validation_coverage_queue'),
+        ('replication_validation_coverage_evidence'),('replication_public_payload_steps'),
+        ('replication_public_payload_missing'),('replication_public_record_steps'),
+        ('replication_public_record_queue')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -3216,6 +3225,57 @@ fn check_source_rows(
                     let mut right = conn.prepare(&query)?;
                     compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
                 }
+            }
+            check_time(deadline)
+        })
+    })
+}
+
+// 旧内部・開示namespaceに依存する派生集計は通常復元で全件無効化する。
+// 版別構造照合の後、分離済み経路と共通の読取り検査を用いる。
+fn check_ordinary_coverage_empty(conn: &Connection, deadline: Instant) -> Result<()> {
+    let version = source_registry::schema_version(conn)?;
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        source_listing::check_detached_coverage_empty(conn, version, deadline)
+    })
+}
+
+// 形式-1の候補保存だけでは旧namespaceを変更せず、集計を消去しない。
+// 大きな派生台帳の照合は候補経路に限り、通常復元での全件無効化とは分ける。
+fn check_candidate_coverage_copy(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let version = source_registry::schema_version(original)?;
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let mut bytes = limits.scan_bytes;
+            for (table, since, max) in source_listing::RESTORE_COVERAGE_TABLES {
+                let mut records = max as u64;
+                check_time(deadline)?;
+                // 未導入表の不存在は版別構造照合で確認済み。
+                if version < since {
+                    continue;
+                }
+                let query = format!("SELECT * FROM main.{table}");
+                let columns = original.prepare(&query)?.column_count();
+                let order = (1..=columns)
+                    .map(|index| index.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let query = format!("{query} ORDER BY {order}");
+                let mut left = original.prepare(&query)?;
+                let mut right = conn.prepare(&query)?;
+                compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
             }
             check_time(deadline)
         })
@@ -12392,6 +12452,13 @@ mod tests {
     ];
 
     fn backup_with_coverage(temp: &Temp) -> std::path::PathBuf {
+        backup_with_coverage_and(temp, |_| {})
+    }
+
+    fn backup_with_coverage_and(
+        temp: &Temp,
+        seed: impl FnOnce(&mut Connection),
+    ) -> std::path::PathBuf {
         use crate::replication::listing::{Mode, Scope, Selection};
         backup_with_fetch_progress_and(temp, |conn| {
             // 観測の公開許可は通常の管理操作で保存し、非許可のmodeも区別する。
@@ -12466,6 +12533,7 @@ mod tests {
                  INSERT INTO replication_public_record_queue VALUES(1,zeroblob(32),0);",
             )
             .unwrap();
+            seed(conn);
         })
         .0
     }
@@ -12531,6 +12599,247 @@ mod tests {
         assert_eq!(state(&conn).unwrap(), StartupState::NeedsReview);
         assert!(!destination.join("lock").exists());
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    // 試験用の一行だけを読取り専用の元DBから復元先に戻す。
+    fn insert_saved_coverage_row(conn: &Connection, original: &Connection, table: &str) {
+        let mut stmt = original
+            .prepare(&format!("SELECT * FROM main.{table}"))
+            .unwrap();
+        let columns = stmt.column_count();
+        let values = stmt
+            .query_row([], |row| {
+                (0..columns)
+                    .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap();
+        let placeholders = vec!["?"; columns].join(",");
+        assert_eq!(
+            conn.execute(
+                &format!("INSERT INTO main.{table} VALUES({placeholders})"),
+                rusqlite::params_from_iter(values.iter()),
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_discarded_coverage_without_repair() {
+        let temp = Temp::new();
+        let source = backup_with_coverage(&temp);
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        for (table, rebuilt) in [
+            ("replication_record_coverage", false),
+            ("replication_payload_coverage", true),
+            ("replication_validation_coverage", false),
+            ("replication_public_payload_steps", true),
+            ("replication_public_record_steps", false),
+        ] {
+            let destination = temp.root.join(table);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            check_ordinary_coverage_empty(&conn, deadline).unwrap();
+            // 参照先を保持したまま旧集計だけを復活させ、局所外部キー違反で止めない。
+            insert_saved_coverage_row(&conn, &original, table);
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+            check_ordinary_source_rows(&conn, &original, deadline).unwrap();
+            assert!(matches!(
+                check_ordinary_coverage_empty(&conn, deadline),
+                Err(StorageError::Corrupt)
+            ));
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(matches!(
+                check_reopened_ordinary_review(
+                    &target,
+                    &destination,
+                    &verified,
+                    rebuilt,
+                    (report.namespace, report.generation),
+                    report.progress_checked_at.as_deref(),
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+
+        // 構造異常はnamespace変更前、除去不足は確定前に拒否して全変更を巻き戻す。
+        for (name, layout) in [("coverage-layout", true), ("coverage-row", false)] {
+            let destination = temp.root.join(name);
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            let result = mark_restore_for_review_with_checks(
+                &mut conn,
+                deadline,
+                TEST_BACKUP_TIME,
+                |_| Ok(()),
+                |tx| {
+                    if layout {
+                        tx.execute_batch("DROP INDEX replication_record_coverage_pending")?;
+                    }
+                    check_ordinary_source_layout(tx, &original, false, deadline)
+                },
+                |tx, prepared| {
+                    assert!(prepared);
+                    insert_saved_coverage_row(tx, &original, "replication_record_coverage");
+                    check_ordinary_coverage_empty(tx, deadline)
+                },
+            );
+            if layout {
+                assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
+            } else {
+                assert!(matches!(result, Err(StorageError::Corrupt)));
+            }
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+            for table in RESTORE_COVERAGE_TABLES {
+                assert_eq!(table_count(&conn, table), 1, "{table}");
+            }
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn ordinary_coverage_layout_rejects_unknown_dependencies() {
+        let make = || {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let tx = conn.transaction().unwrap();
+            source_listing::prepare_ordinary_reference_schema(&tx, PUBLIC_RECORD_SCHEMA_VERSION)
+                .unwrap();
+            tx.commit().unwrap();
+            conn
+        };
+        let original = make();
+        let mut conn = make();
+        let deadline = Instant::now() + TIMEOUT;
+        check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+        for damage in [
+            "CREATE INDEX extra_coverage_index ON replication_payload_coverage(cursor)",
+            "DROP TRIGGER replication_public_record_visibility",
+            "CREATE TRIGGER extra_coverage_trigger AFTER INSERT ON records
+             BEGIN DELETE FROM replication_validation_coverage_evidence; END",
+            "CREATE VIEW extra_coverage_view AS SELECT * FROM replication_public_record_queue",
+            "CREATE TABLE extra_coverage_child (
+                 coverage INTEGER REFERENCES replication_record_coverage(id))",
+        ] {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(damage).unwrap();
+            assert!(
+                !tx.prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(
+                check_ordinary_source_layout(&tx, &original, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            tx.rollback().unwrap();
+        }
+        check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+        original
+            .execute_batch("DROP INDEX replication_public_record_pending")
+            .unwrap();
+        conn.execute_batch("DROP INDEX replication_public_record_pending")
+            .unwrap();
+        assert!(matches!(
+            check_ordinary_source_layout(&conn, &original, false, deadline),
+            Err(StorageError::UnsupportedFormat)
+        ));
+    }
+
+    #[test]
+    fn ordinary_restore_preserves_coverage_during_candidate_staging() {
+        let temp = Temp::new();
+        let source = backup_with_coverage_and(&temp, |conn| {
+            // 掲載IDを変えると通常triggerで公開用集計が消えるため、
+            // 長さが正しい不正snapshotだけで候補を作る。
+            conn.execute_batch(
+                "UPDATE replication_listings SET snapshot='xx1_'||substr(snapshot,5)
+                 WHERE mode='metadata'",
+            )
+            .unwrap();
+        });
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        let destination = temp.root.join("candidate-rollback");
+        prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let identity = stored_identity(&conn);
+        let deadline = Instant::now() + TIMEOUT;
+        assert!(matches!(
+            mark_restore_for_review_with_checks(
+                &mut conn,
+                deadline,
+                TEST_BACKUP_TIME,
+                |_| Ok(()),
+                |tx| check_ordinary_source_layout(tx, &original, false, deadline),
+                |tx, prepared| {
+                    assert!(!prepared);
+                    check_ordinary_source_layout(tx, &original, true, deadline)?;
+                    check_candidate_coverage_copy(tx, &original, deadline)?;
+                    tx.execute("DELETE FROM replication_public_record_queue", [])?;
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    check_candidate_coverage_copy(tx, &original, deadline)
+                }
+            ),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stored_identity(&conn), identity);
+        check_candidate_coverage_copy(&conn, &original, deadline).unwrap();
+        conn.close().unwrap();
+        assert!(!destination.join("lock").exists());
+
+        let destination = temp.root.join("candidate");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        let conn = open_staging_database_for_check(&destination);
+        let deadline = Instant::now() + TIMEOUT;
+        check_ordinary_source_layout(&conn, &original, true, deadline).unwrap();
+        check_candidate_coverage_copy(&conn, &original, deadline).unwrap();
+        for table in RESTORE_COVERAGE_TABLES {
+            assert_eq!(table_count(&conn, table), 1, "{table}");
+        }
+        conn.close().unwrap();
+        assert!(!destination.join("lock").exists());
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
     }
 
     #[test]
@@ -14699,6 +15008,26 @@ mod tests {
                 (
                     "replication_schedule_attempts",
                     SOURCE_ATTEMPT_SCHEMA_VERSION,
+                ),
+                (
+                    "replication_record_coverage_queue",
+                    RECORD_COVERAGE_SCHEMA_VERSION,
+                ),
+                (
+                    "replication_payload_coverage_facts",
+                    PAYLOAD_COVERAGE_SCHEMA_VERSION,
+                ),
+                (
+                    "replication_validation_coverage_evidence",
+                    VALIDATION_COVERAGE_SCHEMA_VERSION,
+                ),
+                (
+                    "replication_public_payload_missing",
+                    PUBLIC_PAYLOAD_SCHEMA_VERSION,
+                ),
+                (
+                    "replication_public_record_queue",
+                    PUBLIC_RECORD_SCHEMA_VERSION,
                 ),
             ] {
                 let tx = conn.transaction().unwrap();
