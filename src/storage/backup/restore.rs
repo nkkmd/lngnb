@@ -14410,7 +14410,10 @@ mod tests {
             ));
             tx.rollback().unwrap();
             for (table, since) in [
-                ("replication_parent_frontier", PARENT_FRONTIER_SCHEMA_VERSION),
+                (
+                    "replication_parent_frontier",
+                    PARENT_FRONTIER_SCHEMA_VERSION,
+                ),
                 ("replication_record_attempts", RECORD_RETRY_SCHEMA_VERSION),
             ] {
                 let tx = conn.transaction().unwrap();
