@@ -97,7 +97,7 @@ fn prepare_review(
             check_ordinary_saved_settings(tx, &original, deadline)?;
             check_ordinary_inheritance_copy(tx, &original, deadline)?;
             check_ordinary_source_layout(tx, &original, false, deadline)?;
-            check_ordinary_primary_layout(tx, &original, false, false, deadline)?;
+            check_ordinary_storage_layout(tx, &original, false, false, deadline)?;
             check_ordinary_source_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
@@ -105,7 +105,7 @@ fn prepare_review(
             check_restore_submission_token_layout(tx, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)?;
             check_ordinary_source_layout(tx, &original, !prepared, deadline)?;
-            check_ordinary_primary_layout(tx, &original, !prepared, prepared, deadline)?;
+            check_ordinary_storage_layout(tx, &original, !prepared, prepared, deadline)?;
             if prepared {
                 check_ordinary_source_rows(tx, &original, deadline)?;
                 check_ordinary_progress_result(
@@ -527,10 +527,10 @@ fn check_reopened_ordinary_review(
             let result = (|| {
                 recheck_original_database(backup)?;
                 check_restore_submission_token_layout(conn, backup.deadline)?;
+                check_ordinary_storage_layout(conn, &original, false, true, backup.deadline)?;
                 check_reviewed_submission_rows(conn, &original, backup.deadline)?;
                 check_ordinary_saved_settings(conn, &original, backup.deadline)?;
                 check_ordinary_source_layout(conn, &original, false, backup.deadline)?;
-                check_ordinary_primary_layout(conn, &original, false, true, backup.deadline)?;
                 check_ordinary_source_rows(conn, &original, backup.deadline)?;
                 check_ordinary_progress_result(
                     conn,
@@ -981,9 +981,9 @@ fn check_ordinary_source_layout(
     })
 }
 
-// 一次台帳とその検査用構造は元の通常版のDDLで照合する。
+// 一次台帳・検査用構造・保持整理台帳は元の通常版のDDLで照合する。
 // 正常経路では退役開示履歴からRecordへの参照が増える。候補保存だけでは増えない。
-fn check_ordinary_primary_layout(
+fn check_ordinary_storage_layout(
     conn: &Connection,
     original: &Connection,
     staged: bool,
@@ -1002,7 +1002,10 @@ fn check_ordinary_primary_layout(
     }
     const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
         ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
-        ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files')";
+        ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files'),
+        ('manual_blob_holds'),('temporary_blob_holds'),('open_blob_charges'),
+        ('blob_cleanup_plans'),('blob_cleanup_runs'),('blob_receipt_facts'),
+        ('quarantine_blob_usage'),('history_blob_retention')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -7065,15 +7068,15 @@ mod tests {
             let original = make(version);
             let mut conn = make(version);
             let deadline = Instant::now() + TIMEOUT;
-            check_ordinary_primary_layout(&conn, &original, false, false, deadline).unwrap();
+            check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
             conn.execute_batch(disclosures::ARCHIVE_SCHEMA).unwrap();
-            check_ordinary_primary_layout(&conn, &original, false, true, deadline).unwrap();
+            check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
             assert!(matches!(
-                check_ordinary_primary_layout(&conn, &original, false, false, deadline),
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline),
                 Err(StorageError::UnsupportedFormat)
             ));
             original.execute_batch(disclosures::ARCHIVE_SCHEMA).unwrap();
-            check_ordinary_primary_layout(&conn, &original, false, false, deadline).unwrap();
+            check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
             for damage in [
                 "ALTER TABLE records ADD COLUMN unexpected INTEGER",
                 "DROP TRIGGER objects_no_update",
@@ -7083,6 +7086,22 @@ mod tests {
                  BEGIN DELETE FROM blob_inspection_files; END",
                 "CREATE VIEW extra_primary_view AS SELECT * FROM quarantine_records",
                 "CREATE TABLE extra_primary_child (id BLOB REFERENCES blob_objects(id))",
+                "ALTER TABLE manual_blob_holds ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE temporary_blob_holds ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE open_blob_charges ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE blob_cleanup_plans ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE blob_cleanup_runs ADD COLUMN unexpected INTEGER",
+                "DROP TRIGGER temporary_no_update",
+                "DROP TRIGGER cleanup_run_only_finish",
+                "DROP INDEX one_pending_blob_cleanup",
+                "DROP INDEX open_charges_by_source",
+                "DROP INDEX history_blob_retention",
+                "DROP VIEW blob_receipt_facts",
+                "DROP VIEW quarantine_blob_usage",
+                "CREATE TRIGGER extra_hold_trigger AFTER INSERT ON history
+                 BEGIN DELETE FROM manual_blob_holds; END",
+                "CREATE VIEW extra_hold_view AS SELECT * FROM blob_cleanup_runs",
+                "CREATE TABLE extra_hold_child (id BLOB REFERENCES temporary_blob_holds(hold_id))",
             ] {
                 let tx = conn.transaction().unwrap();
                 tx.execute_batch(damage).unwrap();
@@ -7093,10 +7112,23 @@ mod tests {
                         .unwrap()
                 );
                 assert!(matches!(
-                    check_ordinary_primary_layout(&tx, &original, false, false, deadline),
+                    check_ordinary_storage_layout(&tx, &original, false, false, deadline),
                     Err(StorageError::UnsupportedFormat)
                 ));
                 tx.rollback().unwrap();
+            }
+            // 元と復元先が同じ保持・整理構造の欠損を持つ場合も拒否する。
+            for db in [&original, &conn] {
+                db.execute_batch("SAVEPOINT same_hold_layout; DROP INDEX one_pending_blob_cleanup")
+                    .unwrap();
+            }
+            assert!(matches!(
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            for db in [&original, &conn] {
+                db.execute_batch("ROLLBACK TO same_hold_layout; RELEASE same_hold_layout")
+                    .unwrap();
             }
             // 双方が同じ誤った構造でも通常DDLと一致しなければ拒否する。
             original
@@ -7105,7 +7137,7 @@ mod tests {
             conn.execute_batch("DROP TRIGGER records_no_update")
                 .unwrap();
             assert!(matches!(
-                check_ordinary_primary_layout(&conn, &original, false, false, deadline),
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline),
                 Err(StorageError::UnsupportedFormat)
             ));
         }
@@ -7136,11 +7168,11 @@ mod tests {
             };
             let conn = Connection::open(destination.join(DB)).unwrap();
             let deadline = Instant::now() + TIMEOUT;
-            check_ordinary_primary_layout(&conn, &original, false, true, deadline).unwrap();
+            check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
             conn.execute_batch("DROP TRIGGER records_no_update")
                 .unwrap();
             assert!(matches!(
-                check_ordinary_primary_layout(&conn, &original, false, true, deadline),
+                check_ordinary_storage_layout(&conn, &original, false, true, deadline),
                 Err(StorageError::UnsupportedFormat)
             ));
             conn.close().unwrap();
@@ -7186,23 +7218,152 @@ mod tests {
                         if before_review {
                             damage(tx)?;
                         }
-                        check_ordinary_primary_layout(tx, &original, false, false, deadline)
+                        check_ordinary_storage_layout(tx, &original, false, false, deadline)
                     },
                     |tx, prepared| {
                         assert!(prepared);
                         damage(tx)?;
-                        check_ordinary_primary_layout(tx, &original, false, true, deadline)
+                        check_ordinary_storage_layout(tx, &original, false, true, deadline)
                     }
                 ),
                 Err(StorageError::UnsupportedFormat)
             ));
             assert_eq!(stored_identity(&conn), identity);
-            check_ordinary_primary_layout(&conn, &original, false, false, deadline).unwrap();
+            check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
             conn.close().unwrap();
             assert!(!destination.join("lock").exists());
         }
         original.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_hold_layout_without_repair() {
+        for candidate in [false, true] {
+            let temp = Temp::new();
+            prepare_blob_ledger_restore_fixture(&temp);
+            let source = backup_registered_sources_with_blob_budget(
+                &temp,
+                if candidate {
+                    "UPDATE replication_listings SET record_ids=zeroblob(64)"
+                } else {
+                    ""
+                },
+                1,
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
+            let original = verify::open_database(&verified.database).unwrap();
+            for before_review in [true, false] {
+                let destination = temp.root.join(format!("hold-rollback-{before_review}"));
+                prepare_backup_restore(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                let identity = stored_identity(&conn);
+                let deadline = Instant::now() + TIMEOUT;
+                let damage = |tx: &Transaction<'_>| -> Result<()> {
+                    tx.execute_batch(
+                        "CREATE TABLE extra_hold_child (
+                         id BLOB REFERENCES temporary_blob_holds(hold_id))",
+                    )?;
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    Ok(())
+                };
+                assert!(matches!(
+                    mark_restore_for_review_with_checks(
+                        &mut conn,
+                        deadline,
+                        TEST_BACKUP_TIME,
+                        |_| Ok(()),
+                        |tx| {
+                            if before_review {
+                                damage(tx)?;
+                            }
+                            check_ordinary_storage_layout(tx, &original, false, false, deadline)
+                        },
+                        |tx, prepared| {
+                            assert_eq!(prepared, !candidate);
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )?;
+                            damage(tx)?;
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )
+                        }
+                    ),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert_eq!(stored_identity(&conn), identity);
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
+                check_reviewed_blob_hold_rows(&conn, &original, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            let destination = temp.root.join("review");
+            if candidate {
+                assert!(matches!(
+                    prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+                    Err(StorageError::RestoreRelistPending)
+                ));
+                let conn = open_staging_database_for_check(&destination);
+                let deadline = Instant::now() + TIMEOUT;
+                check_ordinary_storage_layout(&conn, &original, true, false, deadline).unwrap();
+                check_reviewed_blob_hold_rows(&conn, &original, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            } else {
+                let report = rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    1,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap();
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                let deadline = Instant::now() + TIMEOUT;
+                assert_eq!(table_count(&conn, "blob_cleanup_runs"), 1);
+                check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
+                check_reviewed_blob_hold_rows(&conn, &original, deadline).unwrap();
+                conn.execute_batch("DROP INDEX one_pending_blob_cleanup")
+                    .unwrap();
+                // 保存行の照合は成功しても、整理の部分unique indexの欠損は拒否する。
+                check_reviewed_blob_hold_rows(&conn, &original, deadline).unwrap();
+                assert!(matches!(
+                    check_ordinary_storage_layout(&conn, &original, false, true, deadline),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert!(
+                    !conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                assert!(matches!(
+                    check_reopened_ordinary_review(
+                        &target,
+                        &destination,
+                        &verified,
+                        true,
+                        (report.namespace, report.generation),
+                        report.progress_checked_at.as_deref(),
+                    ),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                assert!(!destination.join("lock").exists());
+            }
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
     }
 
     #[test]
@@ -13209,7 +13370,7 @@ mod tests {
                 |tx, prepared| {
                     assert!(!prepared);
                     check_ordinary_source_layout(tx, &original, true, deadline)?;
-                    check_ordinary_primary_layout(tx, &original, true, false, deadline)?;
+                    check_ordinary_storage_layout(tx, &original, true, false, deadline)?;
                     check_candidate_coverage_copy(tx, &original, deadline)?;
                     tx.execute("DELETE FROM replication_public_record_queue", [])?;
                     assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
@@ -13231,7 +13392,7 @@ mod tests {
         let conn = open_staging_database_for_check(&destination);
         let deadline = Instant::now() + TIMEOUT;
         check_ordinary_source_layout(&conn, &original, true, deadline).unwrap();
-        check_ordinary_primary_layout(&conn, &original, true, false, deadline).unwrap();
+        check_ordinary_storage_layout(&conn, &original, true, false, deadline).unwrap();
         check_candidate_coverage_copy(&conn, &original, deadline).unwrap();
         for table in RESTORE_COVERAGE_TABLES {
             assert_eq!(table_count(&conn, table), 1, "{table}");
