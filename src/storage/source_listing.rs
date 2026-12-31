@@ -118,6 +118,12 @@ CREATE TABLE replication_listings (
  PRIMARY KEY(source_generation,profile,knowledge,genesis,scope,mode)
 ) STRICT;";
 
+// schema 41の確定一覧は掲載ID上限が320000 bytesだった。
+// 42以降の通常DDLと区別し、旧版の構造照合・移行前検査で共用する。
+pub(super) fn complete_listing_schema_41() -> String {
+    SCHEMA.replace("length(record_ids)<=3200000", "length(record_ids)<=320000")
+}
+
 pub(super) const PROGRESS_SCHEMA: &str = "
 CREATE TABLE replication_listing_progress (
  id INTEGER PRIMARY KEY,

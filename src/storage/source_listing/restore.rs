@@ -1616,11 +1616,8 @@ fn check_early_listing_upgrade(conn: &Connection) -> Result<()> {
         [],
         |row| row.get(0),
     )?;
-    let original = SCHEMA
-        .trim()
-        .trim_end_matches(';')
-        .replace("3200000", "320000");
-    if definition != original {
+    let original = complete_listing_schema_41();
+    if definition != original.trim().trim_end_matches(';') {
         return Err(StorageError::UnsupportedFormat);
     }
     let dependent: bool = conn.query_row(
