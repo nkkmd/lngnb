@@ -7072,9 +7072,7 @@ mod tests {
                 check_ordinary_primary_layout(&conn, &original, false, false, deadline),
                 Err(StorageError::UnsupportedFormat)
             ));
-            original
-                .execute_batch(disclosures::ARCHIVE_SCHEMA)
-                .unwrap();
+            original.execute_batch(disclosures::ARCHIVE_SCHEMA).unwrap();
             check_ordinary_primary_layout(&conn, &original, false, false, deadline).unwrap();
             for damage in [
                 "ALTER TABLE records ADD COLUMN unexpected INTEGER",
