@@ -338,6 +338,43 @@ fn check_reviewed_local(conn: &Connection, rebuilt: bool, deadline: Instant) -> 
     check_time(deadline)
 }
 
+// 一覧の保存行はない。照合済み開示候補と現系列・現履歴から別の集約で
+// 一覧全行を導出する。退役履歴や別Genesisの公開停止はepochに含めない。
+pub(super) fn check_listing_members(conn: &Connection, deadline: Instant) -> Result<()> {
+    let limits = Limits::default();
+    let now = Instant::now();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        let mut expected = conn.prepare(
+            "SELECT r.knowledge_id,r.genesis,r.visible_scope,r.record_id,g.namespace,
+                    COALESCE(h.epoch,0)
+             FROM main.disclosure_records r
+             JOIN main.disclosure_generations g
+               ON g.knowledge_id=r.knowledge_id AND g.scope_genesis=r.visible_scope
+             LEFT JOIN (
+                 SELECT namespace,genesis,max(generation) AS epoch
+                 FROM main.disclosure_history WHERE visible=0 GROUP BY namespace,genesis
+             ) h ON h.namespace=g.namespace AND h.genesis=r.genesis
+             WHERE r.visible_scope IS NOT NULL ORDER BY 1,2,3,4,5,6",
+        )?;
+        let mut actual = conn.prepare(
+            "SELECT knowledge_id,genesis,visible_scope,record_id,namespace,disclosure_epoch
+             FROM main.record_listing_members ORDER BY 1,2,3,4,5,6",
+        )?;
+        let mut records = limits.scan_records;
+        let mut bytes = limits.scan_bytes;
+        compare_relist_rows(
+            &mut expected,
+            &mut actual,
+            &mut records,
+            &mut bytes,
+            deadline,
+        )
+    })
+}
+
 // 旧範囲は世代1で予約し、再評価で開示があれば一度だけ進める。
 // 新範囲は開示がある場合だけ世代1で作られる。候補台帳の照合後に呼ぶ。
 fn check_rebuilt_series(conn: &Connection, deadline: Instant) -> Result<()> {
