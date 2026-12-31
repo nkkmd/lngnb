@@ -981,8 +981,8 @@ fn check_ordinary_source_layout(
     })
 }
 
-// 一次台帳・検査用構造・保持整理・受付台帳は元の通常版のDDLで照合する。
-// 正常経路では退役開示履歴からRecordへの参照が増える。候補保存だけでは増えない。
+// 一次台帳・検査用構造・保持整理・受付台帳・重要管理履歴は元の通常版DDLで照合する。
+// 正常経路では退役開示履歴、開示履歴の再設定trigger、監査継承の追加を区別する。
 fn check_ordinary_storage_layout(
     conn: &Connection,
     original: &Connection,
@@ -1006,32 +1006,75 @@ fn check_ordinary_storage_layout(
         ('manual_blob_holds'),('temporary_blob_holds'),('open_blob_charges'),
         ('blob_cleanup_plans'),('blob_cleanup_runs'),('blob_receipt_facts'),
         ('quarantine_blob_usage'),('history_blob_retention'),
-        ('submission_receipts'),('submission_rate_events')";
+        ('submission_receipts'),('submission_rate_events'),('storage_state'),('history')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
-    let old_archive = sql_inspection::run(original, budget, || {
-        disclosures::check_archive_layout(original, false)?;
-        Ok(original
-            .prepare("SELECT 1 FROM main.sqlite_schema WHERE name='retired_disclosure_history'")?
-            .exists([])?)
-    })?;
+    let (old_archive, old_restored_trigger, old_inheritance) =
+        sql_inspection::run(original, budget, || {
+            disclosures::check_archive_layout(original, false)?;
+            let archive = original
+                .prepare(
+                    "SELECT 1 FROM main.sqlite_schema WHERE name='retired_disclosure_history'",
+                )?
+                .exists([])?;
+            let restored_definition =
+                disclosures::RESTORED_HISTORY_DELETE_TRIGGER.trim_end_matches(';');
+            let restored_trigger = archive
+                && original
+                    .prepare(
+                        "SELECT 1 FROM main.sqlite_schema
+                         WHERE name='disclosure_history_no_delete' AND sql=?1",
+                    )?
+                    .exists([restored_definition])?;
+            Ok((
+                archive,
+                restored_trigger,
+                publication_history::check_layout(original)?,
+            ))
+        })?;
+    // 存在の正当性・追加世代とリンクの全行は既存の継承照合で別に検査する。
+    let inheritance =
+        sql_inspection::run(conn, budget, || publication_history::check_layout(conn))?;
+    if (old_inheritance || !reviewed) && inheritance != old_inheritance {
+        return Err(StorageError::UnsupportedFormat);
+    }
     let mut reference = Connection::open_in_memory()?;
     let tx = reference.transaction()?;
     source_listing::prepare_ordinary_reference_schema(&tx, version)?;
     if old_archive {
         tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
     }
+    if old_restored_trigger {
+        tx.execute_batch("DROP TRIGGER disclosure_history_no_delete;")?;
+        tx.execute_batch(disclosures::RESTORED_HISTORY_DELETE_TRIGGER)?;
+    }
+    if old_inheritance {
+        for definition in publication_history::INHERITANCE_SCHEMA {
+            tx.execute_batch(definition)?;
+        }
+    }
     tx.commit()?;
     sql_inspection::run(original, budget, || {
         check_restore_storage_objects(original, &reference, TARGETS, deadline)
     })?;
-    if staged || (reviewed && !old_archive) {
+    if staged || reviewed {
         let tx = reference.transaction()?;
         if staged {
             source_listing::prepare_staging_reference_schema(&tx)?;
         } else {
-            tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
+            if !old_archive {
+                tx.execute_batch(disclosures::ARCHIVE_SCHEMA)?;
+            }
+            if !old_restored_trigger {
+                tx.execute_batch("DROP TRIGGER disclosure_history_no_delete;")?;
+                tx.execute_batch(disclosures::RESTORED_HISTORY_DELETE_TRIGGER)?;
+            }
+            if inheritance && !old_inheritance {
+                for definition in publication_history::INHERITANCE_SCHEMA {
+                    tx.execute_batch(definition)?;
+                }
+            }
         }
         tx.commit()?;
     }
@@ -7071,12 +7114,34 @@ mod tests {
             let deadline = Instant::now() + TIMEOUT;
             check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
             conn.execute_batch(disclosures::ARCHIVE_SCHEMA).unwrap();
+            conn.execute_batch("DROP TRIGGER disclosure_history_no_delete;")
+                .unwrap();
+            conn.execute_batch(disclosures::RESTORED_HISTORY_DELETE_TRIGGER)
+                .unwrap();
             check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
             assert!(matches!(
                 check_ordinary_storage_layout(&conn, &original, false, false, deadline),
                 Err(StorageError::UnsupportedFormat)
             ));
             original.execute_batch(disclosures::ARCHIVE_SCHEMA).unwrap();
+            original
+                .execute_batch("DROP TRIGGER disclosure_history_no_delete;")
+                .unwrap();
+            original
+                .execute_batch(disclosures::RESTORED_HISTORY_DELETE_TRIGGER)
+                .unwrap();
+            // 正当な継承表は旧DBにも復元先にも存在し得る。
+            for definition in publication_history::INHERITANCE_SCHEMA {
+                conn.execute_batch(definition).unwrap();
+            }
+            check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
+            assert!(matches!(
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            for definition in publication_history::INHERITANCE_SCHEMA {
+                original.execute_batch(definition).unwrap();
+            }
             check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
             for damage in [
                 "ALTER TABLE records ADD COLUMN unexpected INTEGER",
@@ -7114,6 +7179,19 @@ mod tests {
                  BEGIN DELETE FROM submission_rate_events; END",
                 "CREATE VIEW extra_receipt_view AS SELECT * FROM submission_receipts",
                 "CREATE TABLE extra_receipt_child (id BLOB REFERENCES submission_receipts(id))",
+                "ALTER TABLE storage_state ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE history ADD COLUMN unexpected INTEGER",
+                "DROP INDEX history_publication_by_record",
+                "CREATE INDEX extra_audit_index ON history(at)",
+                "CREATE TRIGGER extra_audit_trigger AFTER INSERT ON records
+                 BEGIN DELETE FROM history; END",
+                "CREATE VIEW extra_state_view AS SELECT * FROM storage_state",
+                "CREATE TABLE extra_state_child (id INTEGER REFERENCES storage_state(singleton))",
+                "CREATE TABLE extra_audit_child (id INTEGER REFERENCES history(generation))",
+                "DROP TRIGGER disclosure_history_no_delete;
+                 CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
+                 BEGIN SELECT 1; END",
+                "DROP TRIGGER restored_publication_history_no_delete",
             ] {
                 let tx = conn.transaction().unwrap();
                 tx.execute_batch(damage).unwrap();
@@ -7128,6 +7206,21 @@ mod tests {
                     Err(StorageError::UnsupportedFormat)
                 ));
                 tx.rollback().unwrap();
+            }
+            // 同じ誤った監査索引でも通常DDLを基準に拒否する。
+            for db in [&original, &conn] {
+                db.execute_batch(
+                    "SAVEPOINT same_history_layout; DROP INDEX history_publication_by_record",
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            for db in [&original, &conn] {
+                db.execute_batch("ROLLBACK TO same_history_layout; RELEASE same_history_layout")
+                    .unwrap();
             }
             // 元と復元先が同じ保持・整理構造の欠損を持つ場合も拒否する。
             for db in [&original, &conn] {
@@ -7201,6 +7294,138 @@ mod tests {
                 check_ordinary_storage_layout(&conn, &original, false, false, deadline),
                 Err(StorageError::UnsupportedFormat)
             ));
+        }
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_history_layout_without_repair() {
+        for candidate in [false, true] {
+            let temp = Temp::new();
+            let source = backup_with_listing_damage(
+                &temp,
+                if candidate {
+                    "UPDATE replication_listings SET record_ids=zeroblob(64)"
+                } else {
+                    ""
+                },
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let original = verify::open_database(&verified.database).unwrap();
+            for before_review in [true, false] {
+                let destination = temp.root.join(format!("history-rollback-{before_review}"));
+                prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                let identity = stored_identity(&conn);
+                let deadline = Instant::now() + TIMEOUT;
+                let damage = |tx: &Transaction<'_>| -> Result<()> {
+                    tx.execute_batch(
+                        "CREATE TABLE extra_audit_child (id INTEGER REFERENCES history(generation))",
+                    )?;
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    Ok(())
+                };
+                assert!(matches!(
+                    mark_restore_for_review_with_checks(
+                        &mut conn,
+                        deadline,
+                        TEST_BACKUP_TIME,
+                        |_| Ok(()),
+                        |tx| {
+                            if before_review {
+                                damage(tx)?;
+                            }
+                            check_ordinary_storage_layout(tx, &original, false, false, deadline)
+                        },
+                        |tx, prepared| {
+                            assert_eq!(prepared, !candidate);
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )?;
+                            damage(tx)?;
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )
+                        }
+                    ),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert_eq!(stored_identity(&conn), identity);
+                assert_eq!(
+                    table_count(&conn, "history"),
+                    table_count(&original, "history")
+                );
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            let destination = temp.root.join("review");
+            if candidate {
+                assert!(matches!(
+                    prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                    Err(StorageError::RestoreRelistPending)
+                ));
+                let conn = open_staging_database_for_check(&destination);
+                let deadline = Instant::now() + TIMEOUT;
+                check_ordinary_storage_layout(&conn, &original, true, false, deadline).unwrap();
+                assert_eq!(stored_identity(&conn), stored_identity(&original));
+                assert_eq!(
+                    table_count(&conn, "history"),
+                    table_count(&original, "history")
+                );
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            } else {
+                let report = rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap();
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                let deadline = Instant::now() + TIMEOUT;
+                check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
+                let identity = (report.namespace, report.generation);
+                conn.execute_batch("CREATE INDEX extra_audit_index ON history(at)")
+                    .unwrap();
+                // 全履歴の内容が一致していても未知の索引を拒否する。
+                check_ordinary_review_identity(&conn, &original, true, identity, deadline).unwrap();
+                assert!(matches!(
+                    check_ordinary_storage_layout(&conn, &original, false, true, deadline),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert!(
+                    !conn
+                        .prepare("PRAGMA foreign_key_check")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                assert!(matches!(
+                    check_reopened_ordinary_review(
+                        &target,
+                        &destination,
+                        &verified,
+                        true,
+                        identity,
+                        report.progress_checked_at.as_deref(),
+                    ),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                assert!(!destination.join("lock").exists());
+            }
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         }
     }
 
