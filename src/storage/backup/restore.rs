@@ -1014,7 +1014,9 @@ fn check_ordinary_storage_layout(
         sql_inspection::run(original, budget, || {
             disclosures::check_archive_layout(original, false)?;
             let archive = original
-                .prepare("SELECT 1 FROM main.sqlite_schema WHERE name='retired_disclosure_history'")?
+                .prepare(
+                    "SELECT 1 FROM main.sqlite_schema WHERE name='retired_disclosure_history'",
+                )?
                 .exists([])?;
             let restored_definition =
                 disclosures::RESTORED_HISTORY_DELETE_TRIGGER.trim_end_matches(';');
