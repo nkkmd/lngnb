@@ -13734,8 +13734,7 @@ mod tests {
             assert!(at.is_some());
             assert_eq!(table_count(&conn, "replication_listing_progress"), 1);
             assert_eq!(table_count(&conn, "replication_listing_pages"), 1);
-            check_ordinary_progress_result(&conn, &original, &report.backup, at, deadline)
-                .unwrap();
+            check_ordinary_progress_result(&conn, &original, &report.backup, at, deadline).unwrap();
             // 別の判定時点で旧一覧が失効しても、元の判定時点の結果を書き換えない。
             for wrong in [None, Some("invalid"), Some("9999-01-01T00:00:00.000Z")] {
                 assert!(matches!(
