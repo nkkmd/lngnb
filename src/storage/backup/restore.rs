@@ -126,6 +126,7 @@ fn prepare_review(
                 check_candidate_coverage_copy(tx, &original, deadline)?;
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
+            disclosures::check_listing_members(tx, deadline)?;
             // 分離前の準備形式では元資格の状態を変えない。
             recheck_original_database(&backup)?;
             check_relist_database_inode(&target, destination, &database)
@@ -558,6 +559,7 @@ fn check_reopened_ordinary_review(
                     disclosures::check_rebuilt_projection(conn, &original, backup.deadline)?;
                 }
                 disclosures::check_ordinary_reviewed(conn, &original, rebuilt, backup.deadline)?;
+                disclosures::check_listing_members(conn, backup.deadline)?;
                 check_ordinary_review_identity(
                     conn,
                     &original,
@@ -959,7 +961,7 @@ fn check_ordinary_source_layout(
         ('replication_validation_coverage'),('replication_validation_coverage_queue'),
         ('replication_validation_coverage_evidence'),('replication_public_payload_steps'),
         ('replication_public_payload_missing'),('replication_public_record_steps'),
-        ('replication_public_record_queue')";
+        ('replication_public_record_queue'),('record_listing_members')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -7888,6 +7890,160 @@ mod tests {
             }
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         }
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_listing_members_without_repair() {
+        let temp = Temp::new();
+        let mut writer = temp.store().begin().unwrap();
+        let root = crate::storage::tests::fixture();
+        writer.insert(&root).unwrap();
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        for change in [
+            ManualPublicationChange::ApproveUntrusted,
+            ManualPublicationChange::Revoke,
+            ManualPublicationChange::ApproveUntrusted,
+        ] {
+            writer
+                .save_manual_publication_change(root.id(), change, "fixture")
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let source = temp.root.join("backup");
+        RecordStore::begin_stopped_backup(
+            &temp.data(),
+            Limits::default(),
+            &source,
+            BackupBudget {
+                blobs: 0,
+                bytes: MAX_BYTES,
+                snapshot_time: TIMEOUT,
+            },
+        )
+        .unwrap()
+        .copy_all_and_complete(TIMEOUT)
+        .unwrap();
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original_backup = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let original = verify::open_database(&original_backup.database).unwrap();
+        let ddl: String = original
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='record_listing_members'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let epoch = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT disclosure_epoch FROM record_listing_members",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(epoch(&original) > 0);
+        disclosures::check_listing_members(&original, Instant::now() + TIMEOUT).unwrap();
+        for rebuilt in [false, true] {
+            let destination = temp.root.join(format!("listing-members-{rebuilt}"));
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            if rebuilt {
+                assert_eq!(epoch(&conn), 0);
+            } else {
+                assert_eq!(table_count(&conn, "record_listing_members"), 0);
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            disclosures::check_listing_members(&conn, deadline).unwrap();
+            conn.execute_batch("DROP VIEW record_listing_members;")
+                .unwrap();
+            conn.execute_batch(&ddl.replace("COALESCE(", "1+COALESCE("))
+                .unwrap();
+            if rebuilt {
+                assert_eq!(epoch(&conn), 1);
+                assert!(matches!(
+                    disclosures::check_listing_members(&conn, deadline),
+                    Err(StorageError::Corrupt)
+                ));
+            } else {
+                // 空集合は同じでもDDL差分を拒否する。
+                disclosures::check_listing_members(&conn, deadline).unwrap();
+            }
+            assert!(matches!(
+                check_ordinary_source_layout(&conn, &original, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(matches!(
+                check_reopened_ordinary_review(
+                    &target,
+                    &destination,
+                    &verified,
+                    rebuilt,
+                    (report.namespace, report.generation),
+                    report.progress_checked_at.as_deref(),
+                ),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        for before_review in [true, false] {
+            let destination = temp.root.join(format!("listing-rollback-{before_review}"));
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            let deadline = Instant::now() + TIMEOUT;
+            let damage = |tx: &Transaction<'_>| -> Result<()> {
+                tx.execute_batch(
+                    "CREATE VIEW extra_listing_view AS SELECT * FROM record_listing_members",
+                )?;
+                Ok(())
+            };
+            assert!(matches!(
+                mark_restore_for_review_with_checks(
+                    &mut conn,
+                    deadline,
+                    TEST_BACKUP_TIME,
+                    |_| Ok(()),
+                    |tx| {
+                        if before_review {
+                            damage(tx)?;
+                        }
+                        check_ordinary_source_layout(tx, &original, false, deadline)
+                    },
+                    |tx, prepared| {
+                        assert!(prepared);
+                        damage(tx)?;
+                        check_ordinary_source_layout(tx, &original, false, deadline)
+                    }
+                ),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(stored_identity(&conn), identity);
+            check_ordinary_source_layout(&conn, &original, false, deadline).unwrap();
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
     #[test]
