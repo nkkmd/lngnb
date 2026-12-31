@@ -29,6 +29,8 @@ pub struct PreparedRestoreReview {
     pub namespace: [u8; 32],
     pub generation: i64,
     pub disclosure_scopes: usize,
+    /// 同じ復元処理内の失効判定時点。保存済み観測時刻や同期成功時刻ではない。
+    pub progress_checked_at: Option<String>,
     /// 個別の裏付けがない現行許可。空であっても復元再開の許可ではない。
     pub legacy_public_observations: Vec<LegacyPublicObservationReview>,
 }
@@ -85,7 +87,7 @@ fn prepare_review(
     check_time(deadline)?;
     let mut conn = connection(&target, false)?;
     configure(&conn)?;
-    let review = mark_restore_for_review_with_checks(
+    let review = mark_restore_for_review_with_clock(
         &mut conn,
         deadline,
         &backup.verification.created_at,
@@ -98,12 +100,19 @@ fn prepare_review(
             check_ordinary_source_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
-        |tx, prepared| {
+        |tx, prepared, progress_checked_at| {
             check_restore_submission_token_layout(tx, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)?;
             check_ordinary_source_layout(tx, &original, !prepared, deadline)?;
             if prepared {
                 check_ordinary_source_rows(tx, &original, deadline)?;
+                check_ordinary_progress_result(
+                    tx,
+                    &original,
+                    &backup.verification,
+                    progress_checked_at,
+                    deadline,
+                )?;
                 revoke_restored_submission_tokens(tx, deadline)?;
                 check_reviewed_submission_rows(tx, &original, deadline)?;
                 check_ordinary_saved_settings(tx, &original, deadline)?;
@@ -120,7 +129,7 @@ fn prepare_review(
             check_relist_database_inode(&target, destination, &database)
         },
     );
-    let (namespace, generation, disclosure_scopes, legacy_public_observations) = match review {
+    let (review, progress_checked_at) = match review {
         Ok(review) => review,
         Err(StorageError::RestoreRelistPending) => {
             // 確定した準備領域を、元バックアップの照合結果から独立に再検査する。
@@ -138,6 +147,7 @@ fn prepare_review(
         }
         Err(error) => return Err(error),
     };
+    let (namespace, generation, disclosure_scopes, legacy_public_observations) = review;
     let generation = (|| {
         original
             .close()
@@ -162,6 +172,7 @@ fn prepare_review(
             &backup,
             rebuilt,
             (namespace, generation),
+            progress_checked_at.as_deref(),
         )?;
         check_reopened_relist_identity(&target, destination, &database, &before)?;
         check_time(deadline)?;
@@ -173,6 +184,7 @@ fn prepare_review(
         namespace,
         generation,
         disclosure_scopes,
+        progress_checked_at,
         legacy_public_observations,
     })
 }
@@ -497,6 +509,7 @@ fn check_reopened_ordinary_review(
     backup: &CheckedBackup,
     rebuilt: bool,
     expected: ([u8; 32], i64),
+    progress_checked_at: Option<&str>,
 ) -> Result<()> {
     with_reopened_relist_database(
         target,
@@ -513,6 +526,13 @@ fn check_reopened_ordinary_review(
                 check_ordinary_saved_settings(conn, &original, backup.deadline)?;
                 check_ordinary_source_layout(conn, &original, false, backup.deadline)?;
                 check_ordinary_source_rows(conn, &original, backup.deadline)?;
+                check_ordinary_progress_result(
+                    conn,
+                    &original,
+                    &backup.verification,
+                    progress_checked_at,
+                    backup.deadline,
+                )?;
                 // 再評価で生成される根拠や派生台帳と、変更しないBlob台帳を区別する。
                 check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
                 check_reviewed_blob_hold_rows(conn, &original, backup.deadline)?;
@@ -3171,6 +3191,67 @@ fn check_source_rows(
     })
 }
 
+// 通常復元では元DBから独立に判定したIDだけを除き、親行と部分ページを
+// 同じ集合で全列全行比較する。確定後は読取りのみで、再失効しない。
+fn check_ordinary_progress_result(
+    conn: &Connection,
+    original: &Connection,
+    backup: &BackupVerification,
+    progress_checked_at: Option<&str>,
+    deadline: Instant,
+) -> Result<()> {
+    check_time(deadline)?;
+    let version = backup.schema_version;
+    if source_registry::schema_version(original)? != version
+        || source_registry::schema_version(conn)? != version
+        || (version >= LISTING_PROGRESS_SCHEMA_VERSION) != progress_checked_at.is_some()
+        || progress_checked_at.is_some_and(|at| !crate::replication::listing::valid_expiry(at))
+    {
+        return Err(StorageError::Corrupt);
+    }
+    // 未導入表の不存在は版別構造照合で確認済み。
+    if version < LISTING_PROGRESS_SCHEMA_VERSION {
+        return Ok(());
+    }
+    let report = checked_original_relist_report(original, backup, deadline, progress_checked_at)?;
+    if !report.unconfirmed.is_empty()
+        || report.progress_checked_at.as_deref() != progress_checked_at
+    {
+        return Err(StorageError::Corrupt);
+    }
+    let discarded = vec!["?"; report.discard_progress.len()].join(",");
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            for (table, key, order) in [
+                ("replication_listing_progress", "id", "1"),
+                ("replication_listing_pages", "progress", "1,2"),
+            ] {
+                let mut left = original.prepare(&format!(
+                    "SELECT * FROM main.{table} WHERE {key} NOT IN ({discarded}) ORDER BY {order}"
+                ))?;
+                let mut right =
+                    conn.prepare(&format!("SELECT * FROM main.{table} ORDER BY {order}"))?;
+                compare_relist_rows_with_params(
+                    &mut left,
+                    &mut right,
+                    rusqlite::params_from_iter(report.discard_progress.iter()),
+                    &mut records,
+                    &mut bytes,
+                    deadline,
+                )?;
+            }
+            check_time(deadline)
+        })
+    })
+}
+
 // 追加する履歴の元台帳は、準備領域内の自己照合だけでなく、読取り専用の
 // 元バックアップとも一致させる。通常DB全体の真正性を保証するものではない。
 fn compare_original_relist_ledgers(
@@ -3282,13 +3363,24 @@ fn compare_relist_rows(
     bytes: &mut u64,
     deadline: Instant,
 ) -> Result<()> {
+    compare_relist_rows_with_params(left, right, [], records, bytes, deadline)
+}
+
+fn compare_relist_rows_with_params(
+    left: &mut rusqlite::Statement<'_>,
+    right: &mut rusqlite::Statement<'_>,
+    left_params: impl rusqlite::Params,
+    records: &mut u64,
+    bytes: &mut u64,
+    deadline: Instant,
+) -> Result<()> {
     use rusqlite::types::ValueRef;
 
     let columns = left.column_count();
     if right.column_count() != columns {
         return Err(StorageError::Corrupt);
     }
-    let mut left_rows = left.query([])?;
+    let mut left_rows = left.query(left_params)?;
     let mut right_rows = right.query([])?;
     loop {
         check_time(deadline)?;
@@ -3865,6 +3957,7 @@ fn mark_restore_for_review_with_capacity(
     )
 }
 
+#[cfg(test)]
 fn mark_restore_for_review_with_checks(
     conn: &mut Connection,
     deadline: Instant,
@@ -3873,20 +3966,46 @@ fn mark_restore_for_review_with_checks(
     before: impl FnOnce(&Transaction<'_>) -> Result<()>,
     after: impl FnOnce(&Transaction<'_>, bool) -> Result<()>,
 ) -> Result<RestoreReview> {
+    mark_restore_for_review_with_clock(
+        conn,
+        deadline,
+        backup_created_at,
+        check_evidence_capacity,
+        before,
+        |tx, prepared, _| after(tx, prepared),
+    )
+    .map(|(review, _)| review)
+}
+
+fn mark_restore_for_review_with_clock(
+    conn: &mut Connection,
+    deadline: Instant,
+    backup_created_at: &str,
+    check_evidence_capacity: impl FnOnce(u64) -> Result<()>,
+    before: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    after: impl FnOnce(&Transaction<'_>, bool, Option<&str>) -> Result<()>,
+) -> Result<(RestoreReview, Option<String>)> {
     check_time(deadline)?;
     let tx = conn.transaction()?;
     let result = (|| {
         before(&tx)?;
+        // 元DBの独立再分類にも同じ時点を渡す。確定後の現在時刻を使わない。
+        let progress_checked_at =
+            if source_registry::schema_version(&tx)? >= LISTING_PROGRESS_SCHEMA_VERSION {
+                Some(source_listing::clock(&tx)?)
+            } else {
+                None
+            };
         let result = prepare_restore_review_in_transaction(
             &tx,
             deadline,
             backup_created_at,
-            None,
+            progress_checked_at.as_deref(),
             Some(check_evidence_capacity),
         )?;
-        after(&tx, result.is_some())?;
+        after(&tx, result.is_some(), progress_checked_at.as_deref())?;
         check_time(deadline)?;
-        Ok(result)
+        Ok((result, progress_checked_at))
     })();
     let result = match result {
         Ok(result) => result,
@@ -3898,7 +4017,11 @@ fn mark_restore_for_review_with_checks(
     tx.commit().map_err(|error| {
         StorageError::RestoreReviewCommitUnconfirmed(Box::new(StorageError::Sql(error)))
     })?;
-    result.ok_or(StorageError::RestoreRelistPending)
+    let (result, progress_checked_at) = result;
+    Ok((
+        result.ok_or(StorageError::RestoreRelistPending)?,
+        progress_checked_at,
+    ))
 }
 
 // 戻り値Noneは新規候補・専用形式印の保存が済んだ場合だけ。分離済み領域では
@@ -6842,7 +6965,8 @@ mod tests {
                         &destination,
                         &verified,
                         rebuilt,
-                        (report.namespace, report.generation)
+                        (report.namespace, report.generation),
+                        report.progress_checked_at.as_deref(),
                     ),
                     Err(StorageError::Corrupt)
                 ));
@@ -6967,7 +7091,8 @@ mod tests {
                         &destination,
                         &verified,
                         true,
-                        (report.namespace, report.generation)
+                        (report.namespace, report.generation),
+                        report.progress_checked_at.as_deref(),
                     ),
                     Err(StorageError::Corrupt)
                 ),
@@ -7169,7 +7294,8 @@ mod tests {
                             &destination,
                             &verified,
                             rebuilt,
-                            (report.namespace, report.generation)
+                            (report.namespace, report.generation),
+                            report.progress_checked_at.as_deref(),
                         ),
                         Err(StorageError::Corrupt)
                     ),
@@ -7291,7 +7417,8 @@ mod tests {
                         &destination,
                         &verified,
                         true,
-                        (report.namespace, report.generation)
+                        (report.namespace, report.generation),
+                        report.progress_checked_at.as_deref(),
                     ),
                     Err(StorageError::Corrupt)
                 ),
@@ -7463,7 +7590,8 @@ mod tests {
                         &destination,
                         &verified,
                         true,
-                        (report.namespace, report.generation)
+                        (report.namespace, report.generation),
+                        report.progress_checked_at.as_deref(),
                     ),
                     Err(StorageError::Corrupt)
                 ),
@@ -7656,7 +7784,8 @@ mod tests {
                             &destination,
                             &verified,
                             true,
-                            (report.namespace, report.generation)
+                            (report.namespace, report.generation),
+                            report.progress_checked_at.as_deref(),
                         ),
                         Err(StorageError::Corrupt)
                     ),
@@ -7869,7 +7998,8 @@ mod tests {
                             &destination,
                             &verified,
                             rebuilt,
-                            (report.namespace, report.generation)
+                            (report.namespace, report.generation),
+                            report.progress_checked_at.as_deref(),
                         ),
                         Err(StorageError::Corrupt)
                     ),
@@ -8011,7 +8141,8 @@ mod tests {
                             &destination,
                             &verified,
                             true,
-                            (report.namespace, report.generation)
+                            (report.namespace, report.generation),
+                            report.progress_checked_at.as_deref(),
                         ),
                         Err(StorageError::Corrupt)
                     ),
@@ -8173,6 +8304,7 @@ mod tests {
                     &verified,
                     true,
                     (report.namespace, report.generation),
+                    report.progress_checked_at.as_deref(),
                 );
                 if name == "missing-cache" {
                     result.unwrap();
@@ -9709,7 +9841,8 @@ mod tests {
                     &destination,
                     &verified,
                     rebuild,
-                    (report.namespace, report.generation)
+                    (report.namespace, report.generation),
+                    report.progress_checked_at.as_deref(),
                 ),
                 Err(StorageError::Corrupt)
             ));
@@ -13348,6 +13481,7 @@ mod tests {
                     &verified,
                     rebuilt,
                     (report.namespace, report.generation),
+                    report.progress_checked_at.as_deref(),
                 ),
                 Err(StorageError::Corrupt)
             ));
@@ -13493,6 +13627,7 @@ mod tests {
                 &verified,
                 rebuilt,
                 (report.namespace, report.generation),
+                report.progress_checked_at.as_deref(),
             );
             if layout {
                 assert!(matches!(result, Err(StorageError::UnsupportedFormat)));
@@ -13543,6 +13678,138 @@ mod tests {
         }
         original.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_progress_result_at_same_clock_without_repair() {
+        let temp = Temp::new();
+        let source = backup_with_listings(&temp);
+        let original_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        for (name, damage, rebuilt) in [
+            (
+                "missing",
+                "DELETE FROM replication_listing_pages WHERE progress=1",
+                false,
+            ),
+            (
+                "changed",
+                "UPDATE replication_listing_progress SET page_size=3 WHERE id=1",
+                true,
+            ),
+            (
+                "page",
+                "UPDATE replication_listing_pages SET ids=zeroblob(32) WHERE progress=1",
+                false,
+            ),
+            (
+                "expired",
+                "INSERT INTO replication_listing_progress
+                 SELECT 2,source_generation,profile,knowledge,genesis,scope,'with_payloads',
+                        snapshot,'2000-01-01T00:10:00.000Z',started_at,page_size
+                 FROM replication_listing_progress WHERE id=1;
+                 INSERT INTO replication_listing_pages
+                 SELECT 2,offset,cursor,ids FROM replication_listing_pages WHERE progress=1;",
+                true,
+            ),
+        ] {
+            let destination = temp.root.join(name);
+            let report = if rebuilt {
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &destination,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap()
+            } else {
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+                    .unwrap()
+            };
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            let at = report.progress_checked_at.as_deref();
+            assert!(at.is_some());
+            assert_eq!(table_count(&conn, "replication_listing_progress"), 1);
+            assert_eq!(table_count(&conn, "replication_listing_pages"), 1);
+            check_ordinary_progress_result(&conn, &original, &report.backup, at, deadline).unwrap();
+            // 別の判定時点で旧一覧が失効しても、元の判定時点の結果を書き換えない。
+            for wrong in [None, Some("invalid"), Some("9999-01-01T00:00:00.000Z")] {
+                assert!(matches!(
+                    check_ordinary_progress_result(
+                        &conn,
+                        &original,
+                        &report.backup,
+                        wrong,
+                        deadline
+                    ),
+                    Err(StorageError::Corrupt)
+                ));
+            }
+            conn.execute_batch(damage).unwrap();
+            assert!(
+                !conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(matches!(
+                check_ordinary_progress_result(&conn, &original, &report.backup, at, deadline),
+                Err(StorageError::Corrupt)
+            ));
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let target = directory(&destination).unwrap();
+            fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(matches!(
+                check_reopened_ordinary_review(
+                    &target,
+                    &destination,
+                    &verified,
+                    rebuilt,
+                    (report.namespace, report.generation),
+                    at,
+                ),
+                Err(StorageError::Corrupt)
+            ));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+            assert!(!destination.join("lock").exists());
+        }
+        let destination = temp.root.join("progress-rollback");
+        let backup = prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let mut conn = Connection::open(destination.join(DB)).unwrap();
+        let identity = stored_identity(&conn);
+        let deadline = Instant::now() + TIMEOUT;
+        assert!(matches!(
+            mark_restore_for_review_with_clock(
+                &mut conn,
+                deadline,
+                &backup.created_at,
+                |_| Ok(()),
+                |tx| check_ordinary_source_copy(tx, &original, deadline),
+                |tx, prepared, at| {
+                    assert!(prepared);
+                    check_ordinary_progress_result(tx, &original, &backup, at, deadline)?;
+                    assert_eq!(
+                        tx.execute("DELETE FROM replication_listing_pages WHERE progress=1", [])?,
+                        1
+                    );
+                    check_ordinary_progress_result(tx, &original, &backup, at, deadline)
+                }
+            ),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stored_identity(&conn), identity);
+        check_ordinary_source_copy(&conn, &original, deadline).unwrap();
+        conn.close().unwrap();
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), original_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
@@ -13831,6 +14098,7 @@ mod tests {
                     &verified,
                     rebuilt,
                     (report.namespace, report.generation),
+                    report.progress_checked_at.as_deref(),
                 ),
                 Err(StorageError::UnsupportedFormat)
             ));
@@ -14844,6 +15112,7 @@ mod tests {
                 &verified,
                 rebuilt,
                 (report.namespace, report.generation),
+                report.progress_checked_at.as_deref(),
             );
             if structural {
                 assert!(
@@ -15053,6 +15322,7 @@ mod tests {
                 &verified,
                 rebuilt,
                 (report.namespace, report.generation),
+                report.progress_checked_at.as_deref(),
             );
             if structural {
                 assert!(
@@ -15287,6 +15557,7 @@ mod tests {
                 &verified,
                 rebuilt,
                 (report.namespace, report.generation),
+                report.progress_checked_at.as_deref(),
             );
             if structural {
                 assert!(
@@ -15567,6 +15838,7 @@ mod tests {
                 &verified,
                 rebuilt,
                 (report.namespace, report.generation),
+                report.progress_checked_at.as_deref(),
             );
             if structural {
                 assert!(
@@ -15852,6 +16124,7 @@ mod tests {
                 &verified,
                 rebuilt,
                 (report.namespace, report.generation),
+                report.progress_checked_at.as_deref(),
             );
             if structural {
                 assert!(
@@ -16425,6 +16698,7 @@ mod tests {
                 &verified,
                 rebuilt,
                 (report.namespace, report.generation),
+                report.progress_checked_at.as_deref(),
             );
             if structural {
                 assert!(matches!(result, Err(StorageError::UnsupportedFormat)));

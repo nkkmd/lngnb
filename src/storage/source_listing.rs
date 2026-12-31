@@ -441,7 +441,7 @@ struct Progress {
     cursors: HashSet<String>,
 }
 
-fn clock(conn: &Connection) -> Result<String> {
+pub(super) fn clock(conn: &Connection) -> Result<String> {
     Ok(
         conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
             r.get(0)
