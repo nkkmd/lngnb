@@ -14232,8 +14232,7 @@ mod tests {
                 )
                 .unwrap();
                 assert!(checked.unconfirmed.is_empty());
-                source_listing::checked_schedule_attempts(&conn, &sources, &[], deadline)
-                    .unwrap();
+                source_listing::checked_schedule_attempts(&conn, &sources, &[], deadline).unwrap();
                 assert!(matches!(
                     check_ordinary_source_rows(&conn, &original, deadline),
                     Err(StorageError::Corrupt)
@@ -14329,7 +14328,10 @@ mod tests {
                 "UPDATE replication_schedule_attempts SET last_clock=last_clock+1,
                  next_attempt=next_attempt+1",
             ),
-            ("attempt-missing", "DELETE FROM replication_schedule_attempts"),
+            (
+                "attempt-missing",
+                "DELETE FROM replication_schedule_attempts",
+            ),
         ] {
             let destination = temp.root.join(name);
             prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
