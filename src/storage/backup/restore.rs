@@ -13538,7 +13538,8 @@ mod tests {
             // 旧版の実DDL（PR #286、#287）に保存された上限を直接確認する。
             assert!(definition.contains(&format!("length(record_ids)<={expected} AND")));
             let damage = |db: &Connection| {
-                db.execute_batch("DROP TABLE replication_listings;").unwrap();
+                db.execute_batch("DROP TABLE replication_listings;")
+                    .unwrap();
                 db.execute_batch(&source_listing::SCHEMA.replace("3200000", wrong))
                     .unwrap();
             };
