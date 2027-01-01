@@ -7502,7 +7502,11 @@ mod tests {
                             let changed = stored_identity(tx);
                             // 局所条件を満たす別の新namespaceでも更新結果とは一致しない。
                             check_ordinary_review_identity(
-                                tx, &original, false, (changed.0, changed.1), deadline,
+                                tx,
+                                &original,
+                                false,
+                                (changed.0, changed.1),
+                                deadline,
                             )?;
                             check_ordinary_review_identity(tx, &original, false, expected, deadline)
                         }
