@@ -100,6 +100,7 @@ fn prepare_review(
             check_ordinary_storage_layout(tx, &original, false, false, deadline)?;
             check_ordinary_identity_copy(tx, &original, deadline)?;
             check_ordinary_inspection_copy(tx, &original, deadline)?;
+            check_ordinary_evaluation_copy(tx, &original, deadline)?;
             check_ordinary_source_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
@@ -121,6 +122,8 @@ fn prepare_review(
                 check_ordinary_coverage_empty(tx, deadline)?;
                 discard_ordinary_inspection(tx, deadline)?;
                 check_ordinary_inspection_reset(tx, &original, deadline)?;
+                discard_ordinary_evaluation_progress(tx, deadline)?;
+                check_ordinary_evaluation_reset(tx, &original, None, deadline)?;
                 revoke_restored_submission_tokens(tx, deadline)?;
                 check_reviewed_submission_rows(tx, &original, deadline)?;
                 check_ordinary_saved_settings(tx, &original, deadline)?;
@@ -132,6 +135,7 @@ fn prepare_review(
                 check_ordinary_source_copy(tx, &original, deadline)?;
                 check_candidate_coverage_copy(tx, &original, deadline)?;
                 check_ordinary_inspection_copy(tx, &original, deadline)?;
+                check_ordinary_evaluation_copy(tx, &original, deadline)?;
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
             disclosures::check_listing_members(tx, deadline)?;
@@ -558,6 +562,12 @@ fn check_reopened_ordinary_review(
                 )?;
                 check_ordinary_coverage_empty(conn, backup.deadline)?;
                 check_ordinary_inspection_reset(conn, &original, backup.deadline)?;
+                check_ordinary_evaluation_reset(
+                    conn,
+                    &original,
+                    rebuilt.then_some(expected.1),
+                    backup.deadline,
+                )?;
                 // 再評価で生成される根拠や派生台帳と、変更しないBlob台帳を区別する。
                 check_reviewed_blob_ledger_rows(conn, &original, backup.deadline)?;
                 check_reviewed_blob_hold_rows(conn, &original, backup.deadline)?;
@@ -1078,6 +1088,111 @@ fn check_ordinary_inspection_reset(
                  AND NOT EXISTS(SELECT 1 FROM blob_inspection_inventory)
                  AND NOT EXISTS(SELECT 1 FROM blob_inspection_files)",
             [epoch],
+            |row| row.get(0),
+        )?;
+        if !valid {
+            return Err(StorageError::Corrupt);
+        }
+        check_time(deadline)
+    })
+}
+
+// 転送時の状態・作業行を保存し、候補保存時も旧領域の進捗を変更しない。
+fn check_ordinary_evaluation_copy(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            for query in [
+                "SELECT * FROM evaluation_state ORDER BY singleton",
+                "SELECT * FROM evaluation_input ORDER BY singleton",
+                "SELECT * FROM evaluation_nodes ORDER BY record_id",
+                "SELECT * FROM evaluation_blob_input ORDER BY singleton",
+                "SELECT * FROM evaluation_blob_facts ORDER BY blob_id",
+                "SELECT * FROM evaluation_job ORDER BY singleton",
+                "SELECT * FROM evaluation_work ORDER BY record_id",
+            ] {
+                let mut left = original.prepare(query)?;
+                let mut right = conn.prepare(query)?;
+                compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+            }
+            check_time(deadline)
+        })
+    })
+}
+
+// 旧領域の分割作業を新領域の確認済み入力として再利用しない。
+// 評価表と親参照、旧評価世代は残し、新旧評価の差分監査の入力とする。
+fn discard_ordinary_evaluation_progress(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
+    check_time(deadline)?;
+    if tx.execute(
+        "UPDATE evaluation_state SET dirty=1,job_started=0,input_started=0,blob_input_started=0
+         WHERE singleton=1",
+        [],
+    )? != 1
+    {
+        return Err(StorageError::Corrupt);
+    }
+    tx.execute_batch(
+        "DELETE FROM evaluation_nodes; DELETE FROM evaluation_input;
+         DELETE FROM evaluation_blob_facts; DELETE FROM evaluation_blob_input;
+         DELETE FROM evaluation_work; DELETE FROM evaluation_job;",
+    )?;
+    check_time(deadline)
+}
+
+// 再評価なしでは旧評価世代を保全し、再評価後は独立照合する新世代を要求する。
+// 両経路でepochと空の作業台帳を確認する。読取りによる補修は禁止。
+fn check_ordinary_evaluation_reset(
+    conn: &Connection,
+    original: &Connection,
+    rebuilt_generation: Option<i64>,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let budget =
+        SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
+    let (record_epoch, payload_epoch, previous): (i64, i64, Option<i64>) = sql_inspection::run(
+        original,
+        budget,
+        || {
+            Ok(original.query_row(
+                "SELECT record_epoch,payload_epoch,generation FROM evaluation_state WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        },
+    )?;
+    let generation = rebuilt_generation.or(previous);
+    sql_inspection::run(conn, budget, || {
+        let valid: bool = conn.query_row(
+            "SELECT (SELECT count(*) FROM evaluation_state)=1
+                AND EXISTS(SELECT 1 FROM evaluation_state WHERE singleton=1
+                  AND record_epoch=?1 AND record_epoch>=0
+                  AND payload_epoch=?2 AND payload_epoch>=0
+                  AND generation IS ?3 AND dirty=?4
+                  AND job_started=0 AND input_started=0 AND blob_input_started=0)
+                AND NOT EXISTS(SELECT 1 FROM evaluation_input)
+                AND NOT EXISTS(SELECT 1 FROM evaluation_nodes)
+                AND NOT EXISTS(SELECT 1 FROM evaluation_blob_input)
+                AND NOT EXISTS(SELECT 1 FROM evaluation_blob_facts)
+                AND NOT EXISTS(SELECT 1 FROM evaluation_job)
+                AND NOT EXISTS(SELECT 1 FROM evaluation_work)",
+            params![
+                record_epoch,
+                payload_epoch,
+                generation,
+                rebuilt_generation.is_none()
+            ],
             |row| row.get(0),
         )?;
         if !valid {
@@ -7591,6 +7706,171 @@ mod tests {
                     conn.close().unwrap();
                     let damaged = stdfs::read(destination.join(DB)).unwrap();
                     let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+                    let target = directory(&destination).unwrap();
+                    fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                    assert!(matches!(
+                        check_reopened_ordinary_review(
+                            &target,
+                            &destination,
+                            &verified,
+                            rebuilt,
+                            (report.namespace, report.generation),
+                            report.progress_checked_at.as_deref(),
+                        ),
+                        Err(StorageError::Corrupt)
+                    ));
+                    assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                    assert!(!destination.join("lock").exists());
+                }
+            }
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
+    fn ordinary_restore_discards_evaluation_progress_without_repair() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        for candidate in [false, true] {
+            let temp = Temp::new();
+            register_sources(&temp);
+            let body = bytes();
+            let mut writer = RecordStore::open(&temp.data(), Limits::default())
+                .unwrap()
+                .begin()
+                .unwrap();
+            writer.insert(&crate::storage::tests::fixture()).unwrap();
+            writer
+                .insert(&rev(&[], body.len() as u64, "checkpoint progress"))
+                .unwrap();
+            writer
+                .put_blob(crate::id::blob_id(&body), body.as_slice())
+                .unwrap();
+            writer.finish().unwrap();
+            let mut job = RecordStore::open(&temp.data(), Limits::default())
+                .unwrap()
+                .evaluation_job()
+                .unwrap();
+            let limits = EvaluationLimits::default();
+            assert!(
+                job.prepare(limits, EvaluationInputBudget::default())
+                    .unwrap()
+                    .complete
+            );
+            assert!(
+                job.prepare_blobs(limits, EvaluationBlobBudget::default())
+                    .unwrap()
+                    .checks_complete
+            );
+            assert!(
+                job.step(limits, EvaluationStepBudget::default())
+                    .unwrap()
+                    .processed_complete
+            );
+            job.pause().unwrap();
+            let source = backup_registered_sources_with_blob_budget(
+                &temp,
+                if candidate {
+                    "UPDATE replication_listings SET record_ids=zeroblob(64)"
+                } else {
+                    ""
+                },
+                1,
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let original = open_readonly_database(&source);
+            for table in [
+                "evaluation_input",
+                "evaluation_nodes",
+                "evaluation_blob_input",
+                "evaluation_blob_facts",
+                "evaluation_job",
+                "evaluation_work",
+            ] {
+                assert!(table_count(&original, table) > 0, "{table}");
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            let transferred = temp.root.join("evaluation-transfer");
+            prepare_backup_restore(&source, &transferred, 1, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(transferred.join(DB)).unwrap();
+            check_ordinary_evaluation_copy(&conn, &original, deadline).unwrap();
+            {
+                let tx = conn.transaction().unwrap();
+                discard_ordinary_evaluation_progress(&tx, deadline).unwrap();
+                check_ordinary_evaluation_reset(&tx, &original, None, deadline).unwrap();
+                assert!(matches!(
+                    check_ordinary_evaluation_copy(&tx, &original, deadline),
+                    Err(StorageError::Corrupt)
+                ));
+                tx.rollback().unwrap();
+            }
+            check_ordinary_evaluation_copy(&conn, &original, deadline).unwrap();
+            conn.close().unwrap();
+            if candidate {
+                let destination = temp.root.join("evaluation-candidate");
+                assert!(matches!(
+                    prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+                    Err(StorageError::RestoreRelistPending)
+                ));
+                let conn = open_readonly_database(&destination);
+                check_ordinary_evaluation_copy(&conn, &original, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            } else {
+                for rebuilt in [false, true] {
+                    let destination = temp.root.join(format!("evaluation-review-{rebuilt}"));
+                    let report = if rebuilt {
+                        rebuild_backup_restore_for_review(
+                            &source,
+                            &destination,
+                            1,
+                            MAX_BYTES,
+                            TIMEOUT,
+                            EvaluationLimits::default(),
+                        )
+                        .unwrap()
+                    } else {
+                        prepare_backup_restore_for_review(
+                            &source,
+                            &destination,
+                            1,
+                            MAX_BYTES,
+                            TIMEOUT,
+                        )
+                        .unwrap()
+                    };
+                    let conn = Connection::open(destination.join(DB)).unwrap();
+                    let generation = rebuilt.then_some(report.generation);
+                    check_ordinary_evaluation_reset(&conn, &original, generation, deadline)
+                        .unwrap();
+                    for change in [
+                        "UPDATE evaluation_state SET record_epoch=record_epoch+1",
+                        "UPDATE evaluation_state SET payload_epoch=payload_epoch+1",
+                        "UPDATE evaluation_state SET generation=coalesce(generation,0)+1",
+                        "UPDATE evaluation_state SET dirty=1-dirty",
+                        "UPDATE evaluation_state SET job_started=1",
+                        "UPDATE evaluation_state SET input_started=1",
+                        "UPDATE evaluation_state SET blob_input_started=1",
+                        "INSERT INTO evaluation_job VALUES(1,zeroblob(32),zeroblob(32),0,0,0)",
+                        "DELETE FROM evaluation_state",
+                    ] {
+                        conn.execute_batch("SAVEPOINT damaged_evaluation").unwrap();
+                        conn.execute_batch(change).unwrap();
+                        assert!(matches!(
+                            check_ordinary_evaluation_reset(&conn, &original, generation, deadline),
+                            Err(StorageError::Corrupt)
+                        ));
+                        conn.execute_batch(
+                            "ROLLBACK TO damaged_evaluation; RELEASE damaged_evaluation",
+                        )
+                        .unwrap();
+                    }
+                    conn.execute_batch("UPDATE evaluation_state SET job_started=1")
+                        .unwrap();
+                    conn.close().unwrap();
+                    let damaged = stdfs::read(destination.join(DB)).unwrap();
+                    let verified = verify::check_backup(&source, 1, MAX_BYTES, TIMEOUT).unwrap();
                     let target = directory(&destination).unwrap();
                     fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
                     assert!(matches!(
