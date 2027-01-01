@@ -98,10 +98,12 @@ fn prepare_review(
             check_ordinary_inheritance_copy(tx, &original, deadline)?;
             check_ordinary_source_layout(tx, &original, false, deadline)?;
             check_ordinary_storage_layout(tx, &original, false, false, deadline)?;
+            check_ordinary_identity_copy(tx, &original, deadline)?;
             check_ordinary_source_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
-        |tx, prepared, progress_checked_at| {
+        |tx, review, progress_checked_at| {
+            let prepared = review.is_some();
             check_restore_submission_token_layout(tx, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)?;
             check_ordinary_source_layout(tx, &original, !prepared, deadline)?;
@@ -129,6 +131,17 @@ fn prepare_review(
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
             disclosures::check_listing_members(tx, deadline)?;
+            if let Some(review) = review {
+                check_ordinary_review_identity(
+                    tx,
+                    &original,
+                    false,
+                    (review.0, review.1),
+                    deadline,
+                )?;
+            } else {
+                check_ordinary_identity_copy(tx, &original, deadline)?;
+            }
             // 分離前の準備形式では元資格の状態を変えない。
             recheck_original_database(&backup)?;
             check_relist_database_inode(&target, destination, &database)
@@ -579,6 +592,60 @@ fn check_reopened_ordinary_review(
             result
         },
     )
+}
+
+// 更新前・候補保存時は起動印も全監査行も元のまま保持する。
+// 旧形式の現世代が復元監査であることは要求せず、全旧履歴の局所条件を共用する。
+fn check_ordinary_identity_copy(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let (namespace, generation, state, implementation): ([u8; 32], i64, String, String) =
+                original.query_row(
+                    "SELECT namespace,generation,state,implementation FROM storage_state
+                     WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+            let last: Option<String> = original
+                .query_row(
+                    "SELECT new_state FROM history WHERE generation=?1 AND namespace=?2",
+                    params![generation, namespace],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if generation < 0
+                || implementation != IMPLEMENTATION
+                || !["clean", "running"].contains(&state.as_str())
+                || last.as_deref().map(audit_storage_state) != Some(state.as_str())
+                || original.query_row("SELECT count(*) FROM storage_state", [], |row| {
+                    row.get::<_, u64>(0)
+                })? != 1
+            {
+                return Err(StorageError::Corrupt);
+            }
+            check_initial_history_rows(original, generation, deadline)?;
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            for query in [
+                "SELECT * FROM storage_state ORDER BY singleton",
+                "SELECT * FROM history ORDER BY generation",
+            ] {
+                let mut left = original.prepare(query)?;
+                let mut right = conn.prepare(query)?;
+                compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+            }
+            Ok(())
+        })
+    })
 }
 
 // 旧管理履歴は全行維持する。再評価で増える世代を復元世代と混同しない。
@@ -4170,7 +4237,7 @@ fn mark_restore_for_review_with_checks(
         backup_created_at,
         check_evidence_capacity,
         before,
-        |tx, prepared, _| after(tx, prepared),
+        |tx, review, _| after(tx, review.is_some()),
     )
     .map(|(review, _)| review)
 }
@@ -4181,7 +4248,7 @@ fn mark_restore_for_review_with_clock(
     backup_created_at: &str,
     check_evidence_capacity: impl FnOnce(u64) -> Result<()>,
     before: impl FnOnce(&Transaction<'_>) -> Result<()>,
-    after: impl FnOnce(&Transaction<'_>, bool, Option<&str>) -> Result<()>,
+    after: impl FnOnce(&Transaction<'_>, Option<&RestoreReview>, Option<&str>) -> Result<()>,
 ) -> Result<(RestoreReview, Option<String>)> {
     check_time(deadline)?;
     let tx = conn.transaction()?;
@@ -4201,7 +4268,7 @@ fn mark_restore_for_review_with_clock(
             progress_checked_at.as_deref(),
             Some(check_evidence_capacity),
         )?;
-        after(&tx, result.is_some(), progress_checked_at.as_deref())?;
+        after(&tx, result.as_ref(), progress_checked_at.as_deref())?;
         check_time(deadline)?;
         Ok((result, progress_checked_at))
     })();
@@ -7294,6 +7361,165 @@ mod tests {
                 check_ordinary_storage_layout(&conn, &original, false, false, deadline),
                 Err(StorageError::UnsupportedFormat)
             ));
+        }
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_history_rows_before_commit() {
+        for candidate in [false, true] {
+            let temp = Temp::new();
+            let source = backup_with_listing_damage(
+                &temp,
+                if candidate {
+                    "UPDATE replication_listings SET record_ids=zeroblob(64)"
+                } else {
+                    ""
+                },
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let original = verify::open_database(&verified.database).unwrap();
+            for before_review in [true, false] {
+                let destination = temp.root.join(format!("history-rows-{before_review}"));
+                prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                let identity = stored_identity(&conn);
+                let deadline = Instant::now() + TIMEOUT;
+                let damage = |tx: &Transaction<'_>| -> Result<()> {
+                    assert_eq!(
+                        tx.execute(
+                            "UPDATE history SET actor=CASE actor WHEN 'uid:0'
+                             THEN 'uid:1' ELSE 'uid:0' END WHERE generation=0",
+                            [],
+                        )?,
+                        1
+                    );
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    let generation = stored_identity(tx).1;
+                    check_initial_history_rows(tx, generation, deadline)
+                };
+                assert!(matches!(
+                    mark_restore_for_review_with_clock(
+                        &mut conn,
+                        deadline,
+                        TEST_BACKUP_TIME,
+                        |_| Ok(()),
+                        |tx| {
+                            if before_review {
+                                damage(tx)?;
+                            }
+                            check_ordinary_identity_copy(tx, &original, deadline)
+                        },
+                        |tx, review, _| {
+                            assert_eq!(review.is_none(), candidate);
+                            damage(tx)?;
+                            if let Some(review) = review {
+                                check_ordinary_review_identity(
+                                    tx,
+                                    &original,
+                                    false,
+                                    (review.0, review.1),
+                                    deadline,
+                                )
+                            } else {
+                                check_ordinary_identity_copy(tx, &original, deadline)
+                            }
+                        }
+                    ),
+                    Err(StorageError::Corrupt)
+                ));
+                assert_eq!(stored_identity(&conn), identity);
+                check_ordinary_identity_copy(&conn, &original, deadline).unwrap();
+                assert_eq!(
+                    source_registry::schema_version(&conn).unwrap(),
+                    verified.verification.schema_version
+                );
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            // 元と一致するだけでは局所的な監査欠損を受理しない。
+            let first = temp.root.join("local-first");
+            let second = temp.root.join("local-second");
+            for destination in [&first, &second] {
+                prepare_backup_restore(&source, destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            }
+            let left = Connection::open(first.join(DB)).unwrap();
+            let right = Connection::open(second.join(DB)).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            for change in [
+                "DELETE FROM history WHERE generation=0",
+                "UPDATE history SET actor='uid:0001' WHERE generation=0",
+                "UPDATE history SET at='2000-02-30T00:00:00.000Z' WHERE generation=0",
+                "UPDATE history SET reason='changed' WHERE generation=0",
+                "UPDATE history SET namespace=zeroblob(32) WHERE generation=0",
+            ] {
+                for db in [&left, &right] {
+                    db.execute_batch("SAVEPOINT same_bad_history").unwrap();
+                    db.execute_batch(change).unwrap();
+                    assert!(
+                        !db.prepare("PRAGMA foreign_key_check")
+                            .unwrap()
+                            .exists([])
+                            .unwrap()
+                    );
+                }
+                assert!(matches!(
+                    check_ordinary_identity_copy(&right, &left, deadline),
+                    Err(StorageError::Corrupt)
+                ));
+                for db in [&left, &right] {
+                    db.execute_batch("ROLLBACK TO same_bad_history; RELEASE same_bad_history")
+                        .unwrap();
+                }
+            }
+            check_ordinary_identity_copy(&right, &left, deadline).unwrap();
+            left.close().unwrap();
+            right.close().unwrap();
+            if !candidate {
+                let destination = temp.root.join("new-identity");
+                prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                let identity = stored_identity(&conn);
+                let deadline = Instant::now() + TIMEOUT;
+                assert!(matches!(
+                    mark_restore_for_review_with_clock(
+                        &mut conn,
+                        deadline,
+                        TEST_BACKUP_TIME,
+                        |_| Ok(()),
+                        |tx| check_ordinary_identity_copy(tx, &original, deadline),
+                        |tx, review, _| {
+                            let review = review.unwrap();
+                            let expected = (review.0, review.1);
+                            check_ordinary_review_identity(
+                                tx, &original, false, expected, deadline,
+                            )?;
+                            tx.execute_batch(
+                                "UPDATE storage_state SET namespace=randomblob(32);
+                                 UPDATE history SET namespace=(SELECT namespace FROM storage_state)
+                                 WHERE generation=(SELECT generation FROM storage_state)",
+                            )?;
+                            let changed = stored_identity(tx);
+                            // 局所条件を満たす別の新namespaceでも更新結果とは一致しない。
+                            check_ordinary_review_identity(
+                                tx,
+                                &original,
+                                false,
+                                (changed.0, changed.1),
+                                deadline,
+                            )?;
+                            check_ordinary_review_identity(tx, &original, false, expected, deadline)
+                        }
+                    ),
+                    Err(StorageError::Corrupt)
+                ));
+                assert_eq!(stored_identity(&conn), identity);
+                check_ordinary_identity_copy(&conn, &original, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         }
     }
 
@@ -15815,8 +16041,8 @@ mod tests {
                 &backup.created_at,
                 |_| Ok(()),
                 |tx| check_ordinary_source_copy(tx, &original, deadline),
-                |tx, prepared, at| {
-                    assert!(prepared);
+                |tx, review, at| {
+                    assert!(review.is_some());
                     check_ordinary_progress_result(tx, &original, &backup, at, deadline)?;
                     assert_eq!(
                         tx.execute("DELETE FROM replication_listing_pages WHERE progress=1", [])?,
