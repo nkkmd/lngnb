@@ -7977,7 +7977,9 @@ mod tests {
                 assert!(!destination.join("lock").exists());
             } else {
                 for rebuilt in [false, true] {
-                    let destination = temp.root.join(format!("evaluation-layout-review-{rebuilt}"));
+                    let destination = temp
+                        .root
+                        .join(format!("evaluation-layout-review-{rebuilt}"));
                     let report = if rebuilt {
                         rebuild_backup_restore_for_review(
                             &source,
