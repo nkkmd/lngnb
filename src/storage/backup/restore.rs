@@ -101,6 +101,7 @@ fn prepare_review(
             check_ordinary_identity_copy(tx, &original, deadline)?;
             check_ordinary_inspection_copy(tx, &original, deadline)?;
             check_ordinary_evaluation_copy(tx, &original, deadline)?;
+            check_ordinary_evaluation_rows(tx, &original, deadline)?;
             check_ordinary_source_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
@@ -138,6 +139,7 @@ fn prepare_review(
                 check_ordinary_evaluation_copy(tx, &original, deadline)?;
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
+            check_ordinary_evaluation_rows(tx, &original, deadline)?;
             disclosures::check_listing_members(tx, deadline)?;
             if let Some(review) = review {
                 check_ordinary_review_identity(
@@ -588,6 +590,8 @@ fn check_reopened_ordinary_review(
                         backup.deadline,
                     )?;
                     disclosures::check_rebuilt_projection(conn, &original, backup.deadline)?;
+                } else {
+                    check_ordinary_evaluation_rows(conn, &original, backup.deadline)?;
                 }
                 disclosures::check_ordinary_reviewed(conn, &original, rebuilt, backup.deadline)?;
                 disclosures::check_listing_members(conn, backup.deadline)?;
@@ -1124,6 +1128,40 @@ fn check_ordinary_evaluation_copy(
                 let mut left = original.prepare(query)?;
                 let mut right = conn.prepare(query)?;
                 compare_relist_rows(&mut left, &mut right, &mut records, &mut bytes, deadline)?;
+            }
+            check_time(deadline)
+        })
+    })
+}
+
+// 旧評価は最新の一次集合と一致しない場合も、変更監査の比較元として保全する。
+// 再評価後の署名済み入力・評価値の独立導出とは分ける。
+fn check_ordinary_evaluation_rows(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let mut bytes = limits.scan_bytes;
+            for (query, mut rows) in [
+                (
+                    "SELECT * FROM evaluations ORDER BY record_id",
+                    limits.scan_records,
+                ),
+                (
+                    "SELECT * FROM parent_edges ORDER BY child,parent",
+                    EvaluationLimits::default().edges,
+                ),
+            ] {
+                let mut left = original.prepare(query)?;
+                let mut right = conn.prepare(query)?;
+                compare_relist_rows(&mut left, &mut right, &mut rows, &mut bytes, deadline)?;
             }
             check_time(deadline)
         })
@@ -7887,6 +7925,140 @@ mod tests {
                     assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
                     assert!(!destination.join("lock").exists());
                 }
+            }
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
+    fn ordinary_restore_preserves_previous_evaluation_rows_without_repair() {
+        use crate::storage::evaluation::tests::rev;
+
+        for candidate in [false, true] {
+            let temp = Temp::new();
+            register_sources(&temp);
+            let mut writer = RecordStore::open(&temp.data(), Limits::default())
+                .unwrap()
+                .begin()
+                .unwrap();
+            let parent = rev(&[], 14, "previous parent");
+            let child = rev(&[parent.id()], 14, "previous child");
+            let later = rev(&[child.id()], 14, "later child");
+            writer.insert(&crate::storage::tests::fixture()).unwrap();
+            writer.insert(&parent).unwrap();
+            writer.insert(&child).unwrap();
+            writer.revalidate(EvaluationLimits::default()).unwrap();
+            writer.insert(&later).unwrap();
+            writer.finish().unwrap();
+            let source = backup_registered_sources_with_listing_damage(
+                &temp,
+                if candidate {
+                    "UPDATE replication_listings SET record_ids=zeroblob(64)"
+                } else {
+                    ""
+                },
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let original = open_readonly_database(&source);
+            assert_eq!(table_count(&original, "records"), 4);
+            assert_eq!(table_count(&original, "evaluations"), 3);
+            assert_eq!(table_count(&original, "parent_edges"), 1);
+            for before_review in [true, false] {
+                let destination = temp.root.join(format!("old-evaluation-{before_review}"));
+                prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                let identity = stored_identity(&conn);
+                for damage in [
+                    "DELETE FROM parent_edges",
+                    "UPDATE parent_edges SET parent=zeroblob(32)",
+                    "INSERT INTO parent_edges SELECT id,zeroblob(32) FROM records
+                     WHERE id NOT IN (SELECT child FROM parent_edges) LIMIT 1",
+                    "DELETE FROM evaluations WHERE payload_blob IS NOT NULL",
+                    "INSERT INTO evaluations(record_id,validation)
+                     SELECT id,'pending' FROM records
+                     WHERE id NOT IN (SELECT record_id FROM evaluations)",
+                    "UPDATE evaluations SET declared_length=declared_length+1
+                     WHERE payload_blob IS NOT NULL",
+                    "UPDATE evaluations SET reason='changed' WHERE payload_blob IS NOT NULL",
+                ] {
+                    let deadline = Instant::now() + TIMEOUT;
+                    assert!(matches!(
+                        mark_restore_for_review_with_clock(
+                            &mut conn,
+                            deadline,
+                            TEST_BACKUP_TIME,
+                            |_| Ok(()),
+                            |tx| {
+                                if before_review {
+                                    tx.execute_batch(damage)?;
+                                }
+                                check_ordinary_evaluation_rows(tx, &original, deadline)
+                            },
+                            |tx, review, _| {
+                                assert_eq!(review.is_none(), candidate);
+                                tx.execute_batch(damage)?;
+                                check_ordinary_evaluation_rows(tx, &original, deadline)
+                            },
+                        ),
+                        Err(StorageError::Corrupt)
+                    ));
+                    assert_eq!(stored_identity(&conn), identity);
+                    check_ordinary_evaluation_rows(&conn, &original, deadline).unwrap();
+                }
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            let destination = temp.root.join("old-evaluation-review");
+            let result =
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT);
+            if candidate {
+                assert!(matches!(result, Err(StorageError::RestoreRelistPending)));
+                let conn = open_readonly_database(&destination);
+                let deadline = Instant::now() + TIMEOUT;
+                check_ordinary_evaluation_rows(&conn, &original, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            } else {
+                let report = result.unwrap();
+                let conn = Connection::open(destination.join(DB)).unwrap();
+                let deadline = Instant::now() + TIMEOUT;
+                check_ordinary_evaluation_rows(&conn, &original, deadline).unwrap();
+                conn.execute_batch("UPDATE parent_edges SET parent=zeroblob(32)")
+                    .unwrap();
+                conn.close().unwrap();
+                let damaged = stdfs::read(destination.join(DB)).unwrap();
+                let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let target = directory(&destination).unwrap();
+                fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                assert!(matches!(
+                    check_reopened_ordinary_review(
+                        &target,
+                        &destination,
+                        &verified,
+                        false,
+                        (report.namespace, report.generation),
+                        report.progress_checked_at.as_deref(),
+                    ),
+                    Err(StorageError::Corrupt)
+                ));
+                assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                assert!(!destination.join("lock").exists());
+                let rebuilt = temp.root.join("old-evaluation-rebuilt");
+                rebuild_backup_restore_for_review(
+                    &source,
+                    &rebuilt,
+                    0,
+                    MAX_BYTES,
+                    TIMEOUT,
+                    EvaluationLimits::default(),
+                )
+                .unwrap();
+                let conn = open_readonly_database(&rebuilt);
+                assert_eq!(table_count(&conn, "evaluations"), 4);
+                assert_eq!(table_count(&conn, "parent_edges"), 2);
+                conn.close().unwrap();
+                assert!(!rebuilt.join("lock").exists());
             }
             original.close().unwrap();
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
