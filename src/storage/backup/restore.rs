@@ -1161,14 +1161,17 @@ fn check_ordinary_evaluation_reset(
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
-    let (record_epoch, payload_epoch, previous): (i64, i64, Option<i64>) =
-        sql_inspection::run(original, budget, || {
+    let (record_epoch, payload_epoch, previous): (i64, i64, Option<i64>) = sql_inspection::run(
+        original,
+        budget,
+        || {
             Ok(original.query_row(
                 "SELECT record_epoch,payload_epoch,generation FROM evaluation_state WHERE singleton=1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?)
-        })?;
+        },
+    )?;
     let generation = rebuilt_generation.or(previous);
     sql_inspection::run(conn, budget, || {
         let valid: bool = conn.query_row(
@@ -1184,7 +1187,12 @@ fn check_ordinary_evaluation_reset(
                 AND NOT EXISTS(SELECT 1 FROM evaluation_blob_facts)
                 AND NOT EXISTS(SELECT 1 FROM evaluation_job)
                 AND NOT EXISTS(SELECT 1 FROM evaluation_work)",
-            params![record_epoch, payload_epoch, generation, rebuilt_generation.is_none()],
+            params![
+                record_epoch,
+                payload_epoch,
+                generation,
+                rebuilt_generation.is_none()
+            ],
             |row| row.get(0),
         )?;
         if !valid {
