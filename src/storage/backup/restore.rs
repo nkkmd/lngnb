@@ -103,6 +103,7 @@ fn prepare_review(
             check_ordinary_evaluation_copy(tx, &original, deadline)?;
             check_ordinary_evaluation_rows(tx, &original, deadline)?;
             check_ordinary_record_copy(tx, &original, deadline)?;
+            check_ordinary_blob_ledger_copy(tx, &original, deadline)?;
             check_ordinary_source_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
@@ -139,6 +140,7 @@ fn prepare_review(
                 check_ordinary_inspection_copy(tx, &original, deadline)?;
                 check_ordinary_evaluation_copy(tx, &original, deadline)?;
                 check_ordinary_record_copy(tx, &original, deadline)?;
+                check_ordinary_blob_ledger_copy(tx, &original, deadline)?;
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
             check_ordinary_evaluation_rows(tx, &original, deadline)?;
@@ -2253,11 +2255,29 @@ fn check_initial_blob_failures(conn: &Connection, deadline: Instant) -> Result<(
     check_time(deadline)
 }
 
+// 転送点・候補保存では元の世代を維持する。復元後専用の世代条件は別に検査する。
+fn check_ordinary_blob_ledger_copy(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    check_blob_ledger_rows(conn, original, false, deadline)
+}
+
 // 現存実体の検査だけでは整理済みの一次台帳や失敗観測の完全性を示せない。
 // 復元で変更しない三表を元DBと比較し、再取得・失敗観測の更新は行わない。
 fn check_reviewed_blob_ledger_rows(
     conn: &Connection,
     original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    check_blob_ledger_rows(conn, original, true, deadline)
+}
+
+fn check_blob_ledger_rows(
+    conn: &Connection,
+    original: &Connection,
+    reviewed: bool,
     deadline: Instant,
 ) -> Result<()> {
     let now = Instant::now();
@@ -2266,7 +2286,9 @@ fn check_reviewed_blob_ledger_rows(
         .sql_inspection
         .within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(conn, budget, || {
-        check_initial_blob_failures(conn, deadline)?;
+        if reviewed {
+            check_initial_blob_failures(conn, deadline)?;
+        }
         sql_inspection::run(original, budget, || {
             for query in [
                 "SELECT * FROM blob_objects ORDER BY id",
@@ -8743,6 +8765,108 @@ mod tests {
             original.close().unwrap();
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         }
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_blob_ledger_copy_before_candidate_commit() {
+        let temp = Temp::new();
+        prepare_blob_ledger_restore_fixture(&temp);
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            1,
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        assert_eq!(table_count(&original, "blob_objects"), 2);
+        assert_eq!(table_count(&original, "blobs"), 1);
+        assert_eq!(table_count(&original, "blob_failures"), 2);
+        let version = source_registry::schema_version(&original).unwrap();
+        for before_review in [true, false] {
+            let destination = temp.root.join(format!("blob-copy-{before_review}"));
+            prepare_backup_restore(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            for (trigger, change) in [
+                (
+                    Some("objects_no_update"),
+                    "UPDATE blob_objects SET byte_length=byte_length+1
+                     WHERE NOT EXISTS(SELECT 1 FROM blobs b WHERE b.id=blob_objects.id)",
+                ),
+                (
+                    Some("blobs_no_update"),
+                    "UPDATE blobs SET byte_length=byte_length+1",
+                ),
+                (
+                    None,
+                    "UPDATE blob_failures SET at='2000-01-01T00:00:00.000Z'",
+                ),
+                (None, "DELETE FROM blob_failures"),
+            ] {
+                let deadline = Instant::now() + TIMEOUT;
+                let damage = |tx: &Transaction<'_>| -> Result<()> {
+                    let ddl: Option<String> = trigger
+                        .map(|name| {
+                            tx.query_row(
+                                "SELECT sql FROM sqlite_schema WHERE name=?1",
+                                [name],
+                                |row| row.get(0),
+                            )
+                        })
+                        .transpose()?;
+                    if let Some(name) = trigger {
+                        tx.execute_batch(&format!("DROP TRIGGER {name}"))?;
+                    }
+                    assert!(tx.execute(change, [])? > 0);
+                    if let Some(ddl) = ddl {
+                        tx.execute_batch(&ddl)?;
+                    }
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    Ok(())
+                };
+                assert!(matches!(
+                    mark_restore_for_review_with_clock(
+                        &mut conn,
+                        deadline,
+                        TEST_BACKUP_TIME,
+                        |_| Ok(()),
+                        |tx| {
+                            if before_review {
+                                damage(tx)?;
+                            }
+                            check_ordinary_blob_ledger_copy(tx, &original, deadline)
+                        },
+                        |tx, review, _| {
+                            assert!(review.is_none());
+                            damage(tx)?;
+                            check_ordinary_blob_ledger_copy(tx, &original, deadline)
+                        },
+                    ),
+                    Err(StorageError::Corrupt)
+                ));
+                assert_eq!(stored_identity(&conn), identity);
+                assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+                check_ordinary_blob_ledger_copy(&conn, &original, deadline).unwrap();
+            }
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        let destination = temp.root.join("blob-copy-candidate");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        let conn = open_readonly_database(&destination);
+        let deadline = Instant::now() + TIMEOUT;
+        check_ordinary_blob_ledger_copy(&conn, &original, deadline).unwrap();
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_STAGING_VERSION
+        );
+        conn.close().unwrap();
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
