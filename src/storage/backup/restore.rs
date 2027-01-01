@@ -1161,7 +1161,10 @@ fn check_ordinary_storage_layout(
         ('manual_blob_holds'),('temporary_blob_holds'),('open_blob_charges'),
         ('blob_cleanup_plans'),('blob_cleanup_runs'),('blob_receipt_facts'),
         ('quarantine_blob_usage'),('history_blob_retention'),
-        ('submission_receipts'),('submission_rate_events'),('storage_state'),('history')";
+        ('submission_receipts'),('submission_rate_events'),('storage_state'),('history'),
+        ('evaluation_state'),('evaluation_blob_input'),('evaluation_blob_facts'),
+        ('evaluation_input'),('evaluation_nodes'),('evaluation_job'),('evaluation_work'),
+        ('parent_edges'),('evaluations')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -7343,6 +7346,24 @@ mod tests {
                 "CREATE VIEW extra_state_view AS SELECT * FROM storage_state",
                 "CREATE TABLE extra_state_child (id INTEGER REFERENCES storage_state(singleton))",
                 "CREATE TABLE extra_audit_child (id INTEGER REFERENCES history(generation))",
+                "ALTER TABLE evaluation_state ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE evaluation_blob_input ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE evaluation_blob_facts ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE evaluation_input ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE evaluation_nodes ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE evaluation_job ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE evaluation_work ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE parent_edges ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE evaluations ADD COLUMN unexpected INTEGER",
+                "DROP INDEX parent_reverse",
+                "DROP INDEX verified_blob_revisions;
+                 CREATE INDEX verified_blob_revisions ON evaluations(payload_blob,record_id)",
+                "DROP TRIGGER failed_blob_invalidates_evaluation",
+                "CREATE INDEX extra_evaluation_index ON evaluation_state(generation)",
+                "CREATE TRIGGER extra_evaluation_trigger AFTER INSERT ON history
+                 BEGIN DELETE FROM evaluation_blob_facts; END",
+                "CREATE VIEW extra_evaluation_view AS SELECT * FROM evaluation_job",
+                "CREATE TABLE extra_evaluation_child (id INTEGER REFERENCES evaluation_job(singleton))",
                 "DROP TRIGGER disclosure_history_no_delete;
                  CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
                  BEGIN SELECT 1; END",
@@ -7438,6 +7459,21 @@ mod tests {
             for db in [&original, &conn] {
                 db.execute_batch("ROLLBACK TO same_receipt_layout; RELEASE same_receipt_layout")
                     .unwrap();
+            }
+            // 両方で親逆依存索引が欠損しても、通常DDLを比較基準として拒否する。
+            for db in [&original, &conn] {
+                db.execute_batch("SAVEPOINT same_evaluation_layout; DROP INDEX parent_reverse")
+                    .unwrap();
+            }
+            assert!(matches!(
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            for db in [&original, &conn] {
+                db.execute_batch(
+                    "ROLLBACK TO same_evaluation_layout; RELEASE same_evaluation_layout",
+                )
+                .unwrap();
             }
             // 双方が同じ誤った構造でも通常DDLと一致しなければ拒否する。
             original
@@ -7862,6 +7898,136 @@ mod tests {
                 assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
                 assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
                 assert!(!destination.join("lock").exists());
+            }
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_evaluation_layout_without_repair() {
+        for candidate in [false, true] {
+            let temp = Temp::new();
+            let source = backup_with_listing_damage(
+                &temp,
+                if candidate {
+                    "UPDATE replication_listings SET record_ids=zeroblob(64)"
+                } else {
+                    ""
+                },
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let original = verify::open_database(&verified.database).unwrap();
+            for before_review in [true, false] {
+                let destination = temp.root.join(format!("evaluation-layout-{before_review}"));
+                prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                let identity = stored_identity(&conn);
+                let deadline = Instant::now() + TIMEOUT;
+                let damage = |tx: &Transaction<'_>| -> Result<()> {
+                    // 空の子表による追加参照はforeign_key_checkだけでは検出できない。
+                    tx.execute_batch(
+                        "CREATE TABLE extra_evaluation_child
+                         (id INTEGER REFERENCES evaluation_job(singleton))",
+                    )?;
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    Ok(())
+                };
+                assert!(matches!(
+                    mark_restore_for_review_with_checks(
+                        &mut conn,
+                        deadline,
+                        TEST_BACKUP_TIME,
+                        |_| Ok(()),
+                        |tx| {
+                            if before_review {
+                                damage(tx)?;
+                            }
+                            check_ordinary_storage_layout(tx, &original, false, false, deadline)
+                        },
+                        |tx, prepared| {
+                            assert_eq!(prepared, !candidate);
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )?;
+                            damage(tx)?;
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )
+                        }
+                    ),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert_eq!(stored_identity(&conn), identity);
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            if candidate {
+                let destination = temp.root.join("evaluation-layout-candidate");
+                assert!(matches!(
+                    prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                    Err(StorageError::RestoreRelistPending)
+                ));
+                let conn = open_staging_database_for_check(&destination);
+                let deadline = Instant::now() + TIMEOUT;
+                check_ordinary_storage_layout(&conn, &original, true, false, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            } else {
+                for rebuilt in [false, true] {
+                    let destination = temp
+                        .root
+                        .join(format!("evaluation-layout-review-{rebuilt}"));
+                    let report = if rebuilt {
+                        rebuild_backup_restore_for_review(
+                            &source,
+                            &destination,
+                            0,
+                            MAX_BYTES,
+                            TIMEOUT,
+                            EvaluationLimits::default(),
+                        )
+                        .unwrap()
+                    } else {
+                        prepare_backup_restore_for_review(
+                            &source,
+                            &destination,
+                            0,
+                            MAX_BYTES,
+                            TIMEOUT,
+                        )
+                        .unwrap()
+                    };
+                    let conn = Connection::open(destination.join(DB)).unwrap();
+                    let deadline = Instant::now() + TIMEOUT;
+                    check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
+                    conn.execute_batch("DROP INDEX parent_reverse").unwrap();
+                    assert!(matches!(
+                        check_ordinary_storage_layout(&conn, &original, false, true, deadline),
+                        Err(StorageError::UnsupportedFormat)
+                    ));
+                    conn.close().unwrap();
+                    let damaged = stdfs::read(destination.join(DB)).unwrap();
+                    let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+                    let target = directory(&destination).unwrap();
+                    fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                    assert!(matches!(
+                        check_reopened_ordinary_review(
+                            &target,
+                            &destination,
+                            &verified,
+                            rebuilt,
+                            (report.namespace, report.generation),
+                            report.progress_checked_at.as_deref(),
+                        ),
+                        Err(StorageError::UnsupportedFormat)
+                    ));
+                    assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                    assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                    assert!(!destination.join("lock").exists());
+                }
             }
             original.close().unwrap();
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
