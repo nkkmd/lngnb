@@ -102,6 +102,7 @@ fn prepare_review(
             check_ordinary_inspection_copy(tx, &original, deadline)?;
             check_ordinary_evaluation_copy(tx, &original, deadline)?;
             check_ordinary_evaluation_rows(tx, &original, deadline)?;
+            check_ordinary_record_copy(tx, &original, deadline)?;
             check_ordinary_source_copy(tx, &original, deadline)?;
             check_submission_token_copy(tx, &original, deadline, false)
         },
@@ -137,6 +138,7 @@ fn prepare_review(
                 check_candidate_coverage_copy(tx, &original, deadline)?;
                 check_ordinary_inspection_copy(tx, &original, deadline)?;
                 check_ordinary_evaluation_copy(tx, &original, deadline)?;
+                check_ordinary_record_copy(tx, &original, deadline)?;
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
             check_ordinary_evaluation_rows(tx, &original, deadline)?;
@@ -1995,6 +1997,23 @@ fn check_reviewed_record_evidence_rows(
     check_reviewed_record_rows(conn, original, false, deadline)
 }
 
+// 候補保存はnamespaceを更新しないため、復元後専用の世代条件を要求しない。
+// 旧一次行を照合するだけで、個別の根拠が確認済みであるとは扱わない。
+fn check_ordinary_record_copy(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    check_record_rows(conn, original, RestoreRecordRows::Copy, deadline)
+}
+
+#[derive(Clone, Copy)]
+enum RestoreRecordRows {
+    Copy,
+    Reviewed,
+    Rebuilt,
+}
+
 // 再評価は新しい不正根拠を保存できるが、旧根拠を置換してはならない。
 // 新規行は元世代より後の全体評価で確定した行だけを許す。
 fn check_reviewed_record_rows(
@@ -2003,15 +2022,32 @@ fn check_reviewed_record_rows(
     rebuilt: bool,
     deadline: Instant,
 ) -> Result<()> {
+    let mode = if rebuilt {
+        RestoreRecordRows::Rebuilt
+    } else {
+        RestoreRecordRows::Reviewed
+    };
+    check_record_rows(conn, original, mode, deadline)
+}
+
+fn check_record_rows(
+    conn: &Connection,
+    original: &Connection,
+    mode: RestoreRecordRows,
+    deadline: Instant,
+) -> Result<()> {
+    let rebuilt = matches!(mode, RestoreRecordRows::Rebuilt);
     let now = Instant::now();
     let limits = Limits::default();
     let budget = limits
         .sql_inspection
         .within(now, deadline.saturating_duration_since(now));
     sql_inspection::run(conn, budget, || {
-        check_known_invalid(conn, rebuilt, deadline)?;
-        check_initial_quarantine_admissions(conn, deadline)?;
-        check_initial_quarantine_management(conn, deadline)?;
+        if !matches!(mode, RestoreRecordRows::Copy) {
+            check_known_invalid(conn, rebuilt, deadline)?;
+            check_initial_quarantine_admissions(conn, deadline)?;
+            check_initial_quarantine_management(conn, deadline)?;
+        }
         sql_inspection::run(original, budget, || {
             let evidence = "SELECT * FROM known_invalid ORDER BY record_id";
             let reviewed_evidence = if rebuilt {
@@ -8928,6 +8964,149 @@ mod tests {
         }
         original.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_primary_record_copy_before_candidate_commit() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let genesis = crate::storage::tests::fixture();
+        let knowledge = Id {
+            kind: Kind::Knowledge,
+            bytes: genesis.identity().knowledge,
+        };
+        let bad = rev(&[], 15, "candidate evidence");
+        let admitted = rev(&[], 14, "candidate admission");
+        let pending = rev(&[], 17, "candidate quarantine");
+        writer.insert(&genesis).unwrap();
+        writer
+            .save_pin(knowledge, Some(genesis.id()), "fixture pin")
+            .unwrap();
+        writer.insert(&bad).unwrap();
+        writer.receive_record(&admitted).unwrap();
+        writer.receive_record(&pending).unwrap();
+        let body = bytes();
+        writer
+            .stage_blob(
+                crate::id::blob_id(&body),
+                body.as_slice(),
+                60,
+                TemporaryLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            writer
+                .admit_quarantined_revision(admitted.id(), Some(14))
+                .unwrap(),
+            Some(true)
+        );
+        writer.revalidate(EvaluationLimits::default()).unwrap();
+        writer.finish().unwrap();
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            1,
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        assert_eq!(table_count(&original, "records"), 3);
+        assert_eq!(table_count(&original, "quarantine_records"), 2);
+        assert_eq!(table_count(&original, "quarantine_admissions"), 1);
+        assert_eq!(table_count(&original, "known_invalid"), 1);
+        let version = source_registry::schema_version(&original).unwrap();
+        for before_review in [true, false] {
+            let destination = temp.root.join(format!("record-copy-{before_review}"));
+            prepare_backup_restore(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            for (trigger, change) in [
+                (
+                    Some("records_no_update"),
+                    "UPDATE records SET bytes=zeroblob(length(bytes))",
+                ),
+                (
+                    None,
+                    "UPDATE quarantine_records SET adopted=1 WHERE adopted=0",
+                ),
+                (
+                    Some("quarantine_admissions_no_delete"),
+                    "DELETE FROM quarantine_admissions",
+                ),
+                (
+                    Some("evidence_no_update"),
+                    "UPDATE known_invalid SET at='2000-01-01T00:00:00.000Z'",
+                ),
+            ] {
+                let deadline = Instant::now() + TIMEOUT;
+                let damage = |tx: &Transaction<'_>| -> Result<()> {
+                    let ddl: Option<String> = trigger
+                        .map(|name| {
+                            tx.query_row(
+                                "SELECT sql FROM sqlite_schema WHERE name=?1",
+                                [name],
+                                |row| row.get(0),
+                            )
+                        })
+                        .transpose()?;
+                    if let Some(name) = trigger {
+                        tx.execute_batch(&format!("DROP TRIGGER {name}"))?;
+                    }
+                    assert!(tx.execute(change, [])? > 0);
+                    if let Some(ddl) = ddl {
+                        tx.execute_batch(&ddl)?;
+                    }
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    Ok(())
+                };
+                assert!(matches!(
+                    mark_restore_for_review_with_clock(
+                        &mut conn,
+                        deadline,
+                        TEST_BACKUP_TIME,
+                        |_| Ok(()),
+                        |tx| {
+                            if before_review {
+                                damage(tx)?;
+                            }
+                            check_ordinary_record_copy(tx, &original, deadline)
+                        },
+                        |tx, review, _| {
+                            assert!(review.is_none());
+                            damage(tx)?;
+                            check_ordinary_record_copy(tx, &original, deadline)
+                        },
+                    ),
+                    Err(StorageError::Corrupt)
+                ));
+                assert_eq!(stored_identity(&conn), identity);
+                assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+                check_ordinary_record_copy(&conn, &original, deadline).unwrap();
+            }
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        let destination = temp.root.join("record-copy-candidate");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        let conn = open_readonly_database(&destination);
+        let deadline = Instant::now() + TIMEOUT;
+        check_ordinary_record_copy(&conn, &original, deadline).unwrap();
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_STAGING_VERSION
+        );
+        conn.close().unwrap();
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
