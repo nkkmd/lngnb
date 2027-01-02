@@ -20083,13 +20083,42 @@ mod tests {
 
     #[test]
     fn ordinary_restore_rechecks_disclosures_before_candidate_commit() {
+        use crate::storage::evaluation::tests::rev;
+
         for retired in [false, true] {
             let temp = Temp::new();
             register_sources(&temp);
-            save_fixture_publication(
+            let genesis = save_fixture_publication(
                 RecordStore::open(&temp.data(), Limits::default()).unwrap(),
-                true,
+                false,
             );
+            // 公開停止は候補行を削除するため、別のRevisionを停止しGenesisを残す。
+            let stopped = rev(&[], 14, "restore disclosure stop");
+            let mut writer = RecordStore::open(&temp.data(), Limits::default())
+                .unwrap()
+                .begin()
+                .unwrap();
+            writer.insert(&stopped).unwrap();
+            writer.revalidate(EvaluationLimits::default()).unwrap();
+            assert!(
+                writer
+                    .save_manual_publication_change(
+                        stopped.id(),
+                        ManualPublicationChange::ApprovePublic,
+                        "fixture publication",
+                    )
+                    .unwrap()
+            );
+            assert!(
+                writer
+                    .save_manual_publication_change(
+                        stopped.id(),
+                        ManualPublicationChange::Revoke,
+                        "fixture revocation",
+                    )
+                    .unwrap()
+            );
+            writer.finish().unwrap();
             if retired {
                 // 実際の公開停止履歴を既存の退役処理で保全する試験用の元領域。
                 let mut conn = Connection::open(temp.data().join(DB)).unwrap();
@@ -20107,14 +20136,32 @@ mod tests {
             );
             let source_bytes = stdfs::read(source.join(DB)).unwrap();
             let original = open_readonly_database(&source);
-            assert!(table_count(&original, "disclosure_records") > 0);
+            assert_eq!(table_count(&original, "disclosure_records"), 1);
+            assert!(
+                original
+                    .prepare(
+                        "SELECT 1 FROM disclosure_records WHERE record_id=?1 AND genesis=?1
+                         AND (visible_scope IS NULL)=?2",
+                    )
+                    .unwrap()
+                    .exists(params![genesis.bytes, retired])
+                    .unwrap()
+            );
             assert_eq!(table_count(&original, "disclosure_generations"), 2);
             let history_table = if retired {
                 "retired_disclosure_history"
             } else {
                 "disclosure_history"
             };
-            assert!(table_count(&original, history_table) > 0);
+            assert!(
+                original
+                    .prepare(&format!(
+                        "SELECT 1 FROM {history_table} WHERE record_id=?1 AND visible=0"
+                    ))
+                    .unwrap()
+                    .exists([stopped.id().bytes])
+                    .unwrap()
+            );
             let version = source_registry::schema_version(&original).unwrap();
             let history_update = format!("{history_table}_no_update");
             let history_delete = format!("{history_table}_no_delete");

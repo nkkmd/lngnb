@@ -212,8 +212,16 @@ pub(super) fn check_saved_copy(
             let mut bytes = limits.scan_bytes;
             for (table, order, optional) in [
                 ("disclosure_records", "record_id", false),
-                ("disclosure_generations", "knowledge_id,scope_genesis", false),
-                ("disclosure_history", "namespace,record_id,generation", false),
+                (
+                    "disclosure_generations",
+                    "knowledge_id,scope_genesis",
+                    false,
+                ),
+                (
+                    "disclosure_history",
+                    "namespace,record_id,generation",
+                    false,
+                ),
                 ("retired_disclosure_generations", "namespace", true),
                 (
                     "retired_disclosure_history",
