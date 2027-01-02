@@ -992,7 +992,8 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
         }
     }
     tx.commit()?;
-    // 一次表・根拠・起動状態・管理監査・保持整理・投稿受付・公開来歴・同期設定を共用する。
+    // 一次表・根拠・起動状態・管理監査・保持整理・投稿受付・公開来歴・
+    // 同期設定・評価作業・開示関連の保存構造を共用する。
     const TARGETS: &str = "VALUES ('records'),('quarantine_records'),('quarantine_admissions'),
         ('stored_record_sizes'),('blob_objects'),('blobs'),('blob_failures'),('known_invalid'),
         ('record_inspection'),('blob_inspection_inventory'),('blob_inspection_files'),
@@ -1004,7 +1005,12 @@ fn check_initial_relist_storage_layout(conn: &Connection, deadline: Instant) -> 
         ('history_pin_by_knowledge'),('admin_config'),('history_admin_config'),
         ('history_blob_retention'),('replication_sources'),('replication_schedules'),
         ('replication_public_sources'),('replication_public_scopes'),
-        ('storage_state'),('history')";
+        ('storage_state'),('history'),
+        ('evaluation_state'),('evaluation_blob_input'),('evaluation_blob_facts'),
+        ('evaluation_input'),('evaluation_nodes'),('evaluation_job'),('evaluation_work'),
+        ('parent_edges'),('evaluations'),('disclosure_records'),('disclosure_generations'),
+        ('disclosure_history'),('disclosure_heads'),('metadata_search_index'),
+        ('record_listing_members')";
     check_restore_storage_objects(conn, &reference, TARGETS, deadline)
 }
 
@@ -6971,6 +6977,35 @@ mod tests {
             r#"CREATE VIEW extra_audit_view AS SELECT * FROM "HISTORY""#,
             "CREATE TABLE extra_state_child (id INTEGER REFERENCES storage_state(singleton))",
             r#"CREATE TABLE extra_audit_child (id INTEGER REFERENCES "HISTORY"(generation))"#,
+            "ALTER TABLE evaluation_state ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE evaluation_blob_input ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE evaluation_blob_facts ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE evaluation_input ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE evaluation_nodes ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE evaluation_job ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE evaluation_work ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE parent_edges ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE evaluations ADD COLUMN unexpected INTEGER",
+            "DROP INDEX parent_reverse",
+            "DROP INDEX verified_blob_revisions;
+             CREATE INDEX verified_blob_revisions ON evaluations(payload_blob,record_id)",
+            "CREATE INDEX extra_evaluation_index ON evaluation_state(generation)",
+            "CREATE TABLE extra_evaluation_child (id INTEGER REFERENCES evaluation_job(singleton))",
+            "ALTER TABLE disclosure_records ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE disclosure_generations ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE disclosure_history ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE disclosure_heads ADD COLUMN unexpected INTEGER",
+            "ALTER TABLE metadata_search_index ADD COLUMN unexpected INTEGER",
+            "DROP INDEX disclosure_catalog_scopes",
+            "DROP INDEX disclosure_removals;
+             CREATE INDEX disclosure_removals ON disclosure_history(namespace,genesis,generation)",
+            "DROP TRIGGER disclosure_history_no_update",
+            "CREATE INDEX extra_search_index ON metadata_search_index(generation)",
+            "CREATE TRIGGER extra_disclosure_trigger AFTER INSERT ON history
+             BEGIN DELETE FROM disclosure_heads; END",
+            "CREATE VIEW extra_search_view AS SELECT * FROM metadata_search_index",
+            "CREATE TABLE extra_disclosure_child (ns BLOB REFERENCES disclosure_generations(namespace))",
+            "DROP VIEW record_listing_members",
             "DROP TRIGGER disclosure_history_no_delete",
             "DROP TRIGGER disclosure_history_no_delete;
              CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
@@ -7005,18 +7040,116 @@ mod tests {
         assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
         check().unwrap();
 
-        // 保存されたviewの欠損を再open経路で拒否し、その場で補修しない。
-        let conn = Connection::open(destination.join(DB)).unwrap();
-        conn.execute_batch("DROP VIEW stored_record_sizes").unwrap();
-        conn.close().unwrap();
-        let damaged = stdfs::read(destination.join(DB)).unwrap();
-        assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
-        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        // 保存された構造の欠損を各再open経路で拒否し、その場で補修しない。
+        for change in [
+            "DROP VIEW stored_record_sizes",
+            "DROP INDEX parent_reverse",
+            "DROP INDEX disclosure_removals",
+            "DROP VIEW record_listing_members",
+        ] {
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            let name = change.split_whitespace().last().unwrap();
+            let definition: String = conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE name=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute_batch(change).unwrap();
+            conn.close().unwrap();
+            let damaged = stdfs::read(destination.join(DB)).unwrap();
+            assert!(matches!(check(), Err(StorageError::UnsupportedFormat)));
+            assert!(matches!(
+                verify_initial_relist_local_contents(&destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert!(matches!(
+                verify_reviewed_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+            let conn = Connection::open(destination.join(DB)).unwrap();
+            conn.execute_batch(&definition).unwrap();
+            conn.close().unwrap();
+            check().unwrap();
+        }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), original);
         assert_eq!(
             blobs::entries(&directory(&destination).unwrap(), &mut 2).unwrap(),
             ["blobs", DB]
         );
+        assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn restore_relist_initial_disclosure_evaluation_layout_failure_rolls_back() {
+        let temp = Temp::new();
+        let source = backup_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        persist_relist_staging_detachment(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+        let saved = stdfs::read(destination.join(DB)).unwrap();
+        for change in [
+            "DROP INDEX disclosure_catalog_scopes",
+            "ALTER TABLE evaluation_input ADD COLUMN unexpected INTEGER",
+        ] {
+            with_checked_relist_staging(
+                &source,
+                &destination,
+                0,
+                MAX_BYTES,
+                TIMEOUT,
+                RELIST_DETACHED_VERSION,
+                |conn, backup, _| {
+                    let original = verify::open_database(&backup.database)?;
+                    let report = recheck_detached_relist(
+                        conn,
+                        &backup.verification,
+                        &original,
+                        backup.deadline,
+                    )?;
+                    let before = stored_identity(conn);
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(change)?;
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    assert!(matches!(
+                        prepare_checked_relist_review_transition(
+                            &tx,
+                            backup,
+                            &original,
+                            &report,
+                            true,
+                            || Ok(()),
+                        ),
+                        Err(StorageError::UnsupportedFormat)
+                    ));
+                    tx.rollback()?;
+                    assert_eq!(stored_identity(conn), before);
+                    assert_eq!(
+                        source_registry::schema_version(conn)?,
+                        RELIST_DETACHED_VERSION
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+            verify_detached_relist_staging(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            assert_eq!(stdfs::read(destination.join(DB)).unwrap(), saved);
+            assert!(!destination.join("lock").exists());
+        }
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        persist_detached_relist_normal_layout(&source, &destination, 0, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
