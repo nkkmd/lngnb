@@ -20521,7 +20521,9 @@ mod tests {
                         let count = match statement.parameter_count() {
                             0 => statement.execute([])?,
                             1 => statement.execute([ancestor.id().bytes])?,
-                            2 => statement.execute(params![ancestor.id().bytes, head.id().bytes])?,
+                            2 => {
+                                statement.execute(params![ancestor.id().bytes, head.id().bytes])?
+                            }
                             3 => statement.execute(params![
                                 ancestor.id().bytes,
                                 head.id().bytes,
