@@ -95,6 +95,7 @@ fn prepare_review(
         |tx| {
             check_restore_submission_token_layout(tx, deadline)?;
             check_ordinary_saved_settings(tx, &original, deadline)?;
+            disclosures::check_saved_copy(tx, &original, deadline)?;
             check_ordinary_inheritance_copy(tx, &original, deadline)?;
             check_ordinary_source_layout(tx, &original, false, deadline)?;
             check_ordinary_storage_layout(tx, &original, false, false, deadline)?;
@@ -146,6 +147,7 @@ fn prepare_review(
                 check_blob_hold_rows(tx, &original, deadline)?;
                 check_submission_rows(tx, &original, deadline)?;
                 check_ordinary_saved_settings(tx, &original, deadline)?;
+                disclosures::check_saved_copy(tx, &original, deadline)?;
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
             check_ordinary_evaluation_rows(tx, &original, deadline)?;
@@ -20077,6 +20079,138 @@ mod tests {
         original.close().unwrap();
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         assert!(!destination.join("lock").exists());
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_disclosures_before_candidate_commit() {
+        for retired in [false, true] {
+            let temp = Temp::new();
+            register_sources(&temp);
+            save_fixture_publication(
+                RecordStore::open(&temp.data(), Limits::default()).unwrap(),
+                true,
+            );
+            if retired {
+                // 実際の公開停止履歴を既存の退役処理で保全する試験用の元領域。
+                let mut conn = Connection::open(temp.data().join(DB)).unwrap();
+                conn.pragma_update(None, "foreign_keys", true).unwrap();
+                let tx = conn.transaction().unwrap();
+                let deadline = Instant::now() + TIMEOUT;
+                let (scopes, _) = disclosures::prepare(&tx, deadline).unwrap();
+                disclosures::apply(&tx, scopes, deadline).unwrap();
+                tx.commit().unwrap();
+                conn.close().unwrap();
+            }
+            let source = backup_registered_sources_with_listing_damage(
+                &temp,
+                "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let original = open_readonly_database(&source);
+            assert!(table_count(&original, "disclosure_records") > 0);
+            assert_eq!(table_count(&original, "disclosure_generations"), 2);
+            let history_table = if retired {
+                "retired_disclosure_history"
+            } else {
+                "disclosure_history"
+            };
+            assert!(table_count(&original, history_table) > 0);
+            let version = source_registry::schema_version(&original).unwrap();
+            let history_update = format!("{history_table}_no_update");
+            let history_delete = format!("{history_table}_no_delete");
+            let change_rules = format!("UPDATE {history_table} SET rules='changed'");
+            let delete_removals = format!("DELETE FROM {history_table} WHERE visible=0");
+            let mut changes = vec![
+                (None, "UPDATE disclosure_records SET genesis=zeroblob(32)"),
+                (
+                    None,
+                    "UPDATE disclosure_generations SET generation=generation+1",
+                ),
+                (Some(history_update.as_str()), change_rules.as_str()),
+                (Some(history_delete.as_str()), delete_removals.as_str()),
+            ];
+            if retired {
+                changes.push((
+                    Some("retired_disclosure_generations_no_update"),
+                    "UPDATE retired_disclosure_generations SET generation=generation+1",
+                ));
+            }
+            for before_review in [true, false] {
+                let destination = temp.root.join(format!("disclosure-copy-{before_review}"));
+                prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                conn.pragma_update(None, "foreign_keys", true).unwrap();
+                let identity = stored_identity(&conn);
+                for &(trigger, change) in &changes {
+                    let deadline = Instant::now() + TIMEOUT;
+                    let damage = |tx: &Transaction<'_>| -> Result<()> {
+                        let ddl: Option<String> = trigger
+                            .map(|name| {
+                                tx.query_row(
+                                    "SELECT sql FROM main.sqlite_schema WHERE name=?1",
+                                    [name],
+                                    |row| row.get(0),
+                                )
+                            })
+                            .transpose()?;
+                        if let Some(name) = trigger {
+                            tx.execute_batch(&format!("DROP TRIGGER {name}"))?;
+                        }
+                        assert!(tx.execute(change, [])? > 0);
+                        if let Some(ddl) = ddl {
+                            tx.execute_batch(&ddl)?;
+                        }
+                        assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                        disclosures::check_archive_layout(tx, retired)?;
+                        Ok(())
+                    };
+                    assert!(
+                        matches!(
+                            mark_restore_for_review_with_clock(
+                                &mut conn,
+                                deadline,
+                                TEST_BACKUP_TIME,
+                                |_| Ok(()),
+                                |tx| {
+                                    if before_review {
+                                        damage(tx)?;
+                                    }
+                                    disclosures::check_saved_copy(tx, &original, deadline)
+                                },
+                                |tx, review, _| {
+                                    assert!(review.is_none());
+                                    damage(tx)?;
+                                    disclosures::check_saved_copy(tx, &original, deadline)
+                                },
+                            ),
+                            Err(StorageError::Corrupt)
+                        ),
+                        "{change}"
+                    );
+                    assert_eq!(stored_identity(&conn), identity);
+                    assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+                    disclosures::check_saved_copy(&conn, &original, deadline).unwrap();
+                }
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            let destination = temp.root.join("disclosure-copy-candidate");
+            assert!(matches!(
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::RestoreRelistPending)
+            ));
+            let conn = open_staging_database_for_check(&destination);
+            disclosures::check_saved_copy(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+            assert_eq!(stored_identity(&conn), stored_identity(&original));
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_STAGING_VERSION
+            );
+            conn.close().unwrap();
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+            assert!(!destination.join("lock").exists());
+        }
     }
 
     fn backup_with_quarantine_retention(

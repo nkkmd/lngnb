@@ -172,6 +172,72 @@ pub(super) fn check_archive_layout(conn: &Connection, required: bool) -> Result<
     Ok(())
 }
 
+/// namespace更新前・候補保存時は、旧系列と既退役履歴を別々に保全する。
+/// dirtyな旧開示行を新しい評価結果と見なさず、元DBの全保存行を比較する。
+pub(super) fn check_saved_copy(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let limits = Limits::default();
+    let budget = limits
+        .sql_inspection
+        .within(now, deadline.saturating_duration_since(now));
+    sql_inspection::run(conn, budget, || {
+        sql_inspection::run(original, budget, || {
+            let archive = |db: &Connection| -> Result<bool> {
+                check_archive_layout(db, false)?;
+                if db
+                    .prepare(
+                        "SELECT 1 FROM main.sqlite_schema
+                         WHERE lower(name)='restore_disclosure_namespaces'",
+                    )?
+                    .exists([])?
+                {
+                    return Err(StorageError::UnsupportedFormat);
+                }
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                     WHERE type='table' AND name='retired_disclosure_generations')",
+                    [],
+                    |row| row.get(0),
+                )?)
+            };
+            let retired = archive(original)?;
+            if archive(conn)? != retired {
+                return Err(StorageError::UnsupportedFormat);
+            }
+            let mut records = limits.scan_records;
+            let mut bytes = limits.scan_bytes;
+            for (table, order, optional) in [
+                ("disclosure_records", "record_id", false),
+                ("disclosure_generations", "knowledge_id,scope_genesis", false),
+                ("disclosure_history", "namespace,record_id,generation", false),
+                ("retired_disclosure_generations", "namespace", true),
+                (
+                    "retired_disclosure_history",
+                    "namespace,record_id,generation",
+                    true,
+                ),
+            ] {
+                if optional && !retired {
+                    continue;
+                }
+                let sql = format!("SELECT * FROM main.{table} ORDER BY {order}");
+                compare_relist_rows(
+                    &mut original.prepare(&sql)?,
+                    &mut conn.prepare(&sql)?,
+                    &mut records,
+                    &mut bytes,
+                    deadline,
+                )?;
+            }
+            check_time(deadline)
+        })
+    })
+}
+
 /// 旧系列の履歴を保存し、新系列を未評価・非開示で開始する。
 pub(super) fn apply(tx: &Transaction<'_>, scopes: usize, deadline: Instant) -> Result<()> {
     let limits = Limits::default();
