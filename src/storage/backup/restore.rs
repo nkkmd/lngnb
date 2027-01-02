@@ -8031,7 +8031,11 @@ mod tests {
             .unwrap();
         writer.insert(&crate::storage::tests::fixture()).unwrap();
         writer
-            .insert(&rev(&[], body.len() as u64, "restore inspection checkpoint"))
+            .insert(&rev(
+                &[],
+                body.len() as u64,
+                "restore inspection checkpoint",
+            ))
             .unwrap();
         writer
             .put_blob(crate::id::blob_id(&body), body.as_slice())
@@ -8089,8 +8093,7 @@ mod tests {
         verify_detached_relist_review_transition(&source, &destination, 1, MAX_BYTES, TIMEOUT)
             .unwrap();
         check_old();
-        verify_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
-            .unwrap();
+        verify_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
         check_old();
 
         // 無効化によって元の異常が覆い隠されないことを実際の永続化経路で確認する。
@@ -8132,8 +8135,7 @@ mod tests {
             .unwrap();
         verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
         verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT).unwrap();
-        verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
-            .unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
         let conn = Connection::open(destination.join(DB)).unwrap();
         check_restored_inspection_reset(&conn, &original, Instant::now() + TIMEOUT).unwrap();
         for change in [
