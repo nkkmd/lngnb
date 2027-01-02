@@ -173,7 +173,8 @@ pub(super) fn check_archive_layout(conn: &Connection, required: bool) -> Result<
 }
 
 /// namespace更新前・候補保存時は、旧系列と既退役履歴を別々に保全する。
-/// dirtyな旧開示行を新しい評価結果と見なさず、元DBの全保存行を比較する。
+/// dirtyな旧開示行や未確定の派生索引を新しい評価結果と見なさず、
+/// 元DBの全保存行を比較する。元から欠けている検索索引を補完しない。
 pub(super) fn check_saved_copy(
     conn: &Connection,
     original: &Connection,
@@ -222,6 +223,12 @@ pub(super) fn check_saved_copy(
                     "namespace,record_id,generation",
                     false,
                 ),
+                (
+                    "disclosure_heads",
+                    "knowledge_id,scope_genesis,record_id",
+                    false,
+                ),
+                ("metadata_search_index", "record_id", false),
                 ("retired_disclosure_generations", "namespace", true),
                 (
                     "retired_disclosure_history",

@@ -20424,6 +20424,164 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ordinary_restore_rechecks_disclosure_index_rows_before_candidate_commit() {
+        use crate::storage::{evaluation::tests::rev, search_index::digest};
+
+        for missing_cache in [false, true] {
+            let temp = Temp::new();
+            register_sources(&temp);
+            let mut writer = RecordStore::open(&temp.data(), Limits::default())
+                .unwrap()
+                .begin()
+                .unwrap();
+            let root = crate::storage::tests::fixture();
+            let genesis = root.id();
+            let knowledge = Id {
+                kind: Kind::Knowledge,
+                bytes: root.identity().knowledge,
+            };
+            let ancestor = rev(&[], 14, "restore ancestor");
+            let head = rev(&[ancestor.id()], 14, "Ｓtraße 資料");
+            for record in [&root, &ancestor, &head] {
+                writer.insert(record).unwrap();
+            }
+            writer.revalidate(EvaluationLimits::default()).unwrap();
+            writer
+                .save_pin(knowledge, Some(genesis), "fixture pin")
+                .unwrap();
+            for id in [genesis, ancestor.id(), head.id()] {
+                writer
+                    .save_manual_publication_change(
+                        id,
+                        ManualPublicationChange::ApprovePublic,
+                        "fixture publication",
+                    )
+                    .unwrap();
+            }
+            assert_eq!(writer.rebuild_metadata_search_index().unwrap(), 2);
+            writer.finish().unwrap();
+            if missing_cache {
+                // 検索索引を持たない版も署名済みRecordから検索できる。
+                let conn = Connection::open(temp.data().join(DB)).unwrap();
+                assert_eq!(
+                    conn.execute(
+                        "DELETE FROM metadata_search_index WHERE record_id=?1",
+                        [ancestor.id().bytes],
+                    )
+                    .unwrap(),
+                    1
+                );
+                conn.close().unwrap();
+            }
+            let source = backup_registered_sources_with_listing_damage(
+                &temp,
+                "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let original = open_readonly_database(&source);
+            assert_eq!(table_count(&original, "disclosure_heads"), 1);
+            assert!(
+                original
+                    .prepare("SELECT 1 FROM disclosure_heads WHERE record_id=?1")
+                    .unwrap()
+                    .exists([head.id().bytes])
+                    .unwrap()
+            );
+            assert_eq!(
+                table_count(&original, "metadata_search_index"),
+                if missing_cache { 1 } else { 2 }
+            );
+            let version = source_registry::schema_version(&original).unwrap();
+            for before_review in [true, false] {
+                let destination = temp.root.join(format!("index-copy-{before_review}"));
+                prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                conn.pragma_update(None, "foreign_keys", true).unwrap();
+                let identity = stored_identity(&conn);
+                for change in [
+                    "DELETE FROM disclosure_heads",
+                    "UPDATE disclosure_heads SET record_id=?1",
+                    "INSERT INTO disclosure_heads
+                     SELECT knowledge_id,scope_genesis,?1 FROM disclosure_heads",
+                    "DELETE FROM metadata_search_index WHERE record_id=?2",
+                    "UPDATE metadata_search_index SET generation=generation+1 WHERE record_id=?2",
+                    "UPDATE metadata_search_index SET rules='old' WHERE record_id=?2",
+                    "UPDATE metadata_search_index SET values_json='[]',digest=?3 WHERE record_id=?2",
+                    "INSERT INTO metadata_search_index
+                     SELECT ?1,visible_scope,namespace,generation,rules,values_json,digest
+                     FROM metadata_search_index WHERE record_id=?2",
+                ] {
+                    if !missing_cache && change.starts_with("INSERT INTO metadata_search_index") {
+                        continue;
+                    }
+                    let deadline = Instant::now() + TIMEOUT;
+                    let damage = |tx: &Transaction<'_>| -> Result<()> {
+                        let mut statement = tx.prepare(change)?;
+                        let count = match statement.parameter_count() {
+                            0 => statement.execute([])?,
+                            1 => statement.execute([ancestor.id().bytes])?,
+                            2 => statement.execute(params![ancestor.id().bytes, head.id().bytes])?,
+                            3 => statement.execute(params![
+                                ancestor.id().bytes,
+                                head.id().bytes,
+                                digest(head.id(), "[]")
+                            ])?,
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(count, 1);
+                        assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                        Ok(())
+                    };
+                    assert!(
+                        matches!(
+                            mark_restore_for_review_with_clock(
+                                &mut conn,
+                                deadline,
+                                TEST_BACKUP_TIME,
+                                |_| Ok(()),
+                                |tx| {
+                                    if before_review {
+                                        damage(tx)?;
+                                    }
+                                    disclosures::check_saved_copy(tx, &original, deadline)
+                                },
+                                |tx, review, _| {
+                                    assert!(review.is_none());
+                                    damage(tx)?;
+                                    disclosures::check_saved_copy(tx, &original, deadline)
+                                },
+                            ),
+                            Err(StorageError::Corrupt)
+                        ),
+                        "{change}"
+                    );
+                    assert_eq!(stored_identity(&conn), identity);
+                    assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+                    disclosures::check_saved_copy(&conn, &original, deadline).unwrap();
+                }
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            let destination = temp.root.join("index-copy-candidate");
+            assert!(matches!(
+                prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                Err(StorageError::RestoreRelistPending)
+            ));
+            let conn = open_staging_database_for_check(&destination);
+            disclosures::check_saved_copy(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+            assert_eq!(stored_identity(&conn), stored_identity(&original));
+            assert_eq!(
+                source_registry::schema_version(&conn).unwrap(),
+                RELIST_STAGING_VERSION
+            );
+            conn.close().unwrap();
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+            assert!(!destination.join("lock").exists());
+        }
+    }
+
     fn backup_with_quarantine_retention(
         temp: &Temp,
         present: bool,
