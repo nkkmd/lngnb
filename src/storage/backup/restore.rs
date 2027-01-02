@@ -145,6 +145,7 @@ fn prepare_review(
                 check_ordinary_blob_ledger_copy(tx, &original, deadline)?;
                 check_blob_hold_rows(tx, &original, deadline)?;
                 check_submission_rows(tx, &original, deadline)?;
+                check_ordinary_saved_settings(tx, &original, deadline)?;
                 check_ordinary_inheritance_copy(tx, &original, deadline)?;
             }
             check_ordinary_evaluation_rows(tx, &original, deadline)?;
@@ -19640,12 +19641,11 @@ mod tests {
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
     }
 
-    #[test]
-    fn ordinary_restore_rechecks_publication_decisions_without_repair() {
+    fn prepare_publication_decision_restore_fixture(
+        mut writer: RecordWriter,
+    ) -> (LocalRecord, LocalRecord) {
         use crate::storage::{evaluation::tests::rev, tests::fixture};
 
-        let temp = Temp::new();
-        let mut writer = temp.store().begin().unwrap();
         let root = fixture();
         let genesis = root.id();
         let knowledge = Id {
@@ -19707,7 +19707,14 @@ mod tests {
         // 有効規則のもとで受信した未評価版も、復元時には自動公開しない。
         writer.insert(&pending).unwrap();
         writer.finish().unwrap();
+        (revision, pending)
+    }
 
+    #[test]
+    fn ordinary_restore_rechecks_publication_decisions_without_repair() {
+        let temp = Temp::new();
+        let (revision, pending) =
+            prepare_publication_decision_restore_fixture(temp.store().begin().unwrap());
         let source = temp.root.join("backup");
         RecordStore::begin_stopped_backup(
             &temp.data(),
@@ -19924,6 +19931,152 @@ mod tests {
             assert!(!destination.join("lock").exists());
         }
         assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_saved_settings_before_candidate_commit() {
+        let temp = Temp::new();
+        register_sources(&temp);
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        let expected = AdminConfig {
+            request_timeout_ms: 5000,
+            max_new_records: 100,
+            max_diagnostic_records: 500,
+            startup_records_per_step: 1,
+        };
+        writer.save_admin_config(expected).unwrap();
+        let (_, pending) = prepare_publication_decision_restore_fixture(writer);
+        let source = backup_registered_sources_with_listing_damage(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        assert_eq!(table_count(&original, "pin_changes"), 3);
+        assert_eq!(table_count(&original, "auto_publication_changes"), 3);
+        assert_eq!(table_count(&original, "revision_first_receipts"), 2);
+        assert_eq!(table_count(&original, "publication_changes"), 3);
+        let version = source_registry::schema_version(&original).unwrap();
+        for before_review in [true, false] {
+            let destination = temp.root.join(format!("settings-copy-{before_review}"));
+            prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let mut conn = Connection::open(destination.join(DB)).unwrap();
+            let identity = stored_identity(&conn);
+            for (trigger, change) in [
+                (
+                    None,
+                    "UPDATE admin_config SET max_new_records=101;
+                     UPDATE history SET reason='admin_config_v1:5000,101,500,1'
+                     WHERE generation=(SELECT generation FROM admin_config)",
+                ),
+                (
+                    Some("pin_changes_no_delete"),
+                    "DELETE FROM pin_changes WHERE new_genesis IS NULL",
+                ),
+                (
+                    Some("auto_publication_changes_no_delete"),
+                    "DELETE FROM auto_publication_changes WHERE enabled=0",
+                ),
+                (
+                    Some("revision_first_receipts_no_delete"),
+                    "DELETE FROM revision_first_receipts
+                     WHERE record_id=?1",
+                ),
+                (
+                    Some("publication_changes_no_update"),
+                    "UPDATE publication_changes SET decision='approve_public'
+                     WHERE generation=(SELECT max(generation) FROM publication_changes)",
+                ),
+                (
+                    Some("publication_changes_no_delete"),
+                    "DELETE FROM publication_changes WHERE decision='revoke'",
+                ),
+            ] {
+                let deadline = Instant::now() + TIMEOUT;
+                let damage = |tx: &Transaction<'_>| -> Result<()> {
+                    let ddl: Option<String> = trigger
+                        .map(|name| {
+                            tx.query_row(
+                                "SELECT sql FROM sqlite_schema WHERE name=?1",
+                                [name],
+                                |row| row.get(0),
+                            )
+                        })
+                        .transpose()?;
+                    if let Some(name) = trigger {
+                        tx.execute_batch(&format!("DROP TRIGGER {name}"))?;
+                    }
+                    match trigger {
+                        None => {
+                            tx.execute_batch(change)?;
+                            check_initial_admin_config(tx, deadline).unwrap();
+                        }
+                        Some("revision_first_receipts_no_delete") => {
+                            assert_eq!(tx.execute(change, [pending.id().bytes])?, 1);
+                            check_initial_revision_receipts(tx, deadline).unwrap();
+                        }
+                        Some("publication_changes_no_update") => {
+                            assert_eq!(tx.execute(change, [])?, 1);
+                            check_initial_publication_decisions(tx, deadline).unwrap();
+                        }
+                        _ => assert_eq!(tx.execute(change, [])?, 1),
+                    }
+                    if let Some(ddl) = ddl {
+                        tx.execute_batch(&ddl)?;
+                    }
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    Ok(())
+                };
+                assert!(
+                    matches!(
+                        mark_restore_for_review_with_clock(
+                            &mut conn,
+                            deadline,
+                            TEST_BACKUP_TIME,
+                            |_| Ok(()),
+                            |tx| {
+                                if before_review {
+                                    damage(tx)?;
+                                }
+                                check_ordinary_saved_settings(tx, &original, deadline)
+                            },
+                            |tx, review, _| {
+                                assert!(review.is_none());
+                                damage(tx)?;
+                                check_ordinary_saved_settings(tx, &original, deadline)
+                            },
+                        ),
+                        Err(StorageError::Corrupt)
+                    ),
+                    "{change}"
+                );
+                assert_eq!(stored_identity(&conn), identity);
+                assert_eq!(source_registry::schema_version(&conn).unwrap(), version);
+                check_ordinary_saved_settings(&conn, &original, deadline).unwrap();
+            }
+            conn.close().unwrap();
+            assert!(!destination.join("lock").exists());
+        }
+        let destination = temp.root.join("settings-copy-candidate");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        let conn = open_staging_database_for_check(&destination);
+        check_ordinary_saved_settings(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+        assert_eq!(stored_identity(&conn), stored_identity(&original));
+        assert_eq!(admin_config::load(&conn).unwrap(), Some(expected));
+        assert_eq!(
+            source_registry::schema_version(&conn).unwrap(),
+            RELIST_STAGING_VERSION
+        );
+        conn.close().unwrap();
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     fn backup_with_quarantine_retention(
