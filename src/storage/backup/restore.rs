@@ -1300,8 +1300,9 @@ fn check_ordinary_source_layout(
     })
 }
 
-// 一次台帳・検査用構造・保持整理・受付台帳・重要管理履歴は元の通常版DDLで照合する。
-// 正常経路では退役開示履歴、開示履歴の再設定trigger、監査継承の追加を区別する。
+// 一次台帳・検査用構造・保持整理・受付台帳・重要管理履歴・開示関連台帳を
+// 元の通常版DDLで照合する。正常経路の退役開示履歴、開示履歴の再設定trigger、
+// 監査継承の追加を区別する。公開一覧viewは同期関連の構造照合にも含まれる。
 fn check_ordinary_storage_layout(
     conn: &Connection,
     original: &Connection,
@@ -1328,7 +1329,8 @@ fn check_ordinary_storage_layout(
         ('submission_receipts'),('submission_rate_events'),('storage_state'),('history'),
         ('evaluation_state'),('evaluation_blob_input'),('evaluation_blob_facts'),
         ('evaluation_input'),('evaluation_nodes'),('evaluation_job'),('evaluation_work'),
-        ('parent_edges'),('evaluations')";
+        ('parent_edges'),('evaluations'),('disclosure_records'),('disclosure_generations'),
+        ('disclosure_history'),('disclosure_heads'),('metadata_search_index')";
     let now = Instant::now();
     let budget =
         SqlInspectionBudget::default().within(now, deadline.saturating_duration_since(now));
@@ -7588,6 +7590,20 @@ mod tests {
                  BEGIN DELETE FROM evaluation_blob_facts; END",
                 "CREATE VIEW extra_evaluation_view AS SELECT * FROM evaluation_job",
                 "CREATE TABLE extra_evaluation_child (id INTEGER REFERENCES evaluation_job(singleton))",
+                "ALTER TABLE disclosure_records ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE disclosure_generations ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE disclosure_history ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE disclosure_heads ADD COLUMN unexpected INTEGER",
+                "ALTER TABLE metadata_search_index ADD COLUMN unexpected INTEGER",
+                "DROP INDEX disclosure_catalog_scopes",
+                "DROP INDEX disclosure_removals;
+                 CREATE INDEX disclosure_removals ON disclosure_history(namespace,genesis,generation)",
+                "DROP TRIGGER disclosure_history_no_update",
+                "CREATE INDEX extra_search_index ON metadata_search_index(generation)",
+                "CREATE TRIGGER extra_disclosure_trigger AFTER INSERT ON history
+                 BEGIN DELETE FROM disclosure_heads; END",
+                "CREATE VIEW extra_search_view AS SELECT * FROM metadata_search_index",
+                "CREATE TABLE extra_disclosure_child (ns BLOB REFERENCES disclosure_generations(namespace))",
                 "DROP TRIGGER disclosure_history_no_delete;
                  CREATE TRIGGER disclosure_history_no_delete BEFORE DELETE ON disclosure_history
                  BEGIN SELECT 1; END",
@@ -7634,6 +7650,23 @@ mod tests {
             for db in [&original, &conn] {
                 db.execute_batch("ROLLBACK TO same_hold_layout; RELEASE same_hold_layout")
                     .unwrap();
+            }
+            // 元と復元先が同じ開示関連の索引欠損を持つ場合も許容しない。
+            for db in [&original, &conn] {
+                db.execute_batch(
+                    "SAVEPOINT same_disclosure_layout; DROP INDEX disclosure_records_by_scope",
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline),
+                Err(StorageError::UnsupportedFormat)
+            ));
+            for db in [&original, &conn] {
+                db.execute_batch(
+                    "ROLLBACK TO same_disclosure_layout; RELEASE same_disclosure_layout",
+                )
+                .unwrap();
             }
             // 正当な自己参照を削除時cascadeへ置換しても、空表なら行違反はない。
             let mut statement = original
@@ -8527,6 +8560,137 @@ mod tests {
                     let deadline = Instant::now() + TIMEOUT;
                     check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
                     conn.execute_batch("DROP INDEX parent_reverse").unwrap();
+                    assert!(matches!(
+                        check_ordinary_storage_layout(&conn, &original, false, true, deadline),
+                        Err(StorageError::UnsupportedFormat)
+                    ));
+                    conn.close().unwrap();
+                    let damaged = stdfs::read(destination.join(DB)).unwrap();
+                    let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+                    let target = directory(&destination).unwrap();
+                    fs::flock(&target, FlockOperation::NonBlockingLockExclusive).unwrap();
+                    assert!(matches!(
+                        check_reopened_ordinary_review(
+                            &target,
+                            &destination,
+                            &verified,
+                            rebuilt,
+                            (report.namespace, report.generation),
+                            report.progress_checked_at.as_deref(),
+                        ),
+                        Err(StorageError::UnsupportedFormat)
+                    ));
+                    assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+                    assert_eq!(blobs::entries(&target, &mut 2).unwrap(), ["blobs", DB]);
+                    assert!(!destination.join("lock").exists());
+                }
+            }
+            original.close().unwrap();
+            assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        }
+    }
+
+    #[test]
+    fn ordinary_restore_rechecks_disclosure_layout_without_repair() {
+        for candidate in [false, true] {
+            let temp = Temp::new();
+            let source = backup_with_listing_damage(
+                &temp,
+                if candidate {
+                    "UPDATE replication_listings SET record_ids=zeroblob(64)"
+                } else {
+                    ""
+                },
+            );
+            let source_bytes = stdfs::read(source.join(DB)).unwrap();
+            let verified = verify::check_backup(&source, 0, MAX_BYTES, TIMEOUT).unwrap();
+            let original = verify::open_database(&verified.database).unwrap();
+            for before_review in [true, false] {
+                let destination = temp.root.join(format!("disclosure-layout-{before_review}"));
+                prepare_backup_restore(&source, &destination, 0, MAX_BYTES, TIMEOUT).unwrap();
+                let mut conn = Connection::open(destination.join(DB)).unwrap();
+                let identity = stored_identity(&conn);
+                let deadline = Instant::now() + TIMEOUT;
+                let damage = |tx: &Transaction<'_>| -> Result<()> {
+                    // 空の子表による追加参照はforeign_key_checkだけでは検出できない。
+                    tx.execute_batch(
+                        "CREATE TABLE extra_disclosure_child
+                         (ns BLOB REFERENCES disclosure_generations(namespace))",
+                    )?;
+                    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    Ok(())
+                };
+                assert!(matches!(
+                    mark_restore_for_review_with_checks(
+                        &mut conn,
+                        deadline,
+                        TEST_BACKUP_TIME,
+                        |_| Ok(()),
+                        |tx| {
+                            if before_review {
+                                damage(tx)?;
+                            }
+                            check_ordinary_storage_layout(tx, &original, false, false, deadline)
+                        },
+                        |tx, prepared| {
+                            assert_eq!(prepared, !candidate);
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )?;
+                            damage(tx)?;
+                            check_ordinary_storage_layout(
+                                tx, &original, candidate, prepared, deadline,
+                            )
+                        }
+                    ),
+                    Err(StorageError::UnsupportedFormat)
+                ));
+                assert_eq!(stored_identity(&conn), identity);
+                check_ordinary_storage_layout(&conn, &original, false, false, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            }
+            if candidate {
+                let destination = temp.root.join("disclosure-layout-candidate");
+                assert!(matches!(
+                    prepare_backup_restore_for_review(&source, &destination, 0, MAX_BYTES, TIMEOUT),
+                    Err(StorageError::RestoreRelistPending)
+                ));
+                let conn = open_staging_database_for_check(&destination);
+                let deadline = Instant::now() + TIMEOUT;
+                check_ordinary_storage_layout(&conn, &original, true, false, deadline).unwrap();
+                conn.close().unwrap();
+                assert!(!destination.join("lock").exists());
+            } else {
+                for rebuilt in [false, true] {
+                    let destination = temp
+                        .root
+                        .join(format!("disclosure-layout-review-{rebuilt}"));
+                    let report = if rebuilt {
+                        rebuild_backup_restore_for_review(
+                            &source,
+                            &destination,
+                            0,
+                            MAX_BYTES,
+                            TIMEOUT,
+                            EvaluationLimits::default(),
+                        )
+                        .unwrap()
+                    } else {
+                        prepare_backup_restore_for_review(
+                            &source,
+                            &destination,
+                            0,
+                            MAX_BYTES,
+                            TIMEOUT,
+                        )
+                        .unwrap()
+                    };
+                    let conn = Connection::open(destination.join(DB)).unwrap();
+                    let deadline = Instant::now() + TIMEOUT;
+                    check_ordinary_storage_layout(&conn, &original, false, true, deadline).unwrap();
+                    conn.execute_batch("DROP INDEX disclosure_removals")
+                        .unwrap();
                     assert!(matches!(
                         check_ordinary_storage_layout(&conn, &original, false, true, deadline),
                         Err(StorageError::UnsupportedFormat)
