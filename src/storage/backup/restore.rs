@@ -1608,7 +1608,11 @@ fn check_reviewed_submission_rows(
 
 // 投稿資格の失効とは独立に、旧世代・復元世代の受付義務と予算を照合する。
 // 元DB比較は退役済み関連受付の内訳、時刻の真正性や時計連続性を証明しない。
-fn check_submission_rows(conn: &Connection, original: &Connection, deadline: Instant) -> Result<()> {
+fn check_submission_rows(
+    conn: &Connection,
+    original: &Connection,
+    deadline: Instant,
+) -> Result<()> {
     let now = Instant::now();
     let limits = Limits::default();
     let budget = limits
