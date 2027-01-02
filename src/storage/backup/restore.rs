@@ -100,7 +100,7 @@ fn prepare_review(
             check_ordinary_source_layout(tx, &original, false, deadline)?;
             check_ordinary_storage_layout(tx, &original, false, false, deadline)?;
             check_ordinary_identity_copy(tx, &original, deadline)?;
-            check_ordinary_inspection_copy(tx, &original, deadline)?;
+            check_inspection_copy(tx, &original, deadline)?;
             check_ordinary_evaluation_copy(tx, &original, deadline)?;
             check_ordinary_evaluation_rows(tx, &original, deadline)?;
             check_ordinary_record_copy(tx, &original, deadline)?;
@@ -126,8 +126,8 @@ fn prepare_review(
                     deadline,
                 )?;
                 check_ordinary_coverage_empty(tx, deadline)?;
-                discard_ordinary_inspection(tx, deadline)?;
-                check_ordinary_inspection_reset(tx, &original, deadline)?;
+                discard_restored_inspection(tx, deadline)?;
+                check_restored_inspection_reset(tx, &original, deadline)?;
                 discard_ordinary_evaluation_progress(tx, deadline)?;
                 check_ordinary_evaluation_reset(tx, &original, None, deadline)?;
                 revoke_restored_submission_tokens(tx, deadline)?;
@@ -140,7 +140,7 @@ fn prepare_review(
             } else {
                 check_ordinary_source_copy(tx, &original, deadline)?;
                 check_candidate_coverage_copy(tx, &original, deadline)?;
-                check_ordinary_inspection_copy(tx, &original, deadline)?;
+                check_inspection_copy(tx, &original, deadline)?;
                 check_ordinary_evaluation_copy(tx, &original, deadline)?;
                 check_ordinary_record_copy(tx, &original, deadline)?;
                 check_ordinary_blob_ledger_copy(tx, &original, deadline)?;
@@ -574,7 +574,7 @@ fn check_reopened_ordinary_review(
                     backup.deadline,
                 )?;
                 check_ordinary_coverage_empty(conn, backup.deadline)?;
-                check_ordinary_inspection_reset(conn, &original, backup.deadline)?;
+                check_restored_inspection_reset(conn, &original, backup.deadline)?;
                 check_ordinary_evaluation_reset(
                     conn,
                     &original,
@@ -1036,7 +1036,7 @@ fn check_restore_submission_token_layout(conn: &Connection, deadline: Instant) -
 }
 
 // 候補保存は転送点を維持するだけで、旧領域の検査結果を採用しない。
-fn check_ordinary_inspection_copy(
+fn check_inspection_copy(
     conn: &Connection,
     original: &Connection,
     deadline: Instant,
@@ -1067,7 +1067,7 @@ fn check_ordinary_inspection_copy(
 // 旧領域のファイル指紋・検査済み位置は新領域の検査を証明しない。
 // 一次データの変更epochと旧検査の監査履歴は維持し、完了印を含む
 // 全検査進捗を無効化する。候補保存や単なる転送では呼ばない。
-fn discard_ordinary_inspection(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
+fn discard_restored_inspection(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
     check_time(deadline)?;
     if tx.execute(
         "UPDATE record_inspection SET phase='idle',cursor=NULL,
@@ -1082,8 +1082,33 @@ fn discard_ordinary_inspection(tx: &Transaction<'_>, deadline: Instant) -> Resul
     check_time(deadline)
 }
 
-// 確定前と確定後の同じ期待値。読取りで再消去・再検査済み扱いはしない。
-fn check_ordinary_inspection_reset(
+// 初回58の局所条件と元DB付き照合で共用する。元なしではepochの元値を証明しない。
+// 呼出側のSQL予算内で実行し、読取りで再消去・再検査済み扱いはしない。
+fn check_inspection_reset_local(
+    conn: &Connection,
+    expected_epoch: Option<i64>,
+    deadline: Instant,
+) -> Result<()> {
+    check_time(deadline)?;
+    let valid: bool = conn.query_row(
+        "SELECT (SELECT count(*) FROM record_inspection)=1
+             AND EXISTS(SELECT 1 FROM record_inspection WHERE singleton=1
+               AND (?1 IS NULL OR source_epoch=?1) AND source_epoch>=0 AND phase='idle'
+               AND cursor IS NULL AND checked_records=0 AND checked_bytes=0
+               AND checkpoint_generation IS NULL AND checked_blob_files=0 AND checked_blob_bytes=0)
+             AND NOT EXISTS(SELECT 1 FROM blob_inspection_inventory)
+             AND NOT EXISTS(SELECT 1 FROM blob_inspection_files)",
+        [expected_epoch],
+        |row| row.get(0),
+    )?;
+    if !valid {
+        return Err(StorageError::Corrupt);
+    }
+    check_time(deadline)
+}
+
+// 確定前と確定後の同じ期待値。元の変更epochも保全する。
+fn check_restored_inspection_reset(
     conn: &Connection,
     original: &Connection,
     deadline: Instant,
@@ -1099,22 +1124,7 @@ fn check_ordinary_inspection_reset(
         )?)
     })?;
     sql_inspection::run(conn, budget, || {
-        let valid: bool = conn.query_row(
-            "SELECT (SELECT count(*) FROM record_inspection)=1
-                 AND EXISTS(SELECT 1 FROM record_inspection WHERE singleton=1
-                   AND source_epoch=?1 AND source_epoch>=0 AND phase='idle'
-                   AND cursor IS NULL AND checked_records=0 AND checked_bytes=0
-                   AND checkpoint_generation IS NULL AND checked_blob_files=0
-                   AND checked_blob_bytes=0)
-                 AND NOT EXISTS(SELECT 1 FROM blob_inspection_inventory)
-                 AND NOT EXISTS(SELECT 1 FROM blob_inspection_files)",
-            [epoch],
-            |row| row.get(0),
-        )?;
-        if !valid {
-            return Err(StorageError::Corrupt);
-        }
-        check_time(deadline)
+        check_inspection_reset_local(conn, Some(epoch), deadline)
     })
 }
 
@@ -2896,6 +2906,7 @@ fn check_initial_relist_review(conn: &Connection, deadline: Instant) -> Result<(
     })?;
     sql_inspection::run(conn, budget(), || {
         check_initial_relist_storage_layout(conn, deadline)?;
+        check_inspection_reset_local(conn, None, deadline)?;
         check_revoked_submission_tokens(conn)?;
         check_initial_submission_receipts(conn)?;
         check_initial_submission_budgets(conn, deadline)
@@ -3111,6 +3122,7 @@ fn prepare_checked_relist_review_transition(
     if normal_layout {
         // 後段で失効状態を変更しても、変更前の不整合を覆い隠さないための境界。
         check_submission_token_copy(tx, original, backup.deadline, false)?;
+        check_inspection_copy(tx, original, backup.deadline)?;
     }
     tx.pragma_update(None, "user_version", backup.verification.schema_version)?;
     let before: ([u8; 32], i64) = tx.query_row(
@@ -3174,6 +3186,8 @@ fn prepare_checked_relist_review_transition(
             check_initial_relist_storage_layout(tx, backup.deadline)
         })?;
         revoke_restored_submission_tokens(tx, backup.deadline)?;
+        // 旧領域の検査完了印・ファイル指紋は新領域の検査結果ではない。
+        discard_restored_inspection(tx, backup.deadline)?;
         let independent = check_independent_relist_review_transition(tx, backup, original)?;
         // 確定前は初回判定結果とも一致させる。確定後の独立検査には依存させない。
         if &independent != report {
@@ -3218,6 +3232,7 @@ fn check_independent_relist_review_transition(
         check_initial_relist_storage_layout(conn, backup.deadline)
     })?;
     check_reviewed_source_settings(conn, original, backup.deadline)?;
+    check_restored_inspection_reset(conn, original, backup.deadline)?;
     check_reviewed_submission_rows(conn, original, backup.deadline)?;
     check_reviewed_admin_config(conn, original, backup.deadline)?;
     check_blob_hold_rows(conn, original, backup.deadline)?;
@@ -7909,18 +7924,18 @@ mod tests {
             let transferred = temp.root.join("inspection-transfer");
             prepare_backup_restore(&source, &transferred, 0, MAX_BYTES, TIMEOUT).unwrap();
             let mut conn = Connection::open(transferred.join(DB)).unwrap();
-            check_ordinary_inspection_copy(&conn, &original, deadline).unwrap();
+            check_inspection_copy(&conn, &original, deadline).unwrap();
             {
                 let tx = conn.transaction().unwrap();
-                discard_ordinary_inspection(&tx, deadline).unwrap();
-                check_ordinary_inspection_reset(&tx, &original, deadline).unwrap();
+                discard_restored_inspection(&tx, deadline).unwrap();
+                check_restored_inspection_reset(&tx, &original, deadline).unwrap();
                 assert!(matches!(
-                    check_ordinary_inspection_copy(&tx, &original, deadline),
+                    check_inspection_copy(&tx, &original, deadline),
                     Err(StorageError::Corrupt)
                 ));
                 tx.rollback().unwrap();
             }
-            check_ordinary_inspection_copy(&conn, &original, deadline).unwrap();
+            check_inspection_copy(&conn, &original, deadline).unwrap();
             conn.close().unwrap();
             let destination = temp.root.join("inspection-review");
             if candidate {
@@ -7929,7 +7944,7 @@ mod tests {
                     Err(StorageError::RestoreRelistPending)
                 ));
                 let conn = open_readonly_database(&destination);
-                check_ordinary_inspection_copy(&conn, &original, deadline).unwrap();
+                check_inspection_copy(&conn, &original, deadline).unwrap();
                 conn.close().unwrap();
                 assert!(!destination.join("lock").exists());
             } else {
@@ -7956,7 +7971,7 @@ mod tests {
                         .unwrap()
                     };
                     let conn = Connection::open(destination.join(DB)).unwrap();
-                    check_ordinary_inspection_reset(&conn, &original, deadline).unwrap();
+                    check_restored_inspection_reset(&conn, &original, deadline).unwrap();
                     for change in [
                         "UPDATE record_inspection SET source_epoch=source_epoch+1",
                         "UPDATE record_inspection SET phase='records'",
@@ -7968,7 +7983,7 @@ mod tests {
                         conn.execute_batch("SAVEPOINT damaged_inspection").unwrap();
                         conn.execute_batch(change).unwrap();
                         assert!(matches!(
-                            check_ordinary_inspection_reset(&conn, &original, deadline),
+                            check_restored_inspection_reset(&conn, &original, deadline),
                             Err(StorageError::Corrupt)
                         ));
                         conn.execute_batch(
@@ -8001,6 +8016,185 @@ mod tests {
             original.close().unwrap();
             assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
         }
+    }
+
+    #[test]
+    fn restore_relist_initial_inspection_discards_checkpoint_without_repair() {
+        use crate::storage::evaluation::tests::{bytes, rev};
+
+        let temp = Temp::new();
+        register_sources(&temp);
+        let body = bytes();
+        let mut writer = RecordStore::open(&temp.data(), Limits::default())
+            .unwrap()
+            .begin()
+            .unwrap();
+        writer.insert(&crate::storage::tests::fixture()).unwrap();
+        writer
+            .insert(&rev(&[], body.len() as u64, "restore inspection checkpoint"))
+            .unwrap();
+        writer
+            .put_blob(crate::id::blob_id(&body), body.as_slice())
+            .unwrap();
+        writer.finish().unwrap();
+        let mut inspection = RecordInspection::open(&temp.data(), Limits::default()).unwrap();
+        for _ in 0..10 {
+            if inspection
+                .step(InspectionBudget::default())
+                .unwrap()
+                .checks_complete
+            {
+                break;
+            }
+        }
+        drop(inspection.into_store().unwrap());
+        let source = backup_registered_sources_with_blob_budget(
+            &temp,
+            "UPDATE replication_listings SET record_ids=zeroblob(64)",
+            1,
+        );
+        let source_bytes = stdfs::read(source.join(DB)).unwrap();
+        let original = open_readonly_database(&source);
+        assert_eq!(table_count(&original, "blob_inspection_inventory"), 1);
+        assert!(
+            original
+                .prepare("SELECT 1 FROM blob_inspection_files WHERE result='verified'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        assert!(
+            original
+                .prepare(
+                    "SELECT 1 FROM record_inspection WHERE phase='complete'
+                     AND source_epoch>0 AND checkpoint_generation IS NOT NULL",
+                )
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        let destination = temp.root.join("restore");
+        assert!(matches!(
+            prepare_backup_restore_for_review(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::RestoreRelistPending)
+        ));
+        let check_old = || {
+            let conn = open_staging_database_for_check(&destination);
+            check_inspection_copy(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+            conn.close().unwrap();
+        };
+        check_old();
+        persist_relist_staging_detachment(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        check_old();
+        verify_detached_relist_review_transition(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        check_old();
+        verify_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        check_old();
+
+        // 無効化によって元の異常が覆い隠されないことを実際の永続化経路で確認する。
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute_batch("UPDATE record_inspection SET checked_records=checked_records+1")
+            .unwrap();
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute_batch("UPDATE record_inspection SET checked_records=checked_records-1")
+            .unwrap();
+        conn.close().unwrap();
+        check_old();
+
+        // 全検査後の確定前失敗では旧checkpointと旧形式を維持する。
+        assert!(matches!(
+            persist_relist_layout(
+                &source,
+                &destination,
+                1,
+                MAX_BYTES,
+                TIMEOUT,
+                |tx| {
+                    check_restored_inspection_reset(tx, &original, Instant::now() + TIMEOUT)?;
+                    Err(StorageError::UnsafePath)
+                },
+                || Ok(()),
+            ),
+            Err(StorageError::UnsafePath)
+        ));
+        check_old();
+        verify_detached_relist_staging(&source, &destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        persist_detached_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT)
+            .unwrap();
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        check_restored_inspection_reset(&conn, &original, Instant::now() + TIMEOUT).unwrap();
+        for change in [
+            "UPDATE record_inspection SET phase='complete'",
+            "UPDATE record_inspection SET cursor=zeroblob(32)",
+            "UPDATE record_inspection SET checked_records=1",
+            "UPDATE record_inspection SET checked_bytes=1",
+            "UPDATE record_inspection SET checked_blob_files=1",
+            "UPDATE record_inspection SET checked_blob_bytes=1",
+            "UPDATE record_inspection SET checkpoint_generation=1",
+            "INSERT INTO blob_inspection_inventory VALUES(1,0,'old','old',zeroblob(32))",
+            "INSERT INTO blob_inspection_files VALUES('blobs','old',NULL,NULL,NULL,'pending',0)",
+            "DELETE FROM record_inspection",
+        ] {
+            conn.execute_batch("SAVEPOINT changed_inspection").unwrap();
+            conn.execute_batch(change).unwrap();
+            let deadline = Instant::now() + TIMEOUT;
+            assert!(matches!(
+                check_inspection_reset_local(&conn, None, deadline),
+                Err(StorageError::Corrupt)
+            ));
+            assert!(matches!(
+                check_restored_inspection_reset(&conn, &original, deadline),
+                Err(StorageError::Corrupt)
+            ));
+            conn.execute_batch("ROLLBACK TO changed_inspection; RELEASE changed_inspection")
+                .unwrap();
+        }
+        // 元なしの局所検査は変更epochの真正性まで証明しない。
+        conn.execute_batch("UPDATE record_inspection SET source_epoch=source_epoch+1")
+            .unwrap();
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        verify_initial_relist_local_layout(&destination, TIMEOUT).unwrap();
+        verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT).unwrap();
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        let conn = Connection::open(destination.join(DB)).unwrap();
+        conn.execute_batch("UPDATE record_inspection SET phase='complete'")
+            .unwrap();
+        conn.close().unwrap();
+        let damaged = stdfs::read(destination.join(DB)).unwrap();
+        assert!(matches!(
+            verify_initial_relist_local_layout(&destination, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            verify_initial_relist_local_contents(&destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert!(matches!(
+            verify_reviewed_relist_normal_layout(&source, &destination, 1, MAX_BYTES, TIMEOUT),
+            Err(StorageError::Corrupt)
+        ));
+        assert_eq!(stdfs::read(destination.join(DB)).unwrap(), damaged);
+        original.close().unwrap();
+        assert_eq!(stdfs::read(source.join(DB)).unwrap(), source_bytes);
+        assert!(!destination.join("lock").exists());
     }
 
     #[test]
